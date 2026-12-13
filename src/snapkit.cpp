@@ -338,6 +338,28 @@ static std::vector<uint8_t> volumeBitmap(HANDLE h, uint64_t totalClusters) {
     return bits;
 }
 
+static std::vector<uint8_t> tryVolumeBitmap(HANDLE h, uint64_t totalClusters) {
+    std::vector<uint8_t> bits((size_t)((totalClusters + 7) / 8), 0);
+    const DWORD bufSize = 8u << 20;
+    std::vector<uint8_t> buf(bufSize);
+    STARTING_LCN_INPUT_BUFFER in; in.StartingLcn.QuadPart = 0;
+    for (;;) {
+        DWORD br = 0;
+        BOOL ok = DeviceIoControl(h, FSCTL_GET_VOLUME_BITMAP, &in, sizeof(in), buf.data(), bufSize, &br, nullptr);
+        if (!ok && GetLastError() != ERROR_MORE_DATA) return std::vector<uint8_t>();
+        auto* vb = (VOLUME_BITMAP_BUFFER*)buf.data();
+        uint64_t start = (uint64_t)vb->StartingLcn.QuadPart;
+        uint64_t count = (br - offsetof(VOLUME_BITMAP_BUFFER, Buffer)) * 8ull, avail = (uint64_t)vb->BitmapSize.QuadPart;
+        if (count > avail) count = avail;
+        size_t byteOff = (size_t)(start / 8), nbytes = (size_t)((count + 7) / 8);
+        if (byteOff + nbytes > bits.size()) nbytes = bits.size() - byteOff;
+        memcpy(bits.data() + byteOff, vb->Buffer, nbytes);
+        if (ok) break;
+        in.StartingLcn.QuadPart = (LONGLONG)(start + count);
+    }
+    return bits;
+}
+
 // ---------------------------------------------------------------- VSS
 struct Shadow {
     IVssBackupComponents* bc = nullptr;
@@ -808,14 +830,18 @@ static int cmdCreate(const std::wstring& vol, const std::wstring& storeOpt, int 
     pr(L"\n=== Snapshot of %ls  ->  %ls%ls%ls\n", letter.c_str(), dir.c_str(), enc ? L"  [encrypted AES-256-GCM]" : L"", novss ? L"  [no VSS, volume locked]" : L"");
 
     Shadow s; HANDLE hv;
+    NTFS_VOLUME_DATA_BUFFER preNd{}; std::vector<uint8_t> preBits; bool havePre = false;
     if (novss) {   // data drive without VSS (WinPE, or 32-bit engine on 64-bit Windows): lock the volume so nothing changes while it is read
         hv = CreateFileW(rawVolumePath(letter).c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
         if (hv == INVALID_HANDLE_VALUE) die(L"open volume");
         DWORD bl = 0;
+        preNd = ntfsData(hv); havePre = true;                  // read before the lock (some systems refuse FSCTLs on a locked volume)
+        preBits = volumeBitmap(hv, (uint64_t)preNd.TotalClusters.QuadPart);
         if (!DeviceIoControl(hv, FSCTL_LOCK_VOLUME, nullptr, 0, nullptr, 0, &bl, nullptr)) {
             epr(L"ERROR: cannot lock %ls - files are open on it. Close them or create the snapshot without --novss.\n", letter.c_str());
             CloseHandle(hv); return 4;
         }
+        pr(L"Volume %ls locked (no VSS).\n", letter.c_str());
     } else {
         s = vssCreate(letter);
         hv = CreateFileW(s.device.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
@@ -823,14 +849,19 @@ static int cmdCreate(const std::wstring& vol, const std::wstring& storeOpt, int 
     }
     { DWORD b0 = 0; DeviceIoControl(hv, FSCTL_ALLOW_EXTENDED_DASD_IO, nullptr, 0, nullptr, 0, &b0, nullptr); }
 
-    NTFS_VOLUME_DATA_BUFFER nd = ntfsData(hv);
+    NTFS_VOLUME_DATA_BUFFER nd;
+    { DWORD br0 = 0; if (!havePre || !DeviceIoControl(hv, FSCTL_GET_NTFS_VOLUME_DATA, nullptr, 0, &nd, sizeof(nd), &br0, nullptr)) nd = havePre ? preNd : ntfsData(hv); }
     uint64_t bps = nd.BytesPerSector, bpc = nd.BytesPerCluster;
     uint64_t totalClusters = (uint64_t)nd.TotalClusters.QuadPart;
     uint64_t volBytes = (uint64_t)nd.NumberSectors.QuadPart * bps + bps;  // + backup boot sector
     GET_LENGTH_INFORMATION gli; DWORD br = 0;
     if (DeviceIoControl(hv, IOCTL_DISK_GET_LENGTH_INFO, nullptr, 0, &gli, sizeof(gli), &br, nullptr))
         volBytes = (uint64_t)gli.Length.QuadPart;
-    std::vector<uint8_t> bits = volumeBitmap(hv, totalClusters);
+    std::vector<uint8_t> bits;
+    if (havePre) {   // after the lock nothing changes any more; re-read the bitmap when the system allows it
+        bits = tryVolumeBitmap(hv, totalClusters);
+        if (bits.empty()) { bits = preBits; pr(L"note: using the cluster bitmap read just before the lock\n"); }
+    } else bits = volumeBitmap(hv, totalClusters);
 
     uint64_t totalChunks = (volBytes + CHUNK - 1) / CHUNK;
     uint64_t clustersPerChunk = CHUNK / bpc;

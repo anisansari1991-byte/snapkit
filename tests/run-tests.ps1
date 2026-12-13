@@ -288,10 +288,11 @@ foreach ($lbl in 'encsnap','x86novss','rot2') { $r = Run $sk @('list'); $n = Sna
 # --- GUI
 $gui = Join-Path $bin 'SnapKit.exe'
 Result 'GUI exe properties: company Anis Ansari' ((Get-Item $gui).VersionInfo.CompanyName -eq 'Anis Ansari')
+$env:SK_GUI_TRACE = "$logs\gui-trace.txt"
 foreach ($g in 'SnapKit.exe', 'SnapKit32.exe') {
     $glog = "$logs\gui-selftest-$g.txt"
     $p = Start-Process (Join-Path $bin $g) -ArgumentList @('--selftest', "`"$glog`"") -Wait -PassThru
-    if (Test-Path $glog) { Get-Content $glog | ForEach-Object { Log "  gui: $_" } }
+    if (Test-Path $glog) { Get-Content $glog | ForEach-Object { Log "  gui: $_" } } else { Log "  (no selftest log; exit code $($p.ExitCode) = 0x$('{0:X8}' -f $p.ExitCode))" }
     Result "GUI $g --selftest (English -> Arabic RTL -> English)" ($p.ExitCode -eq 0 -and (Test-Path $glog) -and ((Get-Content $glog -Raw) -match '\b0 failure')) "exit=$($p.ExitCode)"
 }
 Add-Type -TypeDefinition @"
@@ -300,11 +301,21 @@ public static class SkW32 {
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string c, string t);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+  public delegate bool EnumProc(IntPtr h, IntPtr p);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr p);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+  public static IntPtr FindByClass(string cls) {
+    IntPtr found = IntPtr.Zero;
+    EnumWindows((h, p) => { var sb = new StringBuilder(256); GetClassName(h, sb, 256); if (sb.ToString() == cls) { found = h; return false; } return true; }, IntPtr.Zero);
+    return found;
+  }
 }
 "@
 $p = Start-Process $gui -PassThru
 $h = [IntPtr]::Zero
-for ($i = 0; $i -lt 40 -and $h -eq [IntPtr]::Zero; $i++) { Start-Sleep -Milliseconds 500; $h = [SkW32]::FindWindow('SnapKitMain', $null) }
+for ($i = 0; $i -lt 40 -and $h -eq [IntPtr]::Zero; $i++) { Start-Sleep -Milliseconds 500; $h = [SkW32]::FindByClass('SnapKitMain') }
+Log "  GUI process exited: $($p.HasExited)"
 $sb = New-Object System.Text.StringBuilder 256
 if ($h -ne [IntPtr]::Zero) { [void][SkW32]::GetWindowText($h, $sb, 256) }
 Result 'GUI starts (window found by class)' ($h -ne [IntPtr]::Zero) $sb.ToString()
@@ -314,6 +325,8 @@ if ($h -ne [IntPtr]::Zero) { [void][SkW32]::PostMessage($h, 0x0010, [IntPtr]::Ze
 $exited = $p.WaitForExit(20000)
 Result 'GUI closes on WM_CLOSE' $exited
 if (-not $exited) { try { $p.Kill() } catch {} }
+Remove-Item Env:SK_GUI_TRACE -ErrorAction SilentlyContinue
+if (Test-Path "$logs\gui-trace.txt") { Get-Content "$logs\gui-trace.txt" | ForEach-Object { Log "  trace: $_" } }
 
 # ---------------------------------------------------------------- 7. full setup on a fresh disk
 DiskPart @("select vdisk file=`"$vdir\store.vhdx`"", "detach vdisk") | Out-Null   # avoid two SNAPSTORE volumes

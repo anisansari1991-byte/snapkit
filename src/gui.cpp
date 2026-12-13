@@ -153,6 +153,14 @@ static std::string toUtf8(const std::wstring& w) {
     int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
     std::string s(n, 0); WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), &s[0], n, nullptr, nullptr); return s;
 }
+// optional start-up trace for CI diagnostics: set SK_GUI_TRACE=<file>
+static void trace(const std::wstring& t) {
+    wchar_t p[MAX_PATH] = {0};
+    if (!GetEnvironmentVariableW(L"SK_GUI_TRACE", p, MAX_PATH)) return;
+    HANDLE f = CreateFileW(p, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    std::string u = toUtf8(t + L"\r\n"); DWORD w; WriteFile(f, u.data(), (DWORD)u.size(), &w, nullptr); CloseHandle(f);
+}
 static std::wstring hexPw(const std::wstring& pw) {   // passed as SK_PASSWORD=hex:..., never on the command line
     std::string u = toUtf8(pw); static const wchar_t* H = L"0123456789abcdef"; std::wstring r = L"hex:";
     for (unsigned char c : u) { r += H[c >> 4]; r += H[c & 15]; }
@@ -720,8 +728,20 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 // ---------------------------------------------------------------- self test
 static int selftest(const std::wstring& logPath) {
-    std::wstring log; int fails = 0;
-    auto check = [&](const wchar_t* name, bool ok) { log += (ok ? L"PASS  " : L"FAIL  "); log += name; log += L"\r\n"; if (!ok) ++fails; };
+    int fails = 0;
+    HANDLE lf = CreateFileW(logPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, 0, nullptr);
+    auto put = [&](const std::wstring& line) {
+        trace(line);
+        if (lf == INVALID_HANDLE_VALUE) return;
+        std::string u = toUtf8(line + L"\r\n"); DWORD wr; WriteFile(lf, u.data(), (DWORD)u.size(), &wr, nullptr); FlushFileBuffers(lf);
+    };
+    if (lf != INVALID_HANDLE_VALUE) { DWORD wr; WriteFile(lf, "\xEF\xBB\xBF", 3, &wr, nullptr); }
+#ifdef _WIN64
+    put(L"SnapKit GUI selftest (64-bit build)");
+#else
+    put(L"SnapKit GUI selftest (32-bit build)");
+#endif
+    auto check = [&](const wchar_t* name, bool ok) { put(std::wstring(ok ? L"PASS  " : L"FAIL  ") + name); if (!ok) ++fails; };
     auto text = [](HWND hw) { int n = GetWindowTextLengthW(hw); std::wstring s(n + 1, 0); GetWindowTextW(hw, &s[0], n + 1); s.resize(n); return s; };
     auto sbText = [](int part) { wchar_t b[512] = {0}; SendMessageW(g_status, SB_GETTEXTW, part, (LPARAM)b); return std::wstring(b); };
     bool complete = sizeof(STRINGS) / sizeof(STRINGS[0]) == S_COUNT;
@@ -748,14 +768,13 @@ static int selftest(const std::wstring& logPath) {
     check(L"back to English: button text", text(g_btn[0]) == L"Refresh" && text(g_btn[NBUTTONS - 1]) == STRINGS[S_LANG].en);
     check(L"About text has credit + email (EN, AR)", std::wstring(STRINGS[S_ABOUT_TEXT].en).find(EMAIL) != std::wstring::npos &&
           std::wstring(STRINGS[S_ABOUT_TEXT].ar).find(CREDIT) != std::wstring::npos && std::wstring(STRINGS[S_ABOUT_TEXT].ar).find(EMAIL) != std::wstring::npos);
-    wchar_t buf[64]; swprintf(buf, 64, L"%d failure(s)\r\n", fails); log += buf;
-    std::string u = toUtf8(log);
-    HANDLE f = CreateFileW(logPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
-    if (f != INVALID_HANDLE_VALUE) { DWORD wr; WriteFile(f, "\xEF\xBB\xBF", 3, &wr, nullptr); WriteFile(f, u.data(), (DWORD)u.size(), &wr, nullptr); CloseHandle(f); }
+    wchar_t buf[64]; swprintf(buf, 64, L"%d failure(s)", fails); put(buf);
+    if (lf != INVALID_HANDLE_VALUE) CloseHandle(lf);
     return fails ? 1 : 0;
 }
 
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int show) {
+    trace(std::wstring(L"start: ") + GetCommandLineW());
     int argc = 0; LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     std::wstring selfLog; int lang = -1;
     for (int i = 1; i < argc; ++i) {
@@ -787,11 +806,15 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int show) {
     RegisterClassExW(&dc);
     g_lang = lang;
     g_main = CreateWindowExW(rtlEx(), APP_CLASS, T(S_TITLE), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 900, 620, nullptr, nullptr, hi, nullptr);
-    if (!g_main) return 2;
+    if (!g_main) { trace(L"CreateWindowEx failed " + std::to_wstring(GetLastError())); return 2; }
+    trace(L"main window created");
     buildControls();
+    trace(L"controls built");
     if (g_selftest) {
         if (selfLog.empty()) { wchar_t t[MAX_PATH]; GetTempPathW(MAX_PATH, t); selfLog = std::wstring(t) + L"snapkit-gui-selftest.txt"; }
+        trace(L"selftest log: " + selfLog);
         int rc = selftest(selfLog);
+        trace(L"selftest rc=" + std::to_wstring(rc));
         DestroyWindow(g_main);
         return rc;
     }

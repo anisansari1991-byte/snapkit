@@ -15,13 +15,12 @@ set SNAP=
 set DISK=
 if /i "%~1"=="/auto" (set AUTO=1& set SNAP=%~2& set DISK=%~3)
 rem restore password (skipped when the restore menu already asked, or when none is set)
-if not defined SK_PASSWORD (
-  set SKPW=
-  for /f "delims=" %%p in ('%SK% password prompt') do set "SKPW=%%p"
-  if not defined SKPW (echo Wrong or missing restore password. & exit /b 20)
-  if /i not "!SKPW!"=="NOPASS" set "SK_PASSWORD=!SKPW!"
-  set SKPW=
-)
+set SKPW=
+if not defined SK_PASSWORD for /f "delims=" %%p in ('%SK% password prompt') do set "SKPW=%%p"
+if not defined SK_PASSWORD if not defined SKPW goto nopass
+if /i "%SKPW%"=="NOPASS" set SKPW=
+if defined SKPW set "SK_PASSWORD=%SKPW%"
+set SKPW=
 echo.
 echo ===================== SnapKit Rescue - new disk =====================
 echo        Developed by Anis Ansari  -  anis.ansari1991@gmail.com
@@ -139,3 +138,7 @@ if exist %WL%:\Windows\System32\config\SYSTEM (
 )
 del "%DP%" 2>nul
 exit /b 0
+
+:nopass
+echo Wrong or missing restore password.
+exit /b 20

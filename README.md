@@ -1,4 +1,35 @@
-# SnapKit 0.2 (Phase 0 prototype)
+# SnapKit 0.5a
+Developed by Anis Ansari - anis.ansari1991@gmail.com
+
+## New in 0.5a
+- **GUI `SnapKit.exe`** (Win32, no third-party code): list snapshots from every store, create (pick drives, label,
+  encrypt), verify, delete, restore (data drives directly; the Windows drive via a one-time boot into SnapKit Restore),
+  browse files + extract, label, lock/unlock, password (set / remove / forgotten-password reset), stores & disks, About.
+  **English and Arabic**, switched live in the same window; Arabic is a mirrored right-to-left layout (WS_EX_LAYOUTRTL).
+  Footer and About show "Developed by Anis Ansari" and anis.ansari1991@gmail.com. `SnapKit.exe --selftest` checks it headless.
+- **Restore password** (`snapkit password set|clear|check|status`): needed for restore and delete in the CLI, the GUI,
+  and the WinPE restore menu / rescue.cmd. Stored only as PBKDF2-SHA256 (150,000 rounds, Windows CNG
+  BCryptDeriveKeyPBKDF2 loaded at runtime, own PBKDF2 fallback) in `%ProgramData%\SnapKit\auth.dat`, with a copy in each store.
+- **Password reset by challenge-response**: `snapkit reset-request` prints a request code (install ID + random nonce +
+  checksum, base32). Anis signs it with the vendor-only tool `tools/skreset` (private key never in git), the customer runs
+  `snapkit reset-apply <code> [--new <pw>]`. Codes are single-use and bound to that request.
+  **Choice: ECDSA P-256 via Windows CNG** (present on Windows 7, no own big-number code to get wrong) instead of Ed25519.
+  The public key is the build-time constant `SK_RESET_PUBKEY_HEX` (`src/sk_pubkey.h`, or `SK_RESET_PUBKEY=... ./build.sh`).
+  The repository only contains a TEST key pair (`tests/keys`) for CI.
+- **AES-256-GCM encrypted snapshots** (`create --encrypt`, `store-init X: --encrypt`, `store-encrypt on|off`): random data
+  key per snapshot -> wrapped by a master key -> wrapped by the restore-password key AND by a per-PC recovery key
+  (DPAPI, local machine). So a password reset keeps every snapshot readable. Every stored chunk is encrypted and
+  authenticated (record header = additional data). 0.4 images still read.
+- **Single file / folder restore**: `snapkit files <#> [path]`, `snapkit extract <#> <path> <dest>`. Own read-only NTFS
+  reader (MFT scan, resident and non-resident data, fragmented and sparse files). NTFS-compressed, EFS, reparse points
+  (links, WOF/dedup files) are reported as unsupported and skipped.
+- **Label and lock**: `snapkit label <#> "text"`, `snapkit lock|unlock <#>`. Locked snapshots are never removed by
+  rotation or `delete` (and are read-only on disk).
+- `create --novss`: snapshot a data drive by locking it instead of VSS (WinPE, 32-bit engine on 64-bit Windows).
+- CI compiles everything from source (`build.sh`, mingw-w64, x86 + x64) and tests those throw-away builds.
+  Files in `bin/` are the old signed 0.4 release and are not used by the tests.
+
+## Earlier notes (0.2 - 0.4)
 
 ## Easiest install (new in 0.2): SnapKitSetup.exe
 1. Copy **bin/SnapKitSetup.exe** to the PC (or VM). Right-click it and choose **Run as administrator**.
