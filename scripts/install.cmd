@@ -73,13 +73,15 @@ echo %GUID%>"%ProgramFiles%\SnapKit\bootentry.txt"
 rem --- 4. hide the store partition ----------------------------------------
 (
  echo select volume %LTR%
+ echo remove letter=%LTR% noerr
  rem the disk can be GPT or MBR whatever the firmware is, so try both; NOERR lets the wrong one fail quietly
  echo set id=de94bba4-06d1-4d40-a16a-bfd50179d6ac override noerr
- echo gpt attributes=0x8000000000000001 noerr
  echo set id=27 override noerr
- echo remove letter=%LTR% noerr
+ rem last line: GPT only (on MBR it is a syntax error, which ends the script - nothing comes after it)
+ echo gpt attributes=0x8000000000000001
 ) > "%DP%"
-diskpart /s "%DP%" >nul
+diskpart /s "%DP%" > "%TEMP%\snapkit_hide.log" 2>&1
+if exist %LTR%:\ (echo WARNING: could not hide the store partition %LTR%: - see %TEMP%\snapkit_hide.log) else (echo Store partition hidden.)
 del "%DP%"
 
 rem --- 5. first snapshot ---------------------------------------------------
