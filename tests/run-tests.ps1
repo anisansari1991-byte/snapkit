@@ -289,7 +289,7 @@ foreach ($lbl in 'encsnap','x86novss','rot2') { $r = Run $sk @('list'); $n = Sna
 $gui = Join-Path $bin 'SnapKit.exe'
 Result 'GUI exe properties: company Anis Ansari' ((Get-Item $gui).VersionInfo.CompanyName -eq 'Anis Ansari')
 $env:SK_GUI_TRACE = "$logs\gui-trace.txt"
-foreach ($g in 'SnapKit.exe', 'SnapKit32.exe') {
+foreach ($g in 'SnapKit.exe', 'SnapKit-x86.exe') {
     $glog = "$logs\gui-selftest-$g.txt"
     $p = Start-Process (Join-Path $bin $g) -ArgumentList @('--selftest', "`"$glog`"") -Wait -PassThru
     if (Test-Path $glog) { Get-Content $glog | ForEach-Object { Log "  gui: $_" } } else { Log "  (no selftest log; exit code $($p.ExitCode) = 0x$('{0:X8}' -f $p.ExitCode))" }
@@ -360,6 +360,9 @@ Result 'Apps list: publisher Anis Ansari + email' ($arp -and $arp.Publisher -eq 
 Result 'drives.txt = Y:' ((Get-Content "$env:ProgramFiles\SnapKit\drives.txt" -ErrorAction SilentlyContinue) -match 'Y:')
 Result 'Program Files\SnapKit installed' (Test-Path "$env:ProgramFiles\SnapKit\snapkit64.exe")
 Result 'GUI SnapKit.exe installed' (Test-Path "$env:ProgramFiles\SnapKit\SnapKit.exe")
+$glog = "$logs\gui-selftest-installed.txt"
+$p = Start-Process "$env:ProgramFiles\SnapKit\SnapKit.exe" -ArgumentList @('--selftest', "`"$glog`"") -Wait -PassThru
+Result 'installed GUI (32-bit, from setup) passes --selftest' ($p.ExitCode -eq 0 -and (Test-Path $glog) -and ((Get-Content $glog -Raw) -match '32-bit build') -and ((Get-Content $glog -Raw) -match '\b0 failure'))
 $r = Run "$env:ProgramFiles\SnapKit\snapkit64.exe" @('restore-at-boot')
 $bm = Run 'bcdedit.exe' @('/enum','{bootmgr}')
 Result 'restore-at-boot sets a one-time boot into SnapKit Restore' ($r.code -eq 0 -and $bm.out -match 'bootsequence')

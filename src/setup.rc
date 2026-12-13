@@ -2,7 +2,7 @@
 1 24 "setup.manifest"
 IDR_SNAPKIT32   RCDATA "../out/snapkit32.exe"
 IDR_SNAPKIT64   RCDATA "../out/snapkit64.exe"
-IDR_GUI         RCDATA "../out/SnapKit32.exe"
+IDR_GUI         RCDATA "../out/SnapKit-x86.exe"
 IDR_INSTALL     RCDATA "../scripts/install.cmd"
 IDR_SNAPNOW     RCDATA "../scripts/snapshot-now.cmd"
 IDR_DAILY       RCDATA "../scripts/schedule-daily.cmd"

@@ -16,8 +16,8 @@ for t in x86_64:64 i686:32; do
   # engine (CLI): VSS + volume bitmap + LZNT1 + AES-GCM/ECDSA/PBKDF2 (CNG) + NTFS reader
   $a-w64-mingw32-g++ $CXXFLAGS $KEYDEF src/snapkit.cpp src/sk_crypto.cpp src/sk_ntfs.cpp sk_res$b.o -o "$OUT/snapkit$b.exe" \
      -lole32 -loleaut32 -luuid -lbcrypt -lcrypt32
-  # GUI (Win32): SnapKit.exe = 64-bit, SnapKit32.exe = 32-bit
-  g=SnapKit; [ "$b" = 32 ] && g=SnapKit32
+  # GUI (Win32): SnapKit.exe = 64-bit, SnapKit-x86.exe = 32-bit (not "SnapKit32": Windows names ignore case and snapkit32.exe is the engine)
+  g=SnapKit; [ "$b" = 32 ] && g=SnapKit-x86
   $a-w64-mingw32-g++ $CXXFLAGS -mwindows src/gui.cpp gui_res$b.o -o "$OUT/$g.exe" -lcomctl32 -lshell32 -lole32 -luuid
   rm -f sk_res$b.o gui_res$b.o
 done
