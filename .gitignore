@@ -1,0 +1,3 @@
+*.pfx
+dist/
+logs/

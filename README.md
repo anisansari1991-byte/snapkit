@@ -1,0 +1,63 @@
+# SnapKit 0.2 (Phase 0 prototype)
+
+## Easiest install (new in 0.2): SnapKitSetup.exe
+1. Copy **bin/SnapKitSetup.exe** to the PC (or VM). Right-click it and choose **Run as administrator**.
+2. Answer 3 questions: the drive (C), the GB for the hidden store (30), and the daily snapshot time (13:00 or N). Type **YES**.
+3. Setup builds the restore system on its own from that PC's built-in **Windows Recovery image (winre.wim)** using Windows' own DISM. **No ADK needed.**
+   - If a PC has no winre.wim (some OEMs remove it), put an ADK-built `boot.wim` + `boot.sdi` next to SnapKitSetup.exe; setup will use them.
+4. Done: hidden partition, "SnapKit Restore" boot entry, first snapshot, daily task, certificate trusted.
+
+
+A driver-free snapshot and restore tool for Windows 7, 8, 8.1, 10 and 11, in both 32 and 64 bit.
+It needs no kernel driver, so no EV certificate. Every tool used is free.
+
+## How it works
+1. **Snapshot**: `snapkit create C:` uses Windows VSS to freeze C: and copies the used parts of the drive, compressed, to a hidden partition called **SNAPSTORE**. The newest 5 are kept; older ones are deleted automatically when space runs out.
+2. **Restore**: at every boot, Windows shows a **"SnapKit Restore"** menu for 5 seconds. It starts a small WinPE system from the hidden partition. Pick a snapshot number and the whole drive goes back to that point. This works even if Windows itself is corrupted.
+
+## Folder contents
+| Path | What it is |
+|---|---|
+| src/snapkit.cpp | Full C++ source code |
+| src/setup.cpp, setup.rc, setup.manifest | Source of SnapKitSetup.exe |
+| bin/SnapKitSetup.exe | One-file installer (all files embedded) |
+| bin/snapkit64.exe, bin/snapkit32.exe | Ready builds, signed with the SnapKit certificate |
+| scripts/install.cmd | Creates the hidden partition, adds the boot menu entry, takes the first snapshot |
+| scripts/snapshot-now.cmd | Takes a snapshot now |
+| scripts/schedule-daily.cmd | Takes an automatic snapshot every day |
+| scripts/trust-cert.cmd | Makes a PC trust the SnapKit certificate |
+| scripts/uninstall.cmd | Removes the boot entry and the scheduled task |
+| winpe/build-winpe.cmd, restore-menu.cmd | Build the restore system (boot.wim) |
+| cert/SnapKit.pfx | Signing certificate with its private key. The password is kept separately; never share it. |
+| cert/SnapKit.cer | Public certificate, for trusting it on PCs |
+| build.sh | Builds from source on Linux with free mingw-w64 |
+
+## Step 1: Build the restore system once, on your own PC
+1. Install these from Microsoft for free: **Windows ADK** and the **Windows PE add-on**.
+   For 32-bit, use the ADK for Windows 10 version 2004.
+2. Open "Deployment and Imaging Tools Environment" as Administrator.
+3. Run `winpe\build-winpe.cmd amd64` (or `x86`). This creates `dist\amd64\boot.wim` and `boot.sdi`.
+
+## Step 2: Install on a PC (TEST IN A VIRTUALBOX VM FIRST)
+1. Copy these into one folder: `bin\snapkit32.exe`, `bin\snapkit64.exe`, `scripts\*.cmd`, and from dist, `boot.wim` and `boot.sdi`. Use the boot.wim that matches the PC's Windows bitness.
+2. Open cmd as Administrator and run `install.cmd C 150`. This takes 150 GB from C: for the hidden partition.
+3. Optional: `trust-cert.cmd` and `schedule-daily.cmd 13:00`.
+
+## Daily use
+- `snapkit64 create C: --desc "before update"`: take a snapshot
+- `snapkit64 list`: see snapshots
+- `snapkit64 verify 2`: check snapshot #2
+- To restore: restart the PC, choose **SnapKit Restore**, type the number, then type YES.
+- To snapshot D: or E: as well: `snapkit64 create D:`
+
+## About the signature
+- The exe files are signed with a **free self-signed** certificate. On PCs where you run trust-cert.cmd, the publisher shows as "SnapKit (Anis Ansari)".
+- On other PCs, Windows will show "Unknown publisher" but the program still runs, because it isn't a driver.
+- A paid certificate is only needed if you sell it publicly and want SmartScreen to show no warning. That's optional.
+
+## Limits in this version (Phase 0)
+- Each snapshot is a full image. Incremental snapshots (changed data only) come in Phase 1.
+- Restore takes a few minutes. It is not instant like Eazy Fix.
+- NTFS only. BitLocker must be suspended before install.
+- On old MBR disks, a maximum of 4 primary partitions.
+- **Tested only by compiling. Test it on a VM before using it on a real PC.**

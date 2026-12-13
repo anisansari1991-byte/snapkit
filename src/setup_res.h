@@ -1,0 +1,9 @@
+#define IDR_SNAPKIT32   101
+#define IDR_SNAPKIT64   102
+#define IDR_INSTALL     103
+#define IDR_SNAPNOW     104
+#define IDR_DAILY       105
+#define IDR_UNINSTALL   106
+#define IDR_TRUST       107
+#define IDR_CER         108
+#define IDR_RESTOREMENU 109

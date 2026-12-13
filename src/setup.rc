@@ -1,0 +1,28 @@
+#include "setup_res.h"
+1 24 "setup.manifest"
+IDR_SNAPKIT32   RCDATA "../bin/snapkit32.exe"
+IDR_SNAPKIT64   RCDATA "../bin/snapkit64.exe"
+IDR_INSTALL     RCDATA "../scripts/install.cmd"
+IDR_SNAPNOW     RCDATA "../scripts/snapshot-now.cmd"
+IDR_DAILY       RCDATA "../scripts/schedule-daily.cmd"
+IDR_UNINSTALL   RCDATA "../scripts/uninstall.cmd"
+IDR_TRUST       RCDATA "../scripts/trust-cert.cmd"
+IDR_CER         RCDATA "../cert/SnapKit.cer"
+IDR_RESTOREMENU RCDATA "../winpe/restore-menu.cmd"
+1 VERSIONINFO
+FILEVERSION 0,2,0,0
+PRODUCTVERSION 0,2,0,0
+BEGIN
+ BLOCK "StringFileInfo"
+ BEGIN
+  BLOCK "040904B0"
+  BEGIN
+   VALUE "CompanyName", "Anis Ansari"
+   VALUE "FileDescription", "SnapKit Setup"
+   VALUE "FileVersion", "0.2"
+   VALUE "ProductName", "SnapKit"
+   VALUE "ProductVersion", "0.2"
+  END
+ END
+ BLOCK "VarFileInfo" BEGIN VALUE "Translation", 0x409, 1200 END
+END
