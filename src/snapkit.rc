@@ -1,0 +1,19 @@
+1 VERSIONINFO
+FILEVERSION 0,4,0,0
+PRODUCTVERSION 0,4,0,0
+BEGIN
+ BLOCK "StringFileInfo"
+ BEGIN
+  BLOCK "040904B0"
+  BEGIN
+   VALUE "CompanyName", "Anis Ansari"
+   VALUE "FileDescription", "SnapKit snapshot and restore engine"
+   VALUE "FileVersion", "0.4"
+   VALUE "ProductName", "SnapKit"
+   VALUE "ProductVersion", "0.4"
+   VALUE "LegalCopyright", "Copyright (C) 2026 Anis Ansari"
+   VALUE "Comments", "Developed by Anis Ansari - anis.ansari1991@gmail.com"
+  END
+ END
+ BLOCK "VarFileInfo" BEGIN VALUE "Translation", 0x409, 1200 END
+END

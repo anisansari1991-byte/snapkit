@@ -2,8 +2,11 @@
 setlocal EnableDelayedExpansion
 rem ==========================================================================
 rem  SnapKit installer  -  run as Administrator on the target PC
-rem  Usage:  install.cmd <drive-to-shrink> <store-size-GB>
-rem  Example: install.cmd C 150
+rem  Usage:  install.cmd <drive-to-shrink> <store-size-GB> ["drives-to-protect"] [external-store-drive]
+rem  Example: install.cmd C 150                 (protect C:, snapshots on the hidden partition)
+rem           install.cmd C 150 "C:,D:"         (protect C: and D:)
+rem           install.cmd C 2 "C:,D:" E         (snapshots on drive E: - second HDD / USB HDD)
+rem  SnapKit - Developed by Anis Ansari - anis.ansari1991@gmail.com
 rem  Needs in the same folder: snapkit32.exe, snapkit64.exe,
 rem                            boot.wim + boot.sdi  (from build-winpe.cmd)
 rem ==========================================================================
@@ -13,6 +16,11 @@ rem take only the letter: "C", "C:" and "C:\" all mean drive C (never use %~d1, 
 set ARG1=%~1
 set SRC=%ARG1:~0,1%:
 if not exist %SRC%\ (echo Drive %SRC% not found. & exit /b 1)
+set PROTECT=%~3
+if "%PROTECT%"=="" set PROTECT=%SRC%
+set EXT=%~4
+if not "%EXT%"=="" set EXT=%EXT:~0,1%
+if not "%EXT%"=="" if not exist %EXT%:\ (echo Store drive %EXT%: not found. & exit /b 1)
 set SIZEMB=%~2
 set /a SIZEMB=SIZEMB*1024
 set HERE=%~dp0
@@ -46,7 +54,7 @@ rem --- 2. copy program + WinPE restore system ----------------------------
 mkdir "%ProgramFiles%\SnapKit" 2>nul
 copy /y "%HERE%snapkit32.exe" "%ProgramFiles%\SnapKit\" >nul
 copy /y "%HERE%snapkit64.exe" "%ProgramFiles%\SnapKit\" >nul
-for %%F in (snapshot-now.cmd schedule-daily.cmd uninstall.cmd trust-cert.cmd SnapKit.cer) do if exist "%HERE%%%F" copy /y "%HERE%%%F" "%ProgramFiles%\SnapKit\" >nul
+for %%F in (snapshot-now.cmd schedule-daily.cmd uninstall.cmd trust-cert.cmd make-rescue-usb.cmd SnapKit.cer) do if exist "%HERE%%%F" copy /y "%HERE%%%F" "%ProgramFiles%\SnapKit\" >nul
 mkdir %LTR%:\sources %LTR%:\boot %LTR%:\snapkit 2>nul
 if not defined SK_WIM set SK_WIM=%HERE%boot.wim
 if not defined SK_SDI set SK_SDI=%HERE%boot.sdi
@@ -58,7 +66,7 @@ bcdedit /enum {ramdiskoptions} >nul 2>&1 || bcdedit /create {ramdiskoptions} /d 
 bcdedit /set {ramdiskoptions} ramdisksdidevice partition=%LTR%: >nul
 bcdedit /set {ramdiskoptions} ramdisksdipath \boot\boot.sdi >nul
 set GUID=
-for /f "tokens=2 delims={}" %%G in ('bcdedit /create /d "SnapKit Restore" /application osloader') do set GUID={%%G}
+for /f "tokens=2 delims={}" %%G in ('bcdedit /create /d "SnapKit Restore - by Anis Ansari" /application osloader') do set GUID={%%G}
 if not defined GUID (echo Could not create boot entry. & exit /b 4)
 bcdedit /set %GUID% device ramdisk=[%LTR%:]\sources\boot.wim,{ramdiskoptions} >nul
 bcdedit /set %GUID% osdevice ramdisk=[%LTR%:]\sources\boot.wim,{ramdiskoptions} >nul
@@ -84,10 +92,29 @@ diskpart /s "%DP%" > "%TEMP%\snapkit_hide.log" 2>&1
 if exist %LTR%:\ (echo WARNING: could not hide the store partition %LTR%: - see %TEMP%\snapkit_hide.log) else (echo Store partition hidden.)
 del "%DP%"
 
-rem --- 5. first snapshot ---------------------------------------------------
+rem --- 5. where snapshots go + which drives -----------------------------------
+echo %PROTECT%>"%ProgramFiles%\SnapKit\drives.txt"
+if not "%EXT%"=="" (
+  "%ProgramFiles%\SnapKit\%EXE%" store-init %EXT%: --default || (echo Could not use %EXT%: as the snapshot store. & exit /b 6)
+)
+
+rem --- 6. "Apps and Features" entry -------------------------------------------
+set ARP=HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SnapKit
+reg add "%ARP%" /f /v DisplayName /d "SnapKit - Snapshot and Restore" >nul
+reg add "%ARP%" /f /v DisplayVersion /d "0.4" >nul
+reg add "%ARP%" /f /v Publisher /d "Anis Ansari" >nul
+reg add "%ARP%" /f /v Contact /d "anis.ansari1991@gmail.com" >nul
+reg add "%ARP%" /f /v HelpLink /d "mailto:anis.ansari1991@gmail.com" >nul
+reg add "%ARP%" /f /v Comments /d "Developed by Anis Ansari" >nul
+reg add "%ARP%" /f /v InstallLocation /d "%ProgramFiles%\SnapKit" >nul
+reg add "%ARP%" /f /v UninstallString /d "\"%ComSpec%\" /c \"\"%ProgramFiles%\SnapKit\uninstall.cmd\"\"" >nul
+reg add "%ARP%" /f /v NoModify /t REG_DWORD /d 1 >nul
+reg add "%ARP%" /f /v NoRepair /t REG_DWORD /d 1 >nul
+
+rem --- 7. first snapshot ---------------------------------------------------
 echo.
-echo Taking the first snapshot of %SRC% ...
-"%ProgramFiles%\SnapKit\%EXE%" create %SRC% --keep 5 --desc "First snapshot after install"
+echo Taking the first snapshot of %PROTECT% ...
+"%ProgramFiles%\SnapKit\%EXE%" create %PROTECT% --keep 5 --desc "First snapshot after install"
 if errorlevel 1 (
   echo.
   echo WARNING: SnapKit is installed but the first snapshot FAILED - most likely the store is too small.

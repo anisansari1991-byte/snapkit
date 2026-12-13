@@ -7,3 +7,5 @@
 #define IDR_TRUST       107
 #define IDR_CER         108
 #define IDR_RESTOREMENU 109
+#define IDR_RESCUE      110
+#define IDR_MAKEUSB     111

@@ -1,3 +1,4 @@
+// SnapKitSetup.exe - one-file installer  -  Developed by Anis Ansari (anis.ansari1991@gmail.com)
 // SnapKitSetup.exe - one-file installer for SnapKit (Windows 7/8/8.1/10/11, 32 + 64 bit)
 // Written from scratch. Free toolchain: mingw-w64.
 //
@@ -131,7 +132,8 @@ static bool buildFromWinRE(const wstring& work, const wstring& exeName, wstring&
     }
     wstring s32 = mnt + L"\\Windows\\System32";
     bool good = extractRes(exeName == L"snapkit64.exe" ? IDR_SNAPKIT64 : IDR_SNAPKIT32, s32 + L"\\snapkit.exe")
-             && extractRes(IDR_RESTOREMENU, s32 + L"\\restore-menu.cmd");
+             && extractRes(IDR_RESTOREMENU, s32 + L"\\restore-menu.cmd")
+             && extractRes(IDR_RESCUE, s32 + L"\\rescue.cmd");
     std::string ini = "[LaunchApps]\r\n";
     if (exists(s32 + L"\\wpeinit.exe")) ini += "%SYSTEMROOT%\\System32\\wpeinit.exe\r\n";
     ini += "%SYSTEMROOT%\\System32\\cmd.exe, /c %SYSTEMROOT%\\System32\\restore-menu.cmd\r\n";
@@ -151,7 +153,9 @@ static bool buildFromWinRE(const wstring& work, const wstring& exeName, wstring&
 int wmain() {
     SetConsoleTitleW(L"SnapKit Setup");
     wprintf(L"==============================================\n"
-            L"   SnapKit Setup 0.3  -  snapshot & restore\n"
+            L"   SnapKit Setup 0.4  -  snapshot & restore\n"
+            L"   Developed by Anis Ansari\n"
+            L"   Contact: anis.ansari1991@gmail.com\n"
             L"==============================================\n\n");
     if (!isAdmin()) { wprintf(L"Please right-click SnapKitSetup.exe and choose 'Run as administrator'.\n"); system("pause"); return 1; }
 
@@ -170,27 +174,75 @@ int wmain() {
     wstring here = dirOf(self);
 
     // ---- questions --------------------------------------------------------------------
-    wstring drive = ask(L"Drive to protect and take space from", L"C");
-    if (drive.size() >= 1) drive = drive.substr(0, 1);
-    ULARGE_INTEGER fr{}, tot{};
-    GetDiskFreeSpaceExW((drive + L":\\").c_str(), &fr, &tot, nullptr);
-    wprintf(L"  %ls: has %llu GB free of %llu GB.\n", drive.c_str(), fr.QuadPart >> 30, tot.QuadPart >> 30);
-    uint64_t usedGB = (tot.QuadPart - fr.QuadPart + (1ull << 30) - 1) >> 30, freeGB = fr.QuadPart >> 30;
-    uint64_t minGB = usedGB * 3 / 4 + 2;              // compressed snapshot (~70% of used) + restore system (~1 GB)
-    uint64_t sugGB = usedGB + 2;                       // room for 1-2 snapshots
-    if (sugGB + 5 > freeGB) sugGB = minGB;
-    wchar_t sug[32]; swprintf(sug, 32, L"%llu", (unsigned long long)sugGB);
-    wstring gb;
+    auto usedGBof = [](wchar_t L, uint64_t* freeOut) -> uint64_t {
+        ULARGE_INTEGER fr{}, tot{};
+        wchar_t root[4] = { L, L':', L'\\', 0 };
+        if (!GetDiskFreeSpaceExW(root, &fr, &tot, nullptr)) return 0;
+        if (freeOut) *freeOut = fr.QuadPart >> 30;
+        return (tot.QuadPart - fr.QuadPart + (1ull << 30) - 1) >> 30;
+    };
+    // drives to protect: "C" or "C,D" or "C D"
+    wstring protect, drive;
+    uint64_t usedGB = 0;
     for (;;) {
-        gb = ask(L"GB for the hidden SnapKit store", sug);
-        uint64_t g = (uint64_t)_wtoi64(gb.c_str());
-        if (g < minGB)          { wprintf(L"  ! too small: %ls: uses %llu GB, so the store needs at least %llu GB.\n", drive.c_str(), (unsigned long long)usedGB, (unsigned long long)minGB); continue; }
-        if (g + 3 > freeGB)     { wprintf(L"  ! %ls: has only %llu GB free (3 GB must stay free).\n", drive.c_str(), (unsigned long long)freeGB); if (minGB + 3 > freeGB) { wprintf(L"  Free up space on %ls: first.\n", drive.c_str()); system("pause"); return 1; } continue; }
-        break;
+        wstring in = ask(L"Drives to protect (example: C  or  C,D)", L"C");
+        protect.clear(); usedGB = 0; bool bad = false;
+        for (wchar_t c : in) {
+            if (!iswalpha(c)) continue;
+            c = (wchar_t)towupper(c);
+            wchar_t root[4] = { c, L':', L'\\', 0 };
+            if (GetDriveTypeW(root) != DRIVE_FIXED && GetDriveTypeW(root) != DRIVE_REMOVABLE) { wprintf(L"  ! drive %lc: not found.\n", c); bad = true; break; }
+            if (protect.find(c) != wstring::npos) continue;
+            if (!protect.empty()) protect += L",";
+            protect += c; protect += L":";
+            uint64_t u = usedGBof(c, nullptr); usedGB += u;
+            wprintf(L"  %lc: uses %llu GB\n", c, (unsigned long long)u);
+        }
+        if (!bad && !protect.empty()) break;
+    }
+    drive = protect.substr(0, 1);               // the hidden partition is taken from the first drive
+    uint64_t freeGB = 0; usedGBof(drive[0], &freeGB);
+
+    wprintf(L"\nWhere should snapshots be kept?\n"
+            L"  1 = hidden partition on %ls: (simple, always available)\n"
+            L"  2 = another drive: second internal HDD or USB hard disk (safer if %ls:'s disk fails)\n", drive.c_str(), drive.c_str());
+    wstring where = ask(L"Choose 1 or 2", L"1");
+    wstring ext, gb;
+    uint64_t minGB = usedGB * 3 / 4 + 2;              // compressed snapshots (~70% of used) + restore system (~1 GB)
+    if (where == L"2") {
+        for (;;) {
+            ext = ask(L"Drive letter for snapshots (example: E)", L"");
+            if (ext.empty()) continue;
+            wchar_t c = (wchar_t)towupper(ext[0]); ext = wstring(1, c);
+            wchar_t root[4] = { c, L':', L'\\', 0 };
+            wchar_t fs[32] = {0};
+            if (!GetVolumeInformationW(root, nullptr, 0, nullptr, nullptr, nullptr, fs, 32)) { wprintf(L"  ! drive %lc: not found.\n", c); continue; }
+            if (protect.find(c) != wstring::npos) { wprintf(L"  ! %lc: is being protected - snapshots must go to a different drive.\n", c); continue; }
+            if (_wcsnicmp(fs, L"FAT", 3) == 0) { wprintf(L"  ! %lc: is %ls (max 4 GB per file). Format it as NTFS first.\n", c, fs); continue; }
+            uint64_t ef = 0; usedGBof(c, &ef);
+            if (ef < usedGB * 3 / 4 + 1) wprintf(L"  ! warning: %lc: has %llu GB free, about %llu GB is needed for one snapshot.\n", c, (unsigned long long)ef, (unsigned long long)(usedGB * 3 / 4 + 1));
+            if (GetDriveTypeW(root) == DRIVE_REMOVABLE) wprintf(L"  note: keep this USB drive connected when snapshots are taken.\n");
+            break;
+        }
+        gb = L"2";                                    // only the restore system goes on the hidden partition
+        if (5 > freeGB) { wprintf(L"  ! %ls: needs at least 5 GB free.\n", drive.c_str()); system("pause"); return 1; }
+    } else {
+        uint64_t sugGB = usedGB + 2;                  // room for 1-2 snapshots
+        if (sugGB + 5 > freeGB) sugGB = minGB;
+        wchar_t sug[32]; swprintf(sug, 32, L"%llu", (unsigned long long)sugGB);
+        for (;;) {
+            gb = ask(L"GB for the hidden SnapKit store", sug);
+            uint64_t g = (uint64_t)_wtoi64(gb.c_str());
+            if (g < minGB)          { wprintf(L"  ! too small: the protected drives use %llu GB, so the store needs at least %llu GB.\n", (unsigned long long)usedGB, (unsigned long long)minGB); continue; }
+            if (g + 3 > freeGB)     { wprintf(L"  ! %ls: has only %llu GB free (3 GB must stay free).\n", drive.c_str(), (unsigned long long)freeGB); if (minGB + 3 > freeGB) { wprintf(L"  Free up space on %ls: first, or choose option 2.\n", drive.c_str()); system("pause"); return 1; } continue; }
+            break;
+        }
     }
     wstring daily = ask(L"Daily automatic snapshot time (HH:MM, or N for none)", L"13:00");
-    wprintf(L"\nThis will shrink %ls: by %ls GB, create a hidden partition and add\n"
-            L"\"SnapKit Restore\" to the boot menu. Make a backup and suspend BitLocker first.\n", drive.c_str(), gb.c_str());
+    wprintf(L"\nProtect: %ls   Snapshots on: %ls\n"
+            L"This will shrink %ls: by %ls GB, create a hidden partition and add\n"
+            L"\"SnapKit Restore\" to the boot menu. Make a backup and suspend BitLocker first.\n",
+            protect.c_str(), ext.empty() ? L"hidden partition" : (ext + L":").c_str(), drive.c_str(), gb.c_str());
     if (_wcsicmp(ask(L"Type YES to continue", L"no").c_str(), L"YES") != 0) { wprintf(L"Cancelled.\n"); system("pause"); return 0; }
 
     // ---- 1. unpack --------------------------------------------------------------------
@@ -200,7 +252,8 @@ int wmain() {
     struct { int id; const wchar_t* name; } files[] = {
         {IDR_SNAPKIT32, L"snapkit32.exe"}, {IDR_SNAPKIT64, L"snapkit64.exe"}, {IDR_INSTALL, L"install.cmd"},
         {IDR_SNAPNOW, L"snapshot-now.cmd"}, {IDR_DAILY, L"schedule-daily.cmd"}, {IDR_UNINSTALL, L"uninstall.cmd"},
-        {IDR_TRUST, L"trust-cert.cmd"}, {IDR_CER, L"SnapKit.cer"}, {IDR_RESTOREMENU, L"restore-menu.cmd"} };
+        {IDR_TRUST, L"trust-cert.cmd"}, {IDR_CER, L"SnapKit.cer"}, {IDR_RESTOREMENU, L"restore-menu.cmd"},
+        {IDR_RESCUE, L"rescue.cmd"}, {IDR_MAKEUSB, L"make-rescue-usb.cmd"} };
     for (auto& f : files) if (!extractRes(f.id, work + L"\\" + f.name)) { wprintf(L"  ! could not unpack %ls\n", f.name); system("pause"); return 2; }
 
     // ---- 2. restore system ------------------------------------------------------------
@@ -214,7 +267,7 @@ int wmain() {
     wprintf(L"\n[3/4] Installing (partition, boot menu, first snapshot - this can take a while)...\n");
     SetEnvironmentVariableW(L"SK_WIM", wim.c_str());
     SetEnvironmentVariableW(L"SK_SDI", sdi.c_str());
-    DWORD rc = run(L"\"" + g_sys + L"\\cmd.exe\" /c \"\"" + work + L"\\install.cmd\" " + drive + L" " + gb + L"\"");
+    DWORD rc = run(L"\"" + g_sys + L"\\cmd.exe\" /c \"\"" + work + L"\\install.cmd\" " + drive + L" " + gb + L" \"" + protect + L"\" " + ext + L"\"");
     if (rc == 5) { wprintf(L"\n  ! Installed, but the first snapshot failed (store too small?). Run uninstall.cmd and install again with a bigger store.\n"); system("pause"); return 5; }
     if (rc != 0) { wprintf(L"\n  ! install.cmd stopped with code %lu.\n", rc); system("pause"); return 4; }
 
@@ -236,8 +289,12 @@ int wmain() {
             L" SnapKit is installed.\n"
             L"  - Snapshot now :  %ls\\snapshot-now.cmd\n"
             L"  - Restore      :  restart, choose \"SnapKit Restore\" in the boot menu\n"
+            L"  - Rescue USB   :  %ls\\make-rescue-usb.cmd  (for a failed hard disk)\n"
             L"  - Uninstall    :  %ls\\uninstall.cmd (as administrator)\n"
-            L"==============================================\n", skdir.c_str(), skdir.c_str());
+            L"----------------------------------------------\n"
+            L"  SnapKit - Developed by Anis Ansari\n"
+            L"  Contact: anis.ansari1991@gmail.com\n"
+            L"==============================================\n", skdir.c_str(), skdir.c_str(), skdir.c_str());
     system("pause");
     return 0;
 }

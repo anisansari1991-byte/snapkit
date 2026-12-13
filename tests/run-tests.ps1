@@ -95,6 +95,69 @@ Result 'snapkit32 list (WoW64)' ($r.code -eq 0)
 $r = Run (Join-Path $bin 'snapkit32.exe') @('create','T:','--store','auto','--keep','3','--desc','x86')
 Log "INFO: snapkit32 create on 64-bit Windows exit=$($r.code) (VSS from WoW64 is expected to be unsupported; setup uses snapkit64 there)"
 
+
+# ---------------------------------------------------------------- 6b. 0.4: multi-drive, other-drive store, new-disk rescue
+function SnapNum($out, $pattern) { $n = $null; foreach ($l in ($out -split "`n")) { if ($l -match '^\s*(\d+)\s' -and $l -match $pattern) { $n = $Matches[1] } }; return $n }
+function NewBlankVhd($path, $mb) {
+    DiskPart @("create vdisk file=`"$path`" maximum=$mb type=expandable", "attach vdisk") | Out-Null
+    Start-Sleep 2
+    return (Get-Disk | Where-Object { $_.Location -eq $path } | Select-Object -First 1).Number
+}
+$r = Run $sk @('about'); Result 'credit shown (about)' ($r.out -match 'Developed by Anis Ansari' -and $r.out -match 'anis.ansari1991@gmail.com')
+Result 'exe properties: company Anis Ansari' ((Get-Item $sk).VersionInfo.CompanyName -eq 'Anis Ansari')
+$okV = NewVhd "$vdir\data2.vhdx" 2048 'DATA2' 'V'
+New-Item -ItemType Directory -Force 'V:\f' | Out-Null
+Get-ChildItem "$env:WINDIR\System32\*.exe" | Select-Object -First 150 | Copy-Item -Destination 'V:\f' -ErrorAction SilentlyContinue
+$beforeV = HashTree 'V:\'
+$r = Run $sk @('create','T:','V:','--store','auto','--keep','5','--desc','multi')
+Result 'create T: + V: in one command' ($okV -and $r.code -eq 0 -and $r.out -match '2 drive\(s\): 2 ok')
+$r = Run $sk @('list')
+$nV = SnapNum $r.out 'V:.*multi'
+Result 'list shows the V: snapshot' ($nV -ne $null)
+Get-ChildItem 'V:\f' | Select-Object -First 80 | Remove-Item -Force
+$r = Run $sk @('restore',"$nV",'--target','auto','--yes')
+Start-Sleep 2
+$afterV = HashTree 'V:\'
+Result 'second drive V: restored identical' ($r.code -eq 0 -and (Compare-Object $beforeV $afterV).Count -eq 0) "files=$($afterV.Count)"
+
+DiskPart @("create vdisk file=`"$vdir\fat.vhdx`" maximum=1024 type=expandable", "attach vdisk", "convert mbr",
+           "create partition primary", "format fs=fat32 label=FATUSB quick", "assign letter=K") | Out-Null
+$r = Run $sk @('store-init','K:'); Result 'FAT32 drive refused as store' ((Test-Path 'K:\') -and $r.code -ne 0 -and $r.out -match 'NTFS')
+
+$okE = NewVhd "$vdir\ext.vhdx" 10240 'USBHDD' 'E'
+$r = Run $sk @('store-init','E:'); Result 'store-init E: (second disk)' ($okE -and $r.code -eq 0 -and (Test-Path 'E:\snapkit\snapkit.store'))
+$r = Run $sk @('stores'); Result 'stores lists SNAPSTORE and E:' ((($r.out -split "`n") | Where-Object { $_ -match 'snapkit' }).Count -ge 2)
+$r = Run $sk @('create','T:','--store','T:\x'); Result 'store on the protected drive itself refused' ($r.code -ne 0)
+$beforeBM = HashTree 'T:\'
+$r = Run $sk @('create','T:','--store','E:','--keep','3','--desc','baremetal')
+Result 'snapshot T: to the other disk E:' ($r.code -eq 0 -and (Get-ChildItem 'E:\snapkit\T_*.ski').Count -ge 1)
+$r = Run $sk @('list'); Result 'list merges all stores' ($r.out -match 'baremetal' -and $r.out -match 'multi')
+$nBM = SnapNum $r.out 'baremetal'
+$dE = (Get-Partition -DriveLetter E).DiskNumber
+$r = Run $sk @('checkdisk',"$dE"); Result 'checkdisk refuses the disk holding snapshots' ($r.code -eq 11)
+$dN = NewBlankVhd "$vdir\newdisk.vhdx" 8192
+Log "blank disk number: $dN"
+$r = Run $sk @('disks') | Out-Null
+$env:SK_EXE = $sk; $env:SK_FW = 'UEFI'
+$t0 = Get-Date
+$r = Run 'cmd.exe' @('/c', (Join-Path $root 'winpe\rescue.cmd'), '/auto', "$nBM", "$dN")
+Result 'rescue.cmd: restore onto a blank new disk' ($dN -ne $null -and $r.code -eq 0) ("{0:N0}s" -f ((Get-Date)-$t0).TotalSeconds)
+Remove-Item Env:SK_EXE, Env:SK_FW -ErrorAction SilentlyContinue
+Start-Sleep 3
+$np = Get-Partition -DiskNumber $dN -ErrorAction SilentlyContinue
+$np | ForEach-Object { Log "  new disk part: $($_.PartitionNumber) $($_.Type) $([math]::Round($_.Size/1MB)) MB letter=$($_.DriveLetter)" }
+$wl = ($np | Where-Object { $_.Type -eq 'Basic' -and $_.DriveLetter } | Select-Object -First 1).DriveLetter
+if ($wl) {
+    $afterBM = HashTree "${wl}:\"
+    $d = Compare-Object $beforeBM $afterBM
+    Result 'new disk: files identical to snapshot' ($d.Count -eq 0 -and $afterBM.Count -eq $beforeBM.Count) "files=$($afterBM.Count) diff=$($d.Count)"
+    Result 'new disk: GPT + EFI partition' ((Get-Disk -Number $dN).PartitionStyle -eq 'GPT' -and ($np | Where-Object Type -eq 'System'))
+    $vs = (Get-Volume -DriveLetter $wl).Size
+    Result 'new disk: drive grown to full disk' ($vs -gt 7GB) ("{0:N1} GB" -f ($vs/1GB))
+    $r = Run 'chkdsk.exe' @("${wl}:"); Result 'new disk: chkdsk clean' ($r.code -eq 0)
+} else { Result 'new disk has a data partition' $false }
+foreach ($f in 'newdisk','ext','fat','data2') { DiskPart @("select vdisk file=`"$vdir\$f.vhdx`"", "detach vdisk") | Out-Null }
+
 # ---------------------------------------------------------------- 7. full setup on a fresh disk
 DiskPart @("select vdisk file=`"$vdir\store.vhdx`"", "detach vdisk") | Out-Null   # avoid two SNAPSTORE volumes
 $okU = NewVhd "$vdir\sys.vhdx" 8192 'SYSDATA' 'U'
@@ -103,11 +166,16 @@ Get-ChildItem "$env:WINDIR\System32\*.exe" | Select-Object -First 200 | Copy-Ite
 $dSizeBefore = (Get-Partition -DriveLetter D -ErrorAction SilentlyContinue).Size
 Run $sk @('volumes') | Out-Null
 $t0 = Get-Date
-# answers: drive U, store size = suggested default, no daily task, YES
-$r = Run (Join-Path $bin 'SnapKitSetup.exe') @() "U`r`n`r`nN`r`nYES`r`n`r`n"
+# answers: protect U, keep snapshots on hidden partition (1), store size = suggested default, no daily task, YES
+$r = Run (Join-Path $bin 'SnapKitSetup.exe') @() "U`r`n`r`n`r`nN`r`nYES`r`n`r`n"
+Result 'setup banner shows credit' ($r.out -match 'Developed by Anis Ansari' -and $r.out -match 'anis.ansari1991@gmail.com')
 Result 'SnapKitSetup.exe end-to-end on U:' ($okU -and $r.code -eq 0) ("exit=$($r.code) {0:N0}s" -f ((Get-Date)-$t0).TotalSeconds)
 $bcd = Run 'bcdedit.exe' @('/enum','osloader')
 Result 'boot entry "SnapKit Restore" exists' ($bcd.out -match 'SnapKit Restore')
+Result 'boot entry shows "by Anis Ansari"' ($bcd.out -match 'SnapKit Restore - by Anis Ansari')
+$arp = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SnapKit' -ErrorAction SilentlyContinue
+Result 'Apps list: publisher Anis Ansari + email' ($arp -and $arp.Publisher -eq 'Anis Ansari' -and $arp.Contact -eq 'anis.ansari1991@gmail.com') "$($arp.DisplayName) $($arp.DisplayVersion)"
+Result 'drives.txt = U:' ((Get-Content "$env:ProgramFiles\SnapKit\drives.txt" -ErrorAction SilentlyContinue) -match 'U:')
 Result 'Program Files\SnapKit installed' (Test-Path "$env:ProgramFiles\SnapKit\snapkit64.exe")
 $r = Run "$env:ProgramFiles\SnapKit\snapkit64.exe" @('list')
 Result 'hidden SNAPSTORE found + first snapshot listed' ($r.code -eq 0 -and $r.out -match 'First snapshot')
@@ -128,13 +196,42 @@ if ($vol) {
         Copy-Item -LiteralPath $wim "$vdir\check.wim"
         New-Item -ItemType Directory -Force "$vdir\mnt" | Out-Null
         Run 'dism.exe' @('/Mount-Wim',"/WimFile:$vdir\check.wim",'/Index:1',"/MountDir:$vdir\mnt",'/ReadOnly') | Out-Null
-        $ok = (Test-Path "$vdir\mnt\Windows\System32\snapkit.exe") -and (Test-Path "$vdir\mnt\Windows\System32\restore-menu.cmd")
+        $ok = (Test-Path "$vdir\mnt\Windows\System32\snapkit.exe") -and (Test-Path "$vdir\mnt\Windows\System32\restore-menu.cmd") -and (Test-Path "$vdir\mnt\Windows\System32\rescue.cmd")
+        Result 'restore menu shows credit' ((Get-Content "$vdir\mnt\Windows\System32\restore-menu.cmd" -Raw) -match 'Developed by Anis Ansari')
         if (Test-Path "$vdir\mnt\Windows\System32\winpeshl.ini") { Get-Content "$vdir\mnt\Windows\System32\winpeshl.ini" | ForEach-Object { Log "  winpeshl.ini: $_" } }
-        Result 'restore image contains snapkit.exe + menu' $ok
+        Result 'restore image contains snapkit.exe + menu + rescue' $ok
         Run 'dism.exe' @('/Unmount-Wim',"/MountDir:$vdir\mnt",'/Discard') | Out-Null
     }
 } else { Result 'SNAPSTORE volume after setup' $false }
 Run 'reagentc.exe' @('/info') | Out-Null
+
+# ---------------------------------------------------------------- 8. Rescue USB (on a 20 GB virtual disk standing in for a USB HDD)
+$skp = "$env:ProgramFiles\SnapKit\snapkit64.exe"
+$dC = (Get-Partition -DriveLetter C).DiskNumber
+$r = Run $skp @('checkdisk',"$dC",'--usb'); Result 'make-rescue safety: Windows disk refused' ($r.code -eq 14)
+$dU = NewBlankVhd "$vdir\usb.vhdx" 20480
+$r = Run $skp @('checkdisk',"$dU",'--usb'); Result 'make-rescue safety: non-USB disk refused without --fixed-ok' ($r.code -eq 15)
+$t0 = Get-Date
+$r = Run 'cmd.exe' @('/c', "$env:ProgramFiles\SnapKit\make-rescue-usb.cmd", "$dU", '--fixed-ok', '--yes', '--default-store')
+Result 'make-rescue-usb.cmd' ($dU -ne $null -and $r.code -eq 0) ("{0:N0}s" -f ((Get-Date)-$t0).TotalSeconds)
+$rv = Get-Volume | Where-Object FileSystemLabel -eq 'SKRESCUE' | Select-Object -First 1
+if ($rv -and $rv.DriveLetter) {
+    $L = "$($rv.DriveLetter):"
+    Get-ChildItem "$L\" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 40 | ForEach-Object { Log "  usb: $($_.FullName) $($_.Length)" }
+    Result 'rescue USB: boot.wim + boot.sdi' ((Test-Path "$L\sources\boot.wim") -and (Test-Path "$L\boot\boot.sdi"))
+    Result 'rescue USB: UEFI boot file' (Test-Path "$L\EFI\Boot\bootx64.efi")
+    foreach ($st in "$L\EFI\Microsoft\Boot\BCD", "$L\Boot\BCD") {
+        if (Test-Path $st) {
+            $b = Run 'bcdedit.exe' @('/store', $st, '/enum', 'all')
+            $ok = ($b.out -match 'SnapKit Rescue - by Anis Ansari') -and ($b.out -match 'ramdisk=\[boot\]\\sources\\boot\.wim')
+            $def = Run 'bcdedit.exe' @('/store', $st, '/enum', '{bootmgr}')
+            Result "rescue USB BCD ($(Split-Path (Split-Path $st -Parent) -Leaf)): SnapKit Rescue ramdisk entry" $ok
+        } else { Log "  (no $st)" }
+    }
+    $sv = Get-Volume | Where-Object FileSystemLabel -eq 'SNAPDATA' | Select-Object -First 1
+    Result 'rescue USB: SNAPDATA store part' ($sv -and $sv.DriveLetter -and (Test-Path "$($sv.DriveLetter):\snapkit\snapkit.store"))
+    $r = Run $skp @('stores'); Result 'SNAPDATA is the default store' ($r.out -match 'default')
+} else { Result 'rescue USB volume SKRESCUE' $false }
 
 # ---------------------------------------------------------------- summary
 Log ""; Log "================ SUMMARY ================"

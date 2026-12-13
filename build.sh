@@ -5,8 +5,10 @@ set -e
 cd "$(dirname "$0")"; mkdir -p bin
 for t in x86_64:64 i686:32; do
   a=${t%%:*}; b=${t##*:}
+  (cd src && $a-w64-mingw32-windres snapkit.rc -O coff -o ../sk_res$b.o)
   $a-w64-mingw32-g++ -std=c++17 -O2 -municode -static -s -Wall -D_WIN32_WINNT=0x0601 \
-     src/snapkit.cpp -o bin/snapkit$b.exe -lole32 -loleaut32 -luuid
+     src/snapkit.cpp sk_res$b.o -o bin/snapkit$b.exe -lole32 -loleaut32 -luuid
+  rm -f sk_res$b.o
 done
 # One-file installer (32-bit, runs on 32 and 64-bit Windows)
 (cd src && i686-w64-mingw32-windres setup.rc -O coff -o ../setup_res.o)

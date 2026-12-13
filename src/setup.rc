@@ -9,9 +9,11 @@ IDR_UNINSTALL   RCDATA "../scripts/uninstall.cmd"
 IDR_TRUST       RCDATA "../scripts/trust-cert.cmd"
 IDR_CER         RCDATA "../cert/SnapKit.cer"
 IDR_RESTOREMENU RCDATA "../winpe/restore-menu.cmd"
+IDR_RESCUE      RCDATA "../winpe/rescue.cmd"
+IDR_MAKEUSB     RCDATA "../scripts/make-rescue-usb.cmd"
 1 VERSIONINFO
-FILEVERSION 0,2,0,0
-PRODUCTVERSION 0,2,0,0
+FILEVERSION 0,4,0,0
+PRODUCTVERSION 0,4,0,0
 BEGIN
  BLOCK "StringFileInfo"
  BEGIN
@@ -19,9 +21,11 @@ BEGIN
   BEGIN
    VALUE "CompanyName", "Anis Ansari"
    VALUE "FileDescription", "SnapKit Setup"
-   VALUE "FileVersion", "0.2"
+   VALUE "FileVersion", "0.4"
    VALUE "ProductName", "SnapKit"
-   VALUE "ProductVersion", "0.2"
+   VALUE "ProductVersion", "0.4"
+   VALUE "LegalCopyright", "Copyright (C) 2026 Anis Ansari"
+   VALUE "Comments", "Developed by Anis Ansari - anis.ansari1991@gmail.com"
   END
  END
  BLOCK "VarFileInfo" BEGIN VALUE "Translation", 0x409, 1200 END

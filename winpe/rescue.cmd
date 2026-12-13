@@ -1,0 +1,125 @@
+@echo off
+setlocal EnableDelayedExpansion
+rem ==========================================================================
+rem  SnapKit Rescue - put a snapshot back onto a NEW / replaced hard disk
+rem  Developed by Anis Ansari - anis.ansari1991@gmail.com
+rem  Runs from the restore menu (option N) on the Rescue USB or the boot menu.
+rem  Usage:  rescue.cmd                          (asks everything)
+rem          rescue.cmd /auto <snapshot#|file> <disk#>   (no questions, for scripts)
+rem  The new disk is ERASED. Snapshots must be on another disk (USB HDD / 2nd HDD).
+rem ==========================================================================
+set SK=snapkit.exe
+if defined SK_EXE set SK="%SK_EXE%"
+set AUTO=
+set SNAP=
+set DISK=
+if /i "%~1"=="/auto" (set AUTO=1& set SNAP=%~2& set DISK=%~3)
+echo.
+echo ===================== SnapKit Rescue - new disk =====================
+echo        Developed by Anis Ansari  -  anis.ansari1991@gmail.com
+echo.
+if not defined AUTO (
+  %SK% list
+  echo.
+  set /p SNAP=Snapshot number to put on the new disk - normally the C: one: 
+)
+if "%SNAP%"=="" exit /b 1
+set SK_SIZE_MB=
+set SK_FILE=
+for /f "tokens=1,* delims==" %%a in ('%SK% info %SNAP%') do set "SK_%%a=%%b"
+if not defined SK_SIZE_MB (echo Snapshot %SNAP% not found. & exit /b 2)
+set /a NEED=SK_SIZE_MB+400
+echo Snapshot: %SK_LETTER% %SK_DATE%  (drive size %SK_SIZE_MB% MB)
+if not defined AUTO (
+  echo.
+  %SK% disks
+  echo.
+  set /p DISK=Disk number of the NEW disk - it will be ERASED: 
+)
+if "%DISK%"=="" exit /b 1
+%SK% checkdisk %DISK% --need %NEED% || exit /b 3
+if not defined AUTO (
+  set OKW=
+  set /p OKW=Type ERASE to wipe disk %DISK% and restore onto it: 
+  if /i not "!OKW!"=="ERASE" (echo Cancelled. & exit /b 1)
+)
+
+rem --- firmware of this PC: the new disk is laid out for it ---------------
+set FW=%SK_FW%
+if not defined FW (
+  wpeutil UpdateBootInfo >nul 2>&1
+  for /f "tokens=3" %%t in ('reg query HKLM\System\CurrentControlSet\Control /v PEFirmwareType 2^>nul') do set PEFW=%%t
+)
+if not defined FW if "%PEFW%"=="0x2" set FW=UEFI
+if not defined FW if "%PEFW%"=="0x1" set FW=BIOS
+if not defined FW (
+  bcdedit /enum {current} 2>nul | find /i "winload.efi" >nul
+  if errorlevel 1 (set FW=BIOS) else (set FW=UEFI)
+)
+echo Firmware: %FW%
+
+rem --- free drive letters ----------------------------------------------
+set WL=
+set SL=
+for %%L in (W V U T R Q P O N M L K J) do if not exist %%L:\ (if not defined WL (set WL=%%L) else if not defined SL set SL=%%L)
+
+rem --- 1. partition the new disk --------------------------------------
+set DP=%TEMP%\sk_rescue_dp.txt
+if "%FW%"=="UEFI" (
+ (
+  echo select disk %DISK%
+  echo clean
+  echo convert gpt
+  echo create partition efi size=260
+  echo format quick fs=fat32 label=System
+  echo assign letter=%SL%
+  echo create partition msr size=16
+  echo create partition primary
+  echo format quick fs=ntfs label=Windows
+  echo assign letter=%WL%
+ ) > "%DP%"
+) else (
+ (
+  echo select disk %DISK%
+  echo clean
+  echo convert mbr
+  echo create partition primary
+  echo format quick fs=ntfs label=Windows
+  echo active
+  echo assign letter=%WL%
+ ) > "%DP%"
+)
+echo [1/4] Preparing disk %DISK% ...
+diskpart /s "%DP%" || (echo diskpart failed. & exit /b 4)
+if not exist %WL%:\ (echo New partition not found. & exit /b 4)
+
+rem --- 2. restore ---------------------------------------------------------
+echo [2/4] Restoring %SK_LETTER% onto the new disk ...
+%SK% restore "%SK_FILE%" --target %WL%: --yes || (echo Restore failed. & exit /b 5)
+
+rem --- 3. use the whole disk ---------------------------------------------
+echo [3/4] Growing the drive to the full disk ...
+(
+ echo select volume %WL%
+ echo extend filesystem
+) > "%DP%"
+diskpart /s "%DP%" >nul 2>&1
+del "%DP%" 2>nul
+
+rem --- 4. make it bootable (only when the snapshot is a Windows drive) ----------
+if exist %WL%:\Windows\System32\config\SYSTEM (
+  echo [4/4] Writing boot files ...
+  if "%FW%"=="UEFI" (
+    bcdboot %WL%:\Windows /s %SL%: /f UEFI || bcdboot %WL%:\Windows /s %SL%:
+  ) else (
+    bcdboot %WL%:\Windows /s %WL%: /f BIOS || bcdboot %WL%:\Windows /s %WL%:
+  )
+  if errorlevel 1 (echo WARNING: boot files could not be written. & exit /b 6)
+  echo.
+  echo Done. Remove the USB and restart. After Windows starts, run SnapKitSetup
+  echo again to bring back the hidden store and the "SnapKit Restore" boot menu.
+) else (
+  echo [4/4] Not a Windows drive - no boot files needed.
+  echo Done. The data is on drive %WL%: of the new disk.
+)
+exit /b 0
