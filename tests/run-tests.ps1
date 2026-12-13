@@ -293,7 +293,19 @@ foreach ($g in 'SnapKit.exe', 'SnapKit32.exe') {
     $glog = "$logs\gui-selftest-$g.txt"
     $p = Start-Process (Join-Path $bin $g) -ArgumentList @('--selftest', "`"$glog`"") -Wait -PassThru
     if (Test-Path $glog) { Get-Content $glog | ForEach-Object { Log "  gui: $_" } } else { Log "  (no selftest log; exit code $($p.ExitCode) = 0x$('{0:X8}' -f $p.ExitCode))" }
-    Result "GUI $g --selftest (English -> Arabic RTL -> English)" ($p.ExitCode -eq 0 -and (Test-Path $glog) -and ((Get-Content $glog -Raw) -match '\b0 failure')) "exit=$($p.ExitCode)"
+    $ok = ($p.ExitCode -eq 0 -and (Test-Path $glog) -and ((Get-Content $glog -Raw) -match '\b0 failure'))
+    if (-not $ok) {   # diagnostics: file still there? direct start, Defender, event log
+        Log "  exe present: $(Test-Path (Join-Path $bin $g))  size: $((Get-Item (Join-Path $bin $g) -ErrorAction SilentlyContinue).Length)"
+        & (Join-Path $bin $g) --selftest "$glog" | Out-Null
+        Log "  direct start exit: $LASTEXITCODE  log: $(Test-Path $glog)"
+        if (Test-Path $glog) { Get-Content $glog | ForEach-Object { Log "  gui(direct): $_" } }
+        try { Get-MpThreatDetection | ForEach-Object { Log "  defender: $($_.ThreatID) $($_.Resources) $($_.ActionSuccess) $($_.InitialDetectionTime)" } } catch { Log "  defender query: $_" }
+        try { Get-MpThreat | ForEach-Object { Log "  threat: $($_.ThreatName) $($_.Resources)" } } catch {}
+        Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=(Get-Date).AddMinutes(-3)} -ErrorAction SilentlyContinue |
+          Where-Object { $_.Message -match 'SnapKit' -or $_.ProviderName -match 'SideBySide|Application Error' } |
+          Select-Object -First 8 | ForEach-Object { Log "  event: $($_.ProviderName) $($_.Id) $(($_.Message -split "`n")[0..3] -join ' | ')" }
+    }
+    Result "GUI $g --selftest (English -> Arabic RTL -> English)" $ok "exit=$($p.ExitCode)"
 }
 Add-Type -TypeDefinition @"
 using System; using System.Runtime.InteropServices; using System.Text;
