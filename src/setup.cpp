@@ -11,6 +11,7 @@
 //   4. Optionally schedules a daily snapshot and trusts the SnapKit certificate.
 #include <windows.h>
 #include <cstdio>
+#include <cstdint>
 #include <string>
 #include <vector>
 #include "setup_res.h"
