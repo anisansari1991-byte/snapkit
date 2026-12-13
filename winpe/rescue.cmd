@@ -104,7 +104,6 @@ echo [3/4] Growing the drive to the full disk ...
  echo extend filesystem
 ) > "%DP%"
 diskpart /s "%DP%" >nul 2>&1
-del "%DP%" 2>nul
 
 rem --- 4. make it bootable (only when the snapshot is a Windows drive) ----------
 if exist %WL%:\Windows\System32\config\SYSTEM (
@@ -115,11 +114,20 @@ if exist %WL%:\Windows\System32\config\SYSTEM (
     bcdboot %WL%:\Windows /s %WL%: /f BIOS || bcdboot %WL%:\Windows /s %WL%:
   )
   if errorlevel 1 (echo WARNING: boot files could not be written. & exit /b 6)
+  if "%FW%"=="UEFI" (
+    (echo select volume %SL%& echo remove letter=%SL%) > "%DP%"
+    diskpart /s "%DP%" >nul 2>&1
+  )
   echo.
   echo Done. Remove the USB and restart. After Windows starts, run SnapKitSetup
   echo again to bring back the hidden store and the "SnapKit Restore" boot menu.
 ) else (
   echo [4/4] Not a Windows drive - no boot files needed.
+  if "%FW%"=="UEFI" (
+    (echo select volume %SL%& echo remove letter=%SL%) > "%DP%"
+    diskpart /s "%DP%" >nul 2>&1
+  )
   echo Done. The data is on drive %WL%: of the new disk.
 )
+del "%DP%" 2>nul
 exit /b 0

@@ -160,26 +160,26 @@ foreach ($f in 'newdisk','ext','fat','data2') { DiskPart @("select vdisk file=`"
 
 # ---------------------------------------------------------------- 7. full setup on a fresh disk
 DiskPart @("select vdisk file=`"$vdir\store.vhdx`"", "detach vdisk") | Out-Null   # avoid two SNAPSTORE volumes
-$okU = NewVhd "$vdir\sys.vhdx" 8192 'SYSDATA' 'U'
-New-Item -ItemType Directory -Force 'U:\data' | Out-Null
-Get-ChildItem "$env:WINDIR\System32\*.exe" | Select-Object -First 200 | Copy-Item -Destination 'U:\data' -ErrorAction SilentlyContinue
+$okU = NewVhd "$vdir\sys.vhdx" 8192 'SYSDATA' 'Y'
+New-Item -ItemType Directory -Force 'Y:\data' | Out-Null
+Get-ChildItem "$env:WINDIR\System32\*.exe" | Select-Object -First 200 | Copy-Item -Destination 'Y:\data' -ErrorAction SilentlyContinue
 $dSizeBefore = (Get-Partition -DriveLetter D -ErrorAction SilentlyContinue).Size
 Run $sk @('volumes') | Out-Null
 $t0 = Get-Date
-# answers: protect U, keep snapshots on hidden partition (1), store size = suggested default, no daily task, YES
-$r = Run (Join-Path $bin 'SnapKitSetup.exe') @() "U`r`n`r`n`r`nN`r`nYES`r`n`r`n"
+# answers: protect Y, keep snapshots on hidden partition (1), store size = suggested default, no daily task, YES
+$r = Run (Join-Path $bin 'SnapKitSetup.exe') @() "Y`r`n`r`n`r`nN`r`nYES`r`n`r`n"
 Result 'setup banner shows credit' ($r.out -match 'Developed by Anis Ansari' -and $r.out -match 'anis.ansari1991@gmail.com')
-Result 'SnapKitSetup.exe end-to-end on U:' ($okU -and $r.code -eq 0) ("exit=$($r.code) {0:N0}s" -f ((Get-Date)-$t0).TotalSeconds)
+Result 'SnapKitSetup.exe end-to-end on Y:' ($okU -and $r.code -eq 0) ("exit=$($r.code) {0:N0}s" -f ((Get-Date)-$t0).TotalSeconds)
 $bcd = Run 'bcdedit.exe' @('/enum','osloader')
 Result 'boot entry "SnapKit Restore" exists' ($bcd.out -match 'SnapKit Restore')
 Result 'boot entry shows "by Anis Ansari"' ($bcd.out -match 'SnapKit Restore - by Anis Ansari')
 $arp = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SnapKit' -ErrorAction SilentlyContinue
 Result 'Apps list: publisher Anis Ansari + email' ($arp -and $arp.Publisher -eq 'Anis Ansari' -and $arp.Contact -eq 'anis.ansari1991@gmail.com') "$($arp.DisplayName) $($arp.DisplayVersion)"
-Result 'drives.txt = U:' ((Get-Content "$env:ProgramFiles\SnapKit\drives.txt" -ErrorAction SilentlyContinue) -match 'U:')
+Result 'drives.txt = Y:' ((Get-Content "$env:ProgramFiles\SnapKit\drives.txt" -ErrorAction SilentlyContinue) -match 'Y:')
 Result 'Program Files\SnapKit installed' (Test-Path "$env:ProgramFiles\SnapKit\snapkit64.exe")
 $r = Run "$env:ProgramFiles\SnapKit\snapkit64.exe" @('list')
 Result 'hidden SNAPSTORE found + first snapshot listed' ($r.code -eq 0 -and $r.out -match 'First snapshot')
-Result 'first snapshot is of U: (the chosen drive)' ($r.out -match 'U:')
+Result 'first snapshot is of Y: (the chosen drive)' ($r.out -match 'Y:')
 Result 'other drives untouched (D: same size)' ((Get-Partition -DriveLetter D -ErrorAction SilentlyContinue).Size -eq $dSizeBefore)
 $v = Run "$env:ProgramFiles\SnapKit\snapkit64.exe" @('volumes')
 Result 'SNAPSTORE has no drive letter (hidden)' (-not ($v.out -match '(?m)^\s*[A-Z]:\s+SNAPSTORE'))
