@@ -7,7 +7,7 @@ $logs = Join-Path $root 'logs'; New-Item -ItemType Directory -Force $logs | Out-
 $sk   = Join-Path $bin 'snapkit64.exe'
 $results = [System.Collections.Generic.List[string]]::new()
 
-function Log($m) { $line = "[{0:HH:mm:ss}] $m" -f (Get-Date); Write-Host $line; Add-Content "$logs\all.log" $line }
+function Log($m) { $line = '[' + (Get-Date).ToString('HH:mm:ss') + '] ' + $m; Write-Host $line; Add-Content "$logs\all.log" $line }
 function Result($name, $ok, $info='') { $s = if ($ok) {'PASS'} else {'FAIL'}; $results.Add("$s  $name  $info"); Log "==> $s : $name $info" }
 function Run($exe, $argList, $stdin=$null) {
     Log "> $exe $argList"

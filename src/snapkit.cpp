@@ -314,6 +314,7 @@ static int cmdCreate(const std::wstring& vol, const std::wstring& storeOpt, int 
     Shadow s = vssCreate(letter);
     HANDLE hv = CreateFileW(s.device.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (hv == INVALID_HANDLE_VALUE) die(L"open snapshot device");
+    { DWORD b0 = 0; DeviceIoControl(hv, FSCTL_ALLOW_EXTENDED_DASD_IO, nullptr, 0, nullptr, 0, &b0, nullptr); }
 
     NTFS_VOLUME_DATA_BUFFER nd = ntfsData(hv);
     uint64_t bps = nd.BytesPerSector, bpc = nd.BytesPerCluster;
@@ -383,7 +384,16 @@ static int cmdCreate(const std::wstring& vol, const std::wstring& storeOpt, int 
         if (!used[(size_t)c]) continue;
         uint64_t off = c * CHUNK;
         DWORD n = (DWORD)std::min<uint64_t>(CHUNK, volBytes - off);
-        if (!seekTo(hv, off) || !readAll(hv, raw, n)) die(L"read snapshot");
+        if (!seekTo(hv, off)) die(L"seek snapshot");
+        {   // read in a loop; the last bytes of a shadow device can come back short at the volume end
+            DWORD got = 0, total = 0;
+            while (total < n && ReadFile(hv, raw + total, n - total, &got, nullptr) && got) total += got;
+            if (total < n) {
+                if (off + n < volBytes - 64ull * 1024 * 1024) die(L"read snapshot");   // short read in the middle = real error
+                memset(raw + total, 0, n - total);                                      // tail beyond readable end: zero-fill
+                fwprintf(stderr, L"\n  note: last %lu bytes of the volume were not readable, stored as zeros\n", (unsigned long)(n - total));
+            }
+        }
         SkRecord r; r.index = c; r.rawSize = n; r.crc = pCrc(0, raw, n); r.flags = 0;
         ULONG outLen = 0;
         LONG stc = pCompress(FMT_LZNT1, raw, n, cmp, CHUNK + 4096, 4096, &outLen, ws);
