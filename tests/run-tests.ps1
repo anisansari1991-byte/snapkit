@@ -100,14 +100,22 @@ DiskPart @("select vdisk file=`"$vdir\store.vhdx`"", "detach vdisk") | Out-Null 
 $okU = NewVhd "$vdir\sys.vhdx" 8192 'SYSDATA' 'U'
 New-Item -ItemType Directory -Force 'U:\data' | Out-Null
 Get-ChildItem "$env:WINDIR\System32\*.exe" | Select-Object -First 200 | Copy-Item -Destination 'U:\data' -ErrorAction SilentlyContinue
+$dSizeBefore = (Get-Partition -DriveLetter D -ErrorAction SilentlyContinue).Size
+Run $sk @('volumes') | Out-Null
 $t0 = Get-Date
-$r = Run (Join-Path $bin 'SnapKitSetup.exe') @() "U`r`n2`r`nN`r`nYES`r`n`r`n"
+# answers: drive U, store size = suggested default, no daily task, YES
+$r = Run (Join-Path $bin 'SnapKitSetup.exe') @() "U`r`n`r`nN`r`nYES`r`n`r`n"
 Result 'SnapKitSetup.exe end-to-end on U:' ($okU -and $r.code -eq 0) ("exit=$($r.code) {0:N0}s" -f ((Get-Date)-$t0).TotalSeconds)
 $bcd = Run 'bcdedit.exe' @('/enum','osloader')
 Result 'boot entry "SnapKit Restore" exists' ($bcd.out -match 'SnapKit Restore')
 Result 'Program Files\SnapKit installed' (Test-Path "$env:ProgramFiles\SnapKit\snapkit64.exe")
 $r = Run "$env:ProgramFiles\SnapKit\snapkit64.exe" @('list')
 Result 'hidden SNAPSTORE found + first snapshot listed' ($r.code -eq 0 -and $r.out -match 'First snapshot')
+Result 'first snapshot is of U: (the chosen drive)' ($r.out -match 'U:')
+Result 'other drives untouched (D: same size)' ((Get-Partition -DriveLetter D -ErrorAction SilentlyContinue).Size -eq $dSizeBefore)
+$v = Run "$env:ProgramFiles\SnapKit\snapkit64.exe" @('volumes')
+Result 'SNAPSTORE has no drive letter (hidden)' (-not ($v.out -match '(?m)^\s*[A-Z]:\s+SNAPSTORE'))
+$r = Run "$env:ProgramFiles\SnapKit\snapkit64.exe" @('verify','1'); Result 'verify first snapshot from hidden store' ($r.code -eq 0)
 Run "$env:ProgramFiles\SnapKit\snapkit64.exe" @('volumes') | Out-Null
 # inspect the restore image that setup built
 $vol = (Get-Volume | Where-Object FileSystemLabel -eq 'SNAPSTORE' | Select-Object -First 1)

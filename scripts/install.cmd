@@ -9,8 +9,10 @@ rem                            boot.wim + boot.sdi  (from build-winpe.cmd)
 rem ==========================================================================
 net session >nul 2>&1 || (echo Run this as Administrator. & exit /b 1)
 if "%~2"=="" (echo Usage: install.cmd ^<drive-to-shrink^> ^<store-size-GB^> & exit /b 1)
-set SRC=%~d1
-if "%SRC:~1,1%" neq ":" set SRC=%~1:
+rem take only the letter: "C", "C:" and "C:\" all mean drive C (never use %~d1, it resolves "C" against the current folder)
+set ARG1=%~1
+set SRC=%ARG1:~0,1%:
+if not exist %SRC%\ (echo Drive %SRC% not found. & exit /b 1)
 set SIZEMB=%~2
 set /a SIZEMB=SIZEMB*1024
 set HERE=%~dp0
@@ -71,13 +73,11 @@ echo %GUID%>"%ProgramFiles%\SnapKit\bootentry.txt"
 rem --- 4. hide the store partition ----------------------------------------
 (
  echo select volume %LTR%
- if "%FW%"=="UEFI" (
-   echo set id=de94bba4-06d1-4d40-a16a-bfd50179d6ac override
-   echo gpt attributes=0x8000000000000001
- ) else (
-   echo set id=27 override
- )
- echo remove letter=%LTR%
+ rem the disk can be GPT or MBR whatever the firmware is, so try both; NOERR lets the wrong one fail quietly
+ echo set id=de94bba4-06d1-4d40-a16a-bfd50179d6ac override noerr
+ echo gpt attributes=0x8000000000000001 noerr
+ echo set id=27 override noerr
+ echo remove letter=%LTR% noerr
 ) > "%DP%"
 diskpart /s "%DP%" >nul
 del "%DP%"
@@ -86,6 +86,12 @@ rem --- 5. first snapshot ---------------------------------------------------
 echo.
 echo Taking the first snapshot of %SRC% ...
 "%ProgramFiles%\SnapKit\%EXE%" create %SRC% --keep 5 --desc "First snapshot after install"
+if errorlevel 1 (
+  echo.
+  echo WARNING: SnapKit is installed but the first snapshot FAILED - most likely the store is too small.
+  echo Run uninstall.cmd, then install again with a bigger store.
+  exit /b 5
+)
 echo.
 echo Installed. Boot menu now shows "SnapKit Restore" for 5 seconds at every start.
 exit /b 0

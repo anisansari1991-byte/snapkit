@@ -150,7 +150,7 @@ static bool buildFromWinRE(const wstring& work, const wstring& exeName, wstring&
 int wmain() {
     SetConsoleTitleW(L"SnapKit Setup");
     wprintf(L"==============================================\n"
-            L"   SnapKit Setup 0.2  -  snapshot & restore\n"
+            L"   SnapKit Setup 0.3  -  snapshot & restore\n"
             L"==============================================\n\n");
     if (!isAdmin()) { wprintf(L"Please right-click SnapKitSetup.exe and choose 'Run as administrator'.\n"); system("pause"); return 1; }
 
@@ -174,7 +174,19 @@ int wmain() {
     ULARGE_INTEGER fr{}, tot{};
     GetDiskFreeSpaceExW((drive + L":\\").c_str(), &fr, &tot, nullptr);
     wprintf(L"  %ls: has %llu GB free of %llu GB.\n", drive.c_str(), fr.QuadPart >> 30, tot.QuadPart >> 30);
-    wstring gb = ask(L"GB for the hidden SnapKit store (about 1.5x the used space is good)", L"30");
+    uint64_t usedGB = (tot.QuadPart - fr.QuadPart + (1ull << 30) - 1) >> 30, freeGB = fr.QuadPart >> 30;
+    uint64_t minGB = usedGB * 3 / 4 + 2;              // compressed snapshot (~70% of used) + restore system (~1 GB)
+    uint64_t sugGB = usedGB + 2;                       // room for 1-2 snapshots
+    if (sugGB + 5 > freeGB) sugGB = minGB;
+    wchar_t sug[32]; swprintf(sug, 32, L"%llu", (unsigned long long)sugGB);
+    wstring gb;
+    for (;;) {
+        gb = ask(L"GB for the hidden SnapKit store", sug);
+        uint64_t g = (uint64_t)_wtoi64(gb.c_str());
+        if (g < minGB)          { wprintf(L"  ! too small: %ls: uses %llu GB, so the store needs at least %llu GB.\n", drive.c_str(), (unsigned long long)usedGB, (unsigned long long)minGB); continue; }
+        if (g + 3 > freeGB)     { wprintf(L"  ! %ls: has only %llu GB free (3 GB must stay free).\n", drive.c_str(), (unsigned long long)freeGB); if (minGB + 3 > freeGB) { wprintf(L"  Free up space on %ls: first.\n", drive.c_str()); system("pause"); return 1; } continue; }
+        break;
+    }
     wstring daily = ask(L"Daily automatic snapshot time (HH:MM, or N for none)", L"13:00");
     wprintf(L"\nThis will shrink %ls: by %ls GB, create a hidden partition and add\n"
             L"\"SnapKit Restore\" to the boot menu. Make a backup and suspend BitLocker first.\n", drive.c_str(), gb.c_str());
@@ -202,7 +214,8 @@ int wmain() {
     SetEnvironmentVariableW(L"SK_WIM", wim.c_str());
     SetEnvironmentVariableW(L"SK_SDI", sdi.c_str());
     DWORD rc = run(L"\"" + g_sys + L"\\cmd.exe\" /c \"\"" + work + L"\\install.cmd\" " + drive + L" " + gb + L"\"");
-    if (rc != 0) { wprintf(L"\n  ! install.cmd stopped with code %lu. Nothing more was changed.\n", rc); system("pause"); return 4; }
+    if (rc == 5) { wprintf(L"\n  ! Installed, but the first snapshot failed (store too small?). Run uninstall.cmd and install again with a bigger store.\n"); system("pause"); return 5; }
+    if (rc != 0) { wprintf(L"\n  ! install.cmd stopped with code %lu.\n", rc); system("pause"); return 4; }
 
     // ---- 4. extras --------------------------------------------------------------------
     wprintf(L"\n[4/4] Finishing...\n");
