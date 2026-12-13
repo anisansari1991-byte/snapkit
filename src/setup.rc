@@ -1,7 +1,8 @@
 #include "setup_res.h"
 1 24 "setup.manifest"
-IDR_SNAPKIT32   RCDATA "../bin/snapkit32.exe"
-IDR_SNAPKIT64   RCDATA "../bin/snapkit64.exe"
+IDR_SNAPKIT32   RCDATA "../out/snapkit32.exe"
+IDR_SNAPKIT64   RCDATA "../out/snapkit64.exe"
+IDR_GUI         RCDATA "../out/SnapKit32.exe"
 IDR_INSTALL     RCDATA "../scripts/install.cmd"
 IDR_SNAPNOW     RCDATA "../scripts/snapshot-now.cmd"
 IDR_DAILY       RCDATA "../scripts/schedule-daily.cmd"
@@ -12,8 +13,8 @@ IDR_RESTOREMENU RCDATA "../winpe/restore-menu.cmd"
 IDR_RESCUE      RCDATA "../winpe/rescue.cmd"
 IDR_MAKEUSB     RCDATA "../scripts/make-rescue-usb.cmd"
 1 VERSIONINFO
-FILEVERSION 0,4,0,0
-PRODUCTVERSION 0,4,0,0
+FILEVERSION 0,5,0,1
+PRODUCTVERSION 0,5,0,1
 BEGIN
  BLOCK "StringFileInfo"
  BEGIN
@@ -21,9 +22,9 @@ BEGIN
   BEGIN
    VALUE "CompanyName", "Anis Ansari"
    VALUE "FileDescription", "SnapKit Setup"
-   VALUE "FileVersion", "0.4"
+   VALUE "FileVersion", "0.5a"
    VALUE "ProductName", "SnapKit"
-   VALUE "ProductVersion", "0.4"
+   VALUE "ProductVersion", "0.5a"
    VALUE "LegalCopyright", "Copyright (C) 2026 Anis Ansari"
    VALUE "Comments", "Developed by Anis Ansari - anis.ansari1991@gmail.com"
   END

@@ -1,3 +1,6 @@
 *.pfx
 dist/
 logs/
+out/
+*.skkey
+keys-private/

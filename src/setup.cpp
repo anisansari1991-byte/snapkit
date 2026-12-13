@@ -153,7 +153,7 @@ static bool buildFromWinRE(const wstring& work, const wstring& exeName, wstring&
 int wmain() {
     SetConsoleTitleW(L"SnapKit Setup");
     wprintf(L"==============================================\n"
-            L"   SnapKit Setup 0.4  -  snapshot & restore\n"
+            L"   SnapKit Setup 0.5a -  snapshot & restore\n"
             L"   Developed by Anis Ansari\n"
             L"   Contact: anis.ansari1991@gmail.com\n"
             L"==============================================\n\n");
@@ -253,7 +253,7 @@ int wmain() {
         {IDR_SNAPKIT32, L"snapkit32.exe"}, {IDR_SNAPKIT64, L"snapkit64.exe"}, {IDR_INSTALL, L"install.cmd"},
         {IDR_SNAPNOW, L"snapshot-now.cmd"}, {IDR_DAILY, L"schedule-daily.cmd"}, {IDR_UNINSTALL, L"uninstall.cmd"},
         {IDR_TRUST, L"trust-cert.cmd"}, {IDR_CER, L"SnapKit.cer"}, {IDR_RESTOREMENU, L"restore-menu.cmd"},
-        {IDR_RESCUE, L"rescue.cmd"}, {IDR_MAKEUSB, L"make-rescue-usb.cmd"} };
+        {IDR_RESCUE, L"rescue.cmd"}, {IDR_MAKEUSB, L"make-rescue-usb.cmd"}, {IDR_GUI, L"SnapKit.exe"} };
     for (auto& f : files) if (!extractRes(f.id, work + L"\\" + f.name)) { wprintf(L"  ! could not unpack %ls\n", f.name); system("pause"); return 2; }
 
     // ---- 2. restore system ------------------------------------------------------------

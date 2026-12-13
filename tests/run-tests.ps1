@@ -2,10 +2,12 @@
 # Uses throw-away VHDX disks; never touches the runner's real data except a BCD entry in test 9.
 $ErrorActionPreference = 'Continue'
 $root = Split-Path $PSScriptRoot -Parent
-$bin  = Join-Path $root 'bin'
+# binaries are compiled from source by the CI build job (build.sh) into out/ - never the committed bin/ files
+$bin  = if ($env:SK_BIN) { $env:SK_BIN } else { Join-Path $root 'out' }
 $logs = Join-Path $root 'logs'; New-Item -ItemType Directory -Force $logs | Out-Null
 $sk   = Join-Path $bin 'snapkit64.exe'
 $results = [System.Collections.Generic.List[string]]::new()
+if (-not (Test-Path (Join-Path $bin 'snapkit64.exe'))) { Write-Host "==> FAIL : no build in $bin (run build.sh)"; Write-Host "Failures: 1 of 1"; exit 1 }
 
 function Log($m) { $line = '[' + (Get-Date).ToString('HH:mm:ss') + '] ' + $m; Write-Host $line; Add-Content "$logs\all.log" $line }
 function Result($name, $ok, $info='') { $s = if ($ok) {'PASS'} else {'FAIL'}; $results.Add("$s  $name  $info"); Log "==> $s : $name $info" }
@@ -158,6 +160,161 @@ if ($wl) {
 } else { Result 'new disk has a data partition' $false }
 foreach ($f in 'newdisk','ext','fat','data2') { DiskPart @("select vdisk file=`"$vdir\$f.vhdx`"", "detach vdisk") | Out-Null }
 
+# ---------------------------------------------------------------- 6c. 0.5a: crypto, label/lock, single-file restore, password, reset, encryption, 32-bit, GUI
+Log "---- 0.5a tests ----"
+$sk32 = Join-Path $bin 'snapkit32.exe'
+$skr  = Join-Path $bin 'skreset.exe'
+$key  = Join-Path $root 'tests\keys\test-reset-private.txt'
+$ex   = "$vdir\extract"; Remove-Item $ex -Recurse -Force -ErrorAction SilentlyContinue
+function HexOf($s) { ([BitConverter]::ToString([Text.Encoding]::UTF8.GetBytes($s)) -replace '-','').ToLower() }
+function FolderHashes($dir) { Get-ChildItem $dir -File -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object { "{0}|{1}" -f $_.FullName.Substring($dir.Length), (Get-FileHash $_.FullName -Algorithm SHA1).Hash } | Sort-Object }
+function SameFile($a, $b) { (Test-Path $a) -and (Test-Path $b) -and ((Get-FileHash $a).Hash -eq (Get-FileHash $b).Hash) }
+function CodeOf($out, $label) { if ($out -match ($label + ':\s*([A-Za-z2-7\-]+)')) { return $Matches[1] } return $null }
+
+$r = Run $sk @('selftest');   Result 'engine selftest 64-bit (SHA-256, PBKDF2 CNG + own, AES-GCM NIST, ECDSA P-256)' ($r.code -eq 0)
+$r = Run $sk32 @('selftest'); Result 'engine selftest 32-bit (WoW64)' ($r.code -eq 0)
+$r = Run $sk @('about');      Result 'engine version 0.5a' ($r.out -match '0\.5a')
+
+# --- label / lock / rotation
+New-Item -ItemType Directory -Force 'T:\cmp' | Out-Null
+("compressible text line " * 4000) | Set-Content 'T:\cmp\packed.txt'
+Run 'compact.exe' @('/c', 'T:\cmp\packed.txt') | Out-Null
+$r = Run $sk @('create','T:','--store','S:','--keep','0','--desc','lockme')
+$r = Run $sk @('list'); $nL = SnapNum $r.out 'lockme'
+$r = Run $sk @('label',"$nL",'Important base')
+$r2 = Run $sk @('list'); Result 'label: shown in list' ($r.code -eq 0 -and $r2.out -match 'Important base')
+$nL = SnapNum $r2.out 'Important base'
+$r = Run $sk @('lock',"$nL"); $r2 = Run $sk @('list')
+Result 'lock: shown in list' ($r.code -eq 0 -and $r2.out -match 'Important base.*\[LOCKED\]')
+$r = Run $sk @('delete',"$nL"); Result 'delete refuses a locked snapshot' ($r.code -eq 21)
+Run $sk @('create','T:','--store','S:','--keep','1','--desc','rot1') | Out-Null
+Run $sk @('create','T:','--store','S:','--keep','1','--desc','rot2') | Out-Null
+$r = Run $sk @('list')
+Result 'rotation (--keep 1) skips the locked snapshot' (($r.out -match 'Important base') -and ($r.out -notmatch 'rot1') -and ($r.out -match 'rot2'))
+
+# --- single file / folder restore (T: has not changed since rot2)
+$nR = SnapNum $r.out 'rot2'
+$r = Run $sk @('files',"$nR",'files'); Result 'files: lists a folder inside the snapshot' ($r.code -eq 0 -and $r.out -match 'note\.txt' -and $r.out -match 'rand' -and $r.out -match 'dll')
+$r = Run $sk @('extract',"$nR",'files\note.txt',"$ex\one")
+Result 'extract one file (resident): hash identical' ($r.code -eq 0 -and (SameFile "$ex\one\note.txt" 'T:\files\note.txt'))
+$r = Run $sk @('extract',"$nR",'files\rand\r5.bin',"$ex\one")
+Result 'extract one big file: hash identical' ($r.code -eq 0 -and (SameFile "$ex\one\r5.bin" 'T:\files\rand\r5.bin'))
+$r = Run $sk @('extract',"$nR",'\files\rand',"$ex\dir")
+$a = FolderHashes 'T:\files\rand'; $b = FolderHashes "$ex\dir\rand"
+Result 'extract a folder (rand): all hashes identical' ($r.code -eq 0 -and $a.Count -gt 0 -and $b.Count -eq $a.Count -and (Compare-Object $a $b).Count -eq 0) "files=$($b.Count)"
+$r = Run $sk @('extract',"$nR",'files\dll',"$ex\dll")
+$a = FolderHashes 'T:\files\dll'; $b = FolderHashes "$ex\dll\dll"
+Result 'extract a folder (dll): all hashes identical' ($r.code -eq 0 -and $a.Count -gt 0 -and $b.Count -eq $a.Count -and (Compare-Object $a $b).Count -eq 0) "files=$($b.Count)"
+$r = Run $sk @('extract',"$nR",'cmp\packed.txt',"$ex\cmp")
+Result 'extract reports an NTFS-compressed file as unsupported' ($r.code -eq 24 -and $r.out -match 'unsupported: NTFS-compressed')
+$r = Run $sk @('files',"$nR",'no\such\folder'); Result 'files: unknown path reported' ($r.code -eq 24)
+
+# --- restore password
+$r = Run $sk @('password','status'); Result 'password status: not set' ($r.code -eq 1)
+$r = Run $sk @('password','set','--new','Secret-1!'); Result 'password set' ($r.code -eq 0)
+$r = Run $sk @('password','status'); Result 'password status: set' ($r.code -eq 0)
+Result 'password copy in the store for WinPE (auth.dat)' (Test-Path 'S:\snapkit\auth.dat')
+$r = Run $sk @('password','check','--password','wrong') "`r`n"; Result 'password check: wrong refused' ($r.code -eq 20)
+$r = Run $sk @('password','check','--password','Secret-1!'); Result 'password check: correct accepted' ($r.code -eq 0)
+$env:SK_PASSWORD = 'hex:' + (HexOf 'Secret-1!')
+$r = Run $sk @('password','check'); Result 'password check via SK_PASSWORD=hex: (WinPE menu path)' ($r.code -eq 0)
+Remove-Item Env:SK_PASSWORD
+$r = Run $sk @('password','prompt') "`r`n"; Result 'password prompt (WinPE) without a console refuses' ($r.code -eq 20 -and $r.out -notmatch 'hex:')
+$r = Run $sk @('restore',"$nR",'--target','auto','--yes') "`r`n"; Result 'restore refused without the password' ($r.code -eq 20)
+$r = Run $sk @('restore',"$nR",'--target','auto','--yes','--password','nope') "`r`n"; Result 'restore refused with a wrong password' ($r.code -eq 20)
+$r = Run $sk @('delete',"$nR") "`r`n"; Result 'delete refused without the password' ($r.code -eq 20)
+$env:SK_EXE = $sk
+$r = Run 'cmd.exe' @('/c', (Join-Path $root 'winpe\rescue.cmd'), '/auto', "$nR", '99') "`r`n"
+Remove-Item Env:SK_EXE
+Result 'rescue.cmd refuses without the password' ($r.code -eq 20)
+
+# --- encrypted snapshot
+$hT = HashTree 'T:\'
+$r = Run $sk @('create','T:','--store','S:','--keep','0','--encrypt','--desc','encsnap')
+Result 'encrypted snapshot created' ($r.code -eq 0 -and $r.out -match 'encrypted AES-256-GCM')
+$r = Run $sk @('list'); $nE = SnapNum $r.out 'encsnap'
+Result 'list marks it [ENCRYPTED]' ($r.out -match 'encsnap.*\[ENCRYPTED\]')
+$encFile = ((Run $sk @('list','--tsv')).out -split "`n" | Where-Object { $_ -match "`tencsnap`t" } | ForEach-Object { ($_ -split "`t")[8].Trim() })
+if ($encFile) { $hb = [byte[]]::new(16); $fs = [IO.File]::OpenRead($encFile); [void]$fs.Read($hb, 0, 16); $fs.Close(); Result 'encrypted image header version 2' ($hb[8] -eq 2) } else { Result 'encrypted image found' $false }
+$r = Run $sk @('verify',"$nE"); Result 'verify encrypted (recovery key of this PC)' ($r.code -eq 0)
+$r = Run $sk @('verify',"$nE",'--no-recovery','--password','Secret-1!'); Result 'verify encrypted with the password only' ($r.code -eq 0)
+$r = Run $sk @('verify',"$nE",'--no-recovery','--password','bad-pass') "`r`n"; Result 'wrong password cannot decrypt' ($r.code -eq 20)
+$r = Run $sk @('extract',"$nE",'files\note.txt',"$ex\enc",'--no-recovery','--password','Secret-1!')
+Result 'extract from an encrypted snapshot: hash identical' ($r.code -eq 0 -and (SameFile "$ex\enc\note.txt" 'T:\files\note.txt'))
+Get-ChildItem 'T:\files\dll' | Select-Object -First 150 | Remove-Item -Force
+"changed again" | Set-Content 'T:\files\note.txt'
+$r = Run $sk @('restore',"$nE",'--target','auto','--yes','--no-recovery','--password','Secret-1!')
+Start-Sleep 3
+$d = Compare-Object $hT (HashTree 'T:\')
+Result 'encrypted restore to the test VHD: files identical' ($r.code -eq 0 -and $d.Count -eq 0) "diff=$($d.Count)"
+
+# --- password reset (challenge-response, ECDSA P-256)
+$r = Run $sk @('reset-request'); $req = CodeOf $r.out 'Request code'
+Result 'reset-request prints a request code' ($r.code -eq 0 -and $req) "$req"
+$s = Run $skr @('sign', "$req", '--key', $key); $resp = CodeOf $s.out 'Reset code'
+Result 'tools/skreset signs it with the TEST key' ($s.code -eq 0 -and $resp)
+$c = $resp.ToCharArray(); $i = 12; while ($c[$i] -eq '-') { $i++ }; $c[$i] = if ($c[$i] -eq 'A') { 'B' } else { 'A' }; $bad = -join $c
+$r = Run $sk @('reset-apply', $bad, '--new', 'NewPass-2') "`r`n"; Result 'tampered reset code refused' ($r.code -eq 22)
+$r = Run $sk @('reset-apply', "$resp", '--new', 'NewPass-2'); Result 'reset-apply with the signed code' ($r.code -eq 0)
+$r = Run $sk @('password','check','--password','NewPass-2'); $r2 = Run $sk @('password','check','--password','Secret-1!') "`r`n"
+Result 'after reset: new password works, old one refused' ($r.code -eq 0 -and $r2.code -eq 20)
+$r = Run $sk @('reset-apply', "$resp", '--new', 'Other-3') "`r`n"; Result 'reset code is single-use' ($r.code -eq 22)
+$r = Run $sk @('verify',"$nE",'--no-recovery','--password','NewPass-2'); Result 'after reset: encrypted snapshot opens with the new password' ($r.code -eq 0)
+$r = Run $sk @('reset-request'); $req2 = CodeOf $r.out 'Request code'
+$s = Run $skr @('sign', "$req2", '--key', $key); $resp2 = CodeOf $s.out 'Reset code'
+$r = Run $sk @('reset-apply', "$resp2") "`r`n"; $r2 = Run $sk @('password','status')
+Result 'reset-apply without --new removes the password' ($r.code -eq 0 -and $r2.code -eq 1)
+Get-ChildItem 'T:\files\rand' | Select-Object -First 5 | Remove-Item -Force
+$r = Run $sk @('restore',"$nE",'--target','auto','--yes')
+Start-Sleep 3
+$d = Compare-Object $hT (HashTree 'T:\')
+Result 'after reset: encrypted snapshot restorable via the recovery key' ($r.code -eq 0 -and $d.Count -eq 0) "diff=$($d.Count)"
+
+# --- 32-bit engine on WoW64 (VSS is 64-bit only there, so the volume is locked instead)
+$r = Run $sk32 @('create','T:','--novss','--store','S:','--keep','0','--desc','x86novss')
+Result 'snapkit32: snapshot (no VSS, locked volume)' ($r.code -eq 0)
+$r = Run $sk32 @('list'); $n32 = SnapNum $r.out 'x86novss'
+$r = Run $sk32 @('verify',"$n32"); Result 'snapkit32: verify' ($n32 -ne $null -and $r.code -eq 0)
+$r = Run $sk32 @('extract',"$n32",'files\rand\r3.bin',"$ex\x86")
+Result 'snapkit32: extract a file, hash identical' ($r.code -eq 0 -and (SameFile "$ex\x86\r3.bin" 'T:\files\rand\r3.bin'))
+$r = Run $sk @('verify',"$n32"); Result 'snapkit64 reads the snapkit32 snapshot' ($r.code -eq 0)
+
+# --- cleanup: unlock + delete
+$r = Run $sk @('list'); $nL = SnapNum $r.out 'Important base'
+Run $sk @('unlock',"$nL") | Out-Null
+$r = Run $sk @('delete',"$nL"); Result 'unlock, then delete works' ($r.code -eq 0)
+foreach ($lbl in 'encsnap','x86novss','rot2') { $r = Run $sk @('list'); $n = SnapNum $r.out $lbl; if ($n) { Run $sk @('delete',"$n") | Out-Null } }
+
+# --- GUI
+$gui = Join-Path $bin 'SnapKit.exe'
+Result 'GUI exe properties: company Anis Ansari' ((Get-Item $gui).VersionInfo.CompanyName -eq 'Anis Ansari')
+foreach ($g in 'SnapKit.exe', 'SnapKit32.exe') {
+    $glog = "$logs\gui-selftest-$g.txt"
+    $p = Start-Process (Join-Path $bin $g) -ArgumentList @('--selftest', "`"$glog`"") -Wait -PassThru
+    if (Test-Path $glog) { Get-Content $glog | ForEach-Object { Log "  gui: $_" } }
+    Result "GUI $g --selftest (English -> Arabic RTL -> English)" ($p.ExitCode -eq 0 -and (Test-Path $glog) -and ((Get-Content $glog -Raw) -match '\b0 failure')) "exit=$($p.ExitCode)"
+}
+Add-Type -TypeDefinition @"
+using System; using System.Runtime.InteropServices; using System.Text;
+public static class SkW32 {
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string c, string t);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+}
+"@
+$p = Start-Process $gui -PassThru
+$h = [IntPtr]::Zero
+for ($i = 0; $i -lt 40 -and $h -eq [IntPtr]::Zero; $i++) { Start-Sleep -Milliseconds 500; $h = [SkW32]::FindWindow('SnapKitMain', $null) }
+$sb = New-Object System.Text.StringBuilder 256
+if ($h -ne [IntPtr]::Zero) { [void][SkW32]::GetWindowText($h, $sb, 256) }
+Result 'GUI starts (window found by class)' ($h -ne [IntPtr]::Zero) $sb.ToString()
+Result 'GUI title shows Developed by Anis Ansari' ($sb.ToString() -match 'Developed by Anis Ansari')
+Start-Sleep 3
+if ($h -ne [IntPtr]::Zero) { [void][SkW32]::PostMessage($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }
+$exited = $p.WaitForExit(20000)
+Result 'GUI closes on WM_CLOSE' $exited
+if (-not $exited) { try { $p.Kill() } catch {} }
+
 # ---------------------------------------------------------------- 7. full setup on a fresh disk
 DiskPart @("select vdisk file=`"$vdir\store.vhdx`"", "detach vdisk") | Out-Null   # avoid two SNAPSTORE volumes
 $okU = NewVhd "$vdir\sys.vhdx" 8192 'SYSDATA' 'Y'
@@ -177,6 +334,11 @@ $arp = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninsta
 Result 'Apps list: publisher Anis Ansari + email' ($arp -and $arp.Publisher -eq 'Anis Ansari' -and $arp.Contact -eq 'anis.ansari1991@gmail.com') "$($arp.DisplayName) $($arp.DisplayVersion)"
 Result 'drives.txt = Y:' ((Get-Content "$env:ProgramFiles\SnapKit\drives.txt" -ErrorAction SilentlyContinue) -match 'Y:')
 Result 'Program Files\SnapKit installed' (Test-Path "$env:ProgramFiles\SnapKit\snapkit64.exe")
+Result 'GUI SnapKit.exe installed' (Test-Path "$env:ProgramFiles\SnapKit\SnapKit.exe")
+$r = Run "$env:ProgramFiles\SnapKit\snapkit64.exe" @('restore-at-boot')
+$bm = Run 'bcdedit.exe' @('/enum','{bootmgr}')
+Result 'restore-at-boot sets a one-time boot into SnapKit Restore' ($r.code -eq 0 -and $bm.out -match 'bootsequence')
+Run 'bcdedit.exe' @('/deletevalue','{bootmgr}','bootsequence') | Out-Null
 $r = Run "$env:ProgramFiles\SnapKit\snapkit64.exe" @('list')
 Result 'hidden SNAPSTORE found + first snapshot listed' ($r.code -eq 0 -and $r.out -match 'First snapshot')
 Result 'first snapshot is of Y: (the chosen drive)' ($r.out -match 'Y:')

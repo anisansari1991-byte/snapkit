@@ -1,13 +1,35 @@
 name: snapkit-test
+# Builds SnapKit FROM SOURCE with free mingw-w64 (32 + 64 bit) on Linux, hands the throw-away binaries to the
+# Windows job as a 1-day artifact, and runs every test against them. Nothing is signed, zipped or released here,
+# and the tests never use the old binaries committed in bin/.
 on:
   push:
   workflow_dispatch:
 jobs:
-  test:
-    runs-on: windows-latest
-    timeout-minutes: 75
+  build:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install mingw-w64 (free)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq g++-mingw-w64-x86-64 g++-mingw-w64-i686 binutils-mingw-w64
+      - name: Build engine, GUI, skreset, setup (x86 + x64)
+        run: ./build.sh
+      - name: Hand binaries to the test job (throw-away, 1 day)
+        uses: actions/upload-artifact@v4
+        with:
+          name: snapkit-ci-build
+          path: out/*.exe
+          retention-days: 1
+  test:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: snapkit-ci-build
+          path: out
       - name: Run SnapKit tests
         shell: pwsh
         run: ./tests/run-tests.ps1

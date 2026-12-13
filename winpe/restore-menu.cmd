@@ -1,7 +1,10 @@
 @echo off
 setlocal EnableDelayedExpansion
 rem Runs automatically inside the WinPE "SnapKit Restore" boot entry and on the SnapKit Rescue USB.
+rem SnapKit - Developed by Anis Ansari - anis.ansari1991@gmail.com
+rem If a restore password is set, it is asked before restore, new-disk rescue and the command prompt.
 :menu
+set SK_PASSWORD=
 cls
 echo ==============================================================
 echo                 SnapKit  -  Restore Menu
@@ -18,13 +21,26 @@ echo.
 set CH=
 set /p CH=Choice: 
 if /i "%CH%"=="R" wpeutil reboot
-if /i "%CH%"=="C" (cmd & goto menu)
+if /i "%CH%"=="C" (call :pwgate && (set SK_PASSWORD=& cmd) & goto menu)
 if /i "%CH%"=="D" (snapkit.exe disks & pause & goto menu)
-if /i "%CH%"=="N" (call rescue.cmd & pause & goto menu)
+if /i "%CH%"=="N" (call :pwgate && call rescue.cmd & pause & goto menu)
 if "%CH%"=="" goto menu
+call :pwgate || goto menu
 snapkit.exe restore %CH% --target auto
+set SK_PASSWORD=
 echo.
 pause
 set /p RB=Reboot now? (Y/N): 
 if /i "%RB%"=="Y" wpeutil reboot
 goto menu
+
+rem ---- restore password gate: sets SK_PASSWORD=hex:... for snapkit.exe (needed to open encrypted snapshots)
+:pwgate
+set SK_PASSWORD=
+set SKPW=
+for /f "delims=" %%p in ('snapkit.exe password prompt') do set "SKPW=%%p"
+if not defined SKPW (echo Wrong restore password. & pause & exit /b 1)
+if /i "%SKPW%"=="NOPASS" (set SKPW=& exit /b 0)
+set "SK_PASSWORD=%SKPW%"
+set SKPW=
+exit /b 0

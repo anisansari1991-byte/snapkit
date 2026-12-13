@@ -54,6 +54,7 @@ rem --- 2. copy program + WinPE restore system ----------------------------
 mkdir "%ProgramFiles%\SnapKit" 2>nul
 copy /y "%HERE%snapkit32.exe" "%ProgramFiles%\SnapKit\" >nul
 copy /y "%HERE%snapkit64.exe" "%ProgramFiles%\SnapKit\" >nul
+if exist "%HERE%SnapKit.exe" copy /y "%HERE%SnapKit.exe" "%ProgramFiles%\SnapKit\" >nul
 for %%F in (snapshot-now.cmd schedule-daily.cmd uninstall.cmd trust-cert.cmd make-rescue-usb.cmd SnapKit.cer) do if exist "%HERE%%%F" copy /y "%HERE%%%F" "%ProgramFiles%\SnapKit\" >nul
 mkdir %LTR%:\sources %LTR%:\boot %LTR%:\snapkit 2>nul
 if not defined SK_WIM set SK_WIM=%HERE%boot.wim
@@ -101,7 +102,7 @@ if not "%EXT%"=="" (
 rem --- 6. "Apps and Features" entry -------------------------------------------
 set ARP=HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SnapKit
 reg add "%ARP%" /f /v DisplayName /d "SnapKit - Snapshot and Restore" >nul
-reg add "%ARP%" /f /v DisplayVersion /d "0.4" >nul
+reg add "%ARP%" /f /v DisplayVersion /d "0.5a" >nul
 reg add "%ARP%" /f /v Publisher /d "Anis Ansari" >nul
 reg add "%ARP%" /f /v Contact /d "anis.ansari1991@gmail.com" >nul
 reg add "%ARP%" /f /v HelpLink /d "mailto:anis.ansari1991@gmail.com" >nul
