@@ -695,11 +695,16 @@ static int diskNumberOf(const std::wstring& volPathOrLetter) {
 struct DiskInfo { int num; uint64_t size; int bus; bool removable; int parts; std::wstring model, letters; bool store = false, windows = false; };
 static bool queryDisk(int num, DiskInfo& d) {
     wchar_t path[64]; swprintf(path, 64, L"\\\\.\\PhysicalDrive%d", num);
-    HANDLE h = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) h = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
     d = DiskInfo(); d.num = num; DWORD br = 0;
     GET_LENGTH_INFORMATION gli;
     if (DeviceIoControl(h, IOCTL_DISK_GET_LENGTH_INFO, nullptr, 0, &gli, sizeof(gli), &br, nullptr)) d.size = gli.Length.QuadPart;
+    if (!d.size) {
+        DISK_GEOMETRY_EX g{};
+        if (DeviceIoControl(h, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, nullptr, 0, &g, sizeof(g), &br, nullptr)) d.size = g.DiskSize.QuadPart;
+    }
     STORAGE_PROPERTY_QUERY q{}; q.PropertyId = StorageDeviceProperty; q.QueryType = PropertyStandardQuery;
     std::vector<uint8_t> buf(4096);
     if (DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof(q), buf.data(), (DWORD)buf.size(), &br, nullptr)) {

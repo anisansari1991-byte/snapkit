@@ -1,5 +1,6 @@
 @echo off
 rem ==========================================================================
+rem  SnapKit - Developed by Anis Ansari - anis.ansari1991@gmail.com
 rem  Builds boot.wim + boot.sdi for the restore menu.  Run on YOUR dev PC once.
 rem  Needs (free from Microsoft): Windows ADK + "Windows PE add-on".
 rem    x64 : any current ADK
@@ -18,6 +19,7 @@ call copype %ARCH% "%WORK%" || exit /b 1
 dism /Mount-Image /ImageFile:"%WORK%\media\sources\boot.wim" /Index:1 /MountDir:"%WORK%\mount" || exit /b 1
 copy /y "%HERE%..\bin\%EXE%" "%WORK%\mount\Windows\System32\snapkit.exe"
 copy /y "%HERE%restore-menu.cmd" "%WORK%\mount\Windows\System32\restore-menu.cmd"
+copy /y "%HERE%rescue.cmd" "%WORK%\mount\Windows\System32\rescue.cmd"
 (
  echo wpeinit
  echo restore-menu.cmd

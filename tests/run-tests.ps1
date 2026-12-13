@@ -97,7 +97,7 @@ Log "INFO: snapkit32 create on 64-bit Windows exit=$($r.code) (VSS from WoW64 is
 
 
 # ---------------------------------------------------------------- 6b. 0.4: multi-drive, other-drive store, new-disk rescue
-function SnapNum($out, $pattern) { $n = $null; foreach ($l in ($out -split "`n")) { if ($l -match '^\s*(\d+)\s' -and $l -match $pattern) { $n = $Matches[1] } }; return $n }
+function SnapNum($out, $pattern) { $n = $null; foreach ($l in ($out -split "`n")) { if ($l -match $pattern -and $l -match '^\s*(\d+)\s') { $n = $Matches[1] } }; return $n }
 function NewBlankVhd($path, $mb) {
     DiskPart @("create vdisk file=`"$path`" maximum=$mb type=expandable", "attach vdisk") | Out-Null
     Start-Sleep 2
