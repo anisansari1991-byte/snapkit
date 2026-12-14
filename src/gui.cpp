@@ -45,6 +45,7 @@ enum Str {
     S_HEALTH_TITLE, S_COL_DISK, S_COL_MODEL, S_COL_HEALTH, S_COL_TEMP, S_COL_HOURS, S_COL_NOTE, S_H_OK, S_H_WARN, S_H_FAIL, S_H_UNKNOWN,
     S_COL_STORE, S_COL_FREE, S_COL_SNAPS, S_COL_KIND, S_COL_FOR, S_MOVE_STORE, S_ADD_NAS, S_PLAN, S_SPACE, S_DISKS,
     S_MOVE_DEST, S_NAS_UNC, S_NAS_USER, S_NAS_PASS, S_PLAN_APPLY, S_SPACE_LOW, S_SELECT_STORE, S_DEFAULT_MARK, S_LICENSES,
+    S_SKIP_UNCHANGED,
     S_COUNT
 };
 struct StrRow { Str id; const wchar_t* en; const wchar_t* ar; };
@@ -185,6 +186,7 @@ static const StrRow STRINGS[] = {
     {S_SELECT_STORE, L"Select a store first.", L"اختر مخزناً أولاً."},
     {S_DEFAULT_MARK, L"default", L"افتراضي"},
     {S_LICENSES, L"Licences", L"التراخيص"},
+    {S_SKIP_UNCHANGED, L"Skip daily snapshot when nothing changed", L"تخطي اللقطة اليومية عند عدم وجود أي تغيير"},
 };
 static int g_lang = 0;                       // 0 English, 1 Arabic
 static const wchar_t* T(Str id) {
@@ -824,10 +826,10 @@ static void actHealth() {
 }
 
 // Settings: exclude list (Skip / Keep), retention, compression, incremental, schedules
-struct SettingsUi { HWND d = nullptr, excl = nullptr, path = nullptr; std::vector<HWND> fields; std::vector<std::wstring> initial; };
+struct SettingsUi { HWND d = nullptr, excl = nullptr, path = nullptr, skip = nullptr; std::vector<HWND> fields; std::vector<std::wstring> initial; bool skipInit = true; };
 static const Str SETTING_FIELDS[] = { S_RETENTION_MODE, S_GFS, S_KEEPN, S_DEF_LEVEL, S_INCREMENTAL, S_SCH_SNAP, S_SCH_VERIFY, S_SCH_HEALTH };
 static HWND buildSettingsDialog(DlgState& st, SettingsUi& ui) {
-    int W = 720, H = 660;
+    int W = 720, H = 700;
     ui.d = newDialog(g_main, T(S_SETTINGS), W, H, &st);
     addCtl(ui.d, L"STATIC", std::wstring(T(S_EXCLUDE)) + L":  " + T(S_EXCL_INFO), 0, 12, 10, W - 24, 36, -1);
     ui.excl = addList(ui.d, 12, 50, W - 24, 170, {{S_COL_KIND, 80}, {S_PATH, W - 130}});
@@ -842,6 +844,8 @@ static HWND buildSettingsDialog(DlgState& st, SettingsUi& ui) {
         ui.fields.push_back(addCtl(ui.d, L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, 450, y, W - 462, 26, -1, WS_EX_CLIENTEDGE));
         y += 36;
     }
+    ui.skip = addCtl(ui.d, L"BUTTON", T(S_SKIP_UNCHANGED), WS_TABSTOP | BS_AUTOCHECKBOX, 12, y + 2, W - 24, 24, 320);   // default ON
+    SendMessageW(ui.skip, BM_SETCHECK, BST_CHECKED, 0);
     addCtl(ui.d, L"STATIC", T(S_FOOTER), 0, 12, H - 80, W - 24, 20, -1);
     addCtl(ui.d, L"BUTTON", T(S_APPLY), WS_TABSTOP | BS_DEFPUSHBUTTON, W - 264, H - 50, 120, 32, 310);
     addCtl(ui.d, L"BUTTON", T(S_CLOSE), WS_TABSTOP, W - 136, H - 50, 120, 32, IDCANCEL);
@@ -865,6 +869,9 @@ static void loadSettings(SettingsUi& ui) {
     auto first = [](const std::wstring& s) { auto v = splitLines(s); return v.empty() ? std::wstring() : v[0]; };
     ui.initial = { afterEq(ret, L"retention"), afterEq(ret, L"gfs"), afterEq(ret, L"keep"), first(lv), first(inc), schOf(L"snapshot"), schOf(L"verify"), schOf(L"health") };
     for (size_t i = 0; i < ui.fields.size() && i < ui.initial.size(); ++i) SetWindowTextW(ui.fields[i], ui.initial[i].c_str());
+    std::wstring sk; runEngine(L"config skipunchanged", sk);
+    ui.skipInit = first(sk) != L"off";
+    SendMessageW(ui.skip, BM_SETCHECK, ui.skipInit ? BST_CHECKED : BST_UNCHECKED, 0);
 }
 static void actSettings() {
     DlgState st; SettingsUi ui;
@@ -872,6 +879,7 @@ static void actSettings() {
     loadSettings(ui);
     auto text = [](HWND h) { int n = GetWindowTextLengthW(h); std::wstring s(n + 1, 0); GetWindowTextW(h, &s[0], n + 1); s.resize(n); return s; };
     st.onCommand = [&](HWND h, int id) {
+        if (id == 320) return false;     // checkbox click: saved with Apply
         if (id < 300) return true;
         std::wstring o, all; int rc = 0;
         auto run = [&](const std::wstring& a) { std::wstring x; int r = runEngine(a, x); all += L"> snapkit " + a + L"\r\n" + x; if (r) rc = r; };
@@ -894,6 +902,8 @@ static void actSettings() {
         if (changed(0)) run(L"config retention " + quoteArg(v[0]));
         if (changed(3)) run(L"config level " + quoteArg(v[3]));
         if (changed(4)) run(L"config incremental " + quoteArg(v[4]));
+        bool skipNow = SendMessageW(ui.skip, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        if (skipNow != ui.skipInit) run(std::wstring(L"config skipunchanged ") + (skipNow ? L"on" : L"off"));
         const wchar_t* kinds[] = { L"snapshot", L"verify", L"health" };
         for (int k = 0; k < 3; ++k) {
             size_t i = 5 + (size_t)k; if (!changed(i)) continue;
@@ -1078,6 +1088,9 @@ static int selftest(const std::wstring& logPath) {
           bool ok = d && ui.excl && ui.fields.size() == sizeof(SETTING_FIELDS) / sizeof(SETTING_FIELDS[0]) && isRtl(d) == rtlWant && isRtl(ui.excl) == rtlWant && colCount(ui.excl) == 2;
           check((std::wstring(L"0.5b: Settings dialog (exclude, retention, compression, schedules) - ") + L_).c_str(), ok);
           check((std::wstring(L"0.5b: Settings dialog title translated - ") + L_).c_str(), text(d) == T(S_SETTINGS));
+          check((std::wstring(L"0.5b: Settings skip-unchanged checkbox (default on) - ") + L_).c_str(),
+                ui.skip && text(ui.skip) == (lang ? STRINGS[S_SKIP_UNCHANGED].ar : STRINGS[S_SKIP_UNCHANGED].en) &&
+                SendMessageW(ui.skip, BM_GETCHECK, 0, 0) == BST_CHECKED && GetDlgItem(d, 320) == ui.skip);
           DestroyWindow(d); }
         { DlgState st; HealthUi ui; HWND d = buildHealthDialog(st, ui);
           check((std::wstring(L"0.5b: Disk health dialog - ") + L_).c_str(), d && colCount(ui.list) == 6 && isRtl(d) == rtlWant && text(d) == T(S_HEALTH_TITLE));

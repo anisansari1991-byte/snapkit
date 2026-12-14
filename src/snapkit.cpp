@@ -118,7 +118,10 @@ struct SkHeader {                 // 4096 bytes on disk
     uint64_t excludedChunks;      // chunks zeroed by the exclude list (Skip mode)
     // ---- 0.5b follow-up: who made the snapshot (0 in older images = unknown, normal retention)
     uint32_t origin;              // SO_SCHEDULED | SO_MANUAL | SO_PREINSTALL
-    uint8_t  pad[4096 - 484 - 228 - 104 - 4];
+    uint32_t usnFlags;            // 1 = usnJournalId / usnNext are valid (NTFS change journal read just before the snapshot)
+    uint64_t usnJournalId;
+    uint64_t usnNext;             // the journal's NextUsn just before the shadow copy: every later change has a higher USN
+    uint8_t  pad[4096 - 484 - 228 - 104 - 24];
 };
 struct SkRecord {
     uint64_t index;
@@ -199,7 +202,7 @@ struct Options {
     std::wstring level;            // fast | balanced | max (empty = settings)
     bool full = false, noExclude = false, noKeep = false, background = false, notify = false, logToFile = false;
     bool dryRun = false, keepOld = false, legacyLznt1 = false, scheduled = false, quiet = false, apply = false, keepMode = false;
-    bool initStores = false;
+    bool initStores = false, skipUnchanged = false;   // skipUnchanged: --skip-if-unchanged (daily task)
     std::wstring forDrive, user, tag;   // tag: manual | pre-install | scheduled (create)
     int threads = -1;
 };
@@ -1477,6 +1480,123 @@ static bool pickParent(const std::wstring& dir, uint64_t serial, bool enc, const
     return true;
 }
 
+// ---------------------------------------------------------------- 0.5b follow-up: skip the daily snapshot when nothing changed
+// Cheapest reliable check, no driver: the NTFS change journal (USN). Every snapshot records the journal id + NextUsn read
+// just before its shadow copy. The next scheduled run reads only the journal records written since then (a few KB on a
+// quiet drive; no VSS, no volume read). Records inside System Volume Information (the shadow copy's own files) and files
+// on the exclude list (skip rules, incl. a store on that drive) do not count. Zero records left = nothing changed.
+// When the journal cannot prove it (no journal, wrapped, restored since, FAT), the snapshot runs and is still dropped
+// at the end when every chunk matches its parent (fingerprint compare, no extra I/O).
+static void appendLog(const std::wstring& file, const std::wstring& line);
+static std::wstring nowText();
+struct UsnState { bool ok = false; uint64_t journalId = 0, nextUsn = 0, lowestUsn = 0; };
+static bool noUsnHook() { wchar_t b[8] = {0}; return GetEnvironmentVariableW(L"SK_NO_USN", b, 8) && b[0] == L'1'; }   // CI hook
+static UsnState usnQuery(const std::wstring& letter, bool create) {
+    UsnState u;
+    if (noUsnHook()) return u;
+    HANDLE h = CreateFileW(rawVolumePath(letter).c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return u;
+    USN_JOURNAL_DATA jd{}; DWORD br = 0;
+    bool ok = DeviceIoControl(h, FSCTL_QUERY_USN_JOURNAL, nullptr, 0, &jd, sizeof(jd), &br, nullptr) != 0;
+    if (!ok && create && GetLastError() == ERROR_JOURNAL_NOT_ACTIVE) {    // turn the journal on (32 MB max, Windows' own feature)
+        CREATE_USN_JOURNAL_DATA cj{}; cj.MaximumSize = 32ull << 20; cj.AllocationDelta = 4ull << 20;
+        if (DeviceIoControl(h, FSCTL_CREATE_USN_JOURNAL, &cj, sizeof(cj), nullptr, 0, &br, nullptr)) {
+            pr(L"Change journal turned on for %ls (used to skip unchanged daily snapshots).\n", letter.c_str());
+            ok = DeviceIoControl(h, FSCTL_QUERY_USN_JOURNAL, nullptr, 0, &jd, sizeof(jd), &br, nullptr) != 0;
+        }
+    }
+    CloseHandle(h);
+    if (ok) { u.ok = true; u.journalId = jd.UsnJournalID; u.nextUsn = (uint64_t)jd.NextUsn; u.lowestUsn = (uint64_t)jd.LowestValidUsn; }
+    return u;
+}
+static bool exclMatchRel(const std::wstring& rel, const std::vector<ExclRule>& rules) {   // rel = "\Windows\Temp\x.tmp"
+    std::vector<std::wstring> comps; std::wstring cur;
+    for (wchar_t c : rel + L"\\") { if (c == L'\\' || c == L'/') { if (!cur.empty()) comps.push_back(cur); cur.clear(); } else cur += c; }
+    for (auto& r : rules) {
+        if (comps.size() < r.parts.size()) continue;
+        bool m = true;
+        for (size_t i = 0; i < r.parts.size() && m; ++i) m = globMatchW(r.parts[i], comps[i]);
+        if (m) return true;
+    }
+    return false;
+}
+static std::wstring restoredFlag(const std::wstring& dir, uint64_t serial) {
+    wchar_t b[40]; swprintf(b, 40, L"restored-%016llX.flag", (unsigned long long)serial); return dir + L"\\" + b;
+}
+// 1 = nothing changed since `parent` (proved by the journal), 0 = changed or cannot tell; why = reason text
+static int usnUnchanged(const std::wstring& letter, const SkHeader& parent, std::wstring& why) {
+    if (!(parent.usnFlags & 1)) { why = L"the last snapshot has no change-journal mark"; return 0; }
+    UsnState u = usnQuery(letter, false);
+    if (!u.ok) { why = L"no change journal on this drive"; return 0; }
+    if (u.journalId != parent.usnJournalId) { why = L"the change journal was reset"; return 0; }
+    if (u.nextUsn < parent.usnNext) { why = L"the drive was restored or rolled back"; return 0; }
+    if (parent.usnNext < u.lowestUsn) { why = L"the change journal no longer reaches back to the last snapshot"; return 0; }
+    if (u.nextUsn == parent.usnNext) return 1;
+    HANDLE h = CreateFileW(rawVolumePath(letter).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) { why = L"cannot open the drive"; return 0; }
+    HANDLE hRoot = CreateFileW((letter + L"\\").c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                               OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    const uint64_t FRN = 0x0000FFFFFFFFFFFFull;
+    uint64_t svi = ~0ull;
+    {   HANDLE hs = CreateFileW((letter + L"\\System Volume Information").c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        BY_HANDLE_FILE_INFORMATION fi;
+        if (hs != INVALID_HANDLE_VALUE) { if (GetFileInformationByHandle(hs, &fi)) svi = (((uint64_t)fi.nFileIndexHigh << 32) | fi.nFileIndexLow) & FRN; CloseHandle(hs); } }
+    auto rules = exclRules(letter, false);
+    std::map<uint64_t, std::wstring> dirPath;           // parent FRN -> "\path" ("" = could not resolve)
+    auto pathOf = [&](uint64_t frn) -> std::wstring {
+        auto it = dirPath.find(frn & FRN); if (it != dirPath.end()) return it->second;
+        std::wstring p;
+        if (hRoot != INVALID_HANDLE_VALUE) {
+            FILE_ID_DESCRIPTOR fid{}; fid.dwSize = sizeof(fid); fid.Type = FileIdType; fid.FileId.QuadPart = (LONGLONG)frn;
+            HANDLE hf = OpenFileById(hRoot, &fid, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, FILE_FLAG_BACKUP_SEMANTICS);
+            if (hf != INVALID_HANDLE_VALUE) {
+                wchar_t b[1024]; DWORD n = GetFinalPathNameByHandleW(hf, b, 1024, FILE_NAME_NORMALIZED | VOLUME_NAME_NONE);
+                if (n && n < 1024) p.assign(b, n);
+                CloseHandle(hf);
+            }
+        }
+        dirPath[frn & FRN] = p; return p;
+    };
+    READ_USN_JOURNAL_DATA rd{}; rd.StartUsn = (USN)parent.usnNext; rd.ReasonMask = 0xFFFFFFFF; rd.UsnJournalID = u.journalId;
+    std::vector<uint8_t> buf(64 * 1024);
+    uint64_t seen = 0, ignored = 0; bool changed = false, fail = false;
+    std::wstring first;
+    while (!changed && (uint64_t)rd.StartUsn < u.nextUsn) {
+        DWORD br = 0;
+        if (!DeviceIoControl(h, FSCTL_READ_USN_JOURNAL, &rd, sizeof(rd), buf.data(), (DWORD)buf.size(), &br, nullptr)) { fail = true; break; }
+        if (br < 8) break;
+        USN next = *(USN*)buf.data();
+        for (DWORD off = 8; off + sizeof(USN_RECORD) <= br; ) {
+            const USN_RECORD* r = (const USN_RECORD*)(buf.data() + off);
+            if (r->RecordLength == 0) break;
+            off += r->RecordLength;
+            if ((uint64_t)r->Usn >= u.nextUsn) break;
+            ++seen;
+            if (r->MajorVersion != 2) { changed = true; first = L"(unknown journal record)"; break; }
+            uint64_t me = r->FileReferenceNumber & FRN, par = r->ParentFileReferenceNumber & FRN;
+            if (me == svi || par == svi) { ++ignored; continue; }                  // shadow copy bookkeeping
+            std::wstring name((const wchar_t*)((const uint8_t*)r + r->FileNameOffset), r->FileNameLength / sizeof(wchar_t));
+            std::wstring dp = pathOf(r->ParentFileReferenceNumber);
+            if (!dp.empty()) {
+                std::wstring rel = (dp == L"\\" ? L"" : dp) + L"\\" + name;
+                if (rel.rfind(L"\\System Volume Information\\", 0) == 0 || exclMatchRel(rel, rules)) { ++ignored; continue; }
+                first = rel;
+            } else first = name;
+            changed = true; break;
+        }
+        if (next <= rd.StartUsn) break;
+        rd.StartUsn = next;
+        if (seen > 2000000) { fail = true; break; }
+    }
+    if (hRoot != INVALID_HANDLE_VALUE) CloseHandle(hRoot);
+    CloseHandle(h);
+    if (changed) { why = L"changed: " + first; return 0; }
+    if (fail) { why = L"the change journal could not be read"; return 0; }
+    why = std::to_wstring(ignored) + L" journal record(s), all in System Volume Information or on the exclude list";
+    return 1;
+}
+
 // ---------------------------------------------------------------- create
 static int cmdCreate(const std::wstring& vol, const std::wstring& storeOpt, int keep, const std::wstring& desc) {
     const bool novss = g_opt.novss;
@@ -1497,6 +1617,32 @@ static int cmdCreate(const std::wstring& vol, const std::wstring& storeOpt, int 
         }
     }
     if (SKF_BG && g_opt.background) { setBackgroundPriority(); pr(L"Priority: background (low CPU + I/O), pauses on battery power.\n"); }
+    // origin: --tag wins, else the daily task (--scheduled) is "scheduled", everything else was made by the user
+    uint32_t origin;
+    {   std::wstring tg = lower(g_opt.tag);
+        origin = tg == L"pre-install" || tg == L"preinstall" ? SO_PREINSTALL : tg == L"scheduled" ? SO_SCHEDULED :
+                 tg == L"manual" ? SO_MANUAL : g_opt.scheduled ? SO_SCHEDULED : SO_MANUAL; }
+    // skip-if-unchanged: only the scheduled daily snapshot, never a manual or pre-install one; setting skipunchanged=off turns it off
+    const bool skipMode = g_opt.skipUnchanged && origin == SO_SCHEDULED && lower(setting(L"skipunchanged", L"on")) != L"off" && !g_opt.legacyLznt1;
+    if (g_opt.skipUnchanged && origin != SO_SCHEDULED) pr(L"note: --skip-if-unchanged applies to the scheduled daily snapshot only; a %ls snapshot is always taken.\n", originName(origin));
+    uint64_t liveSerial = 0;
+    {   HANDLE hq = CreateFileW(rawVolumePath(letter).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        NTFS_VOLUME_DATA_BUFFER q; DWORD bq = 0;
+        if (hq != INVALID_HANDLE_VALUE) { if (DeviceIoControl(hq, FSCTL_GET_NTFS_VOLUME_DATA, nullptr, 0, &q, sizeof(q), &bq, nullptr)) liveSerial = (uint64_t)q.VolumeSerialNumber.QuadPart; CloseHandle(hq); } }
+    const bool wasRestored = liveSerial && (fileExists(restoredFlag(dir, liveSerial)) || fileExists(restoredFlag(pdDir(), liveSerial)));
+    if (skipMode && liveSerial) {
+        const ImgEntry* last = nullptr; auto imgs = listImages(dir);
+        for (auto& e : imgs) if (e.h.volumeSerial == liveSerial && e.h.complete && (!last || e.h.createdFileTime > last->h.createdFileTime)) last = &e;
+        std::wstring why;
+        if (!last) why = L"first snapshot of this drive";
+        else if (wasRestored) why = L"the drive was restored since the last snapshot";
+        else if (usnUnchanged(letter, last->h, why) == 1) {
+            pr(L"%ls: no changes, skipped (nothing changed since the snapshot of %ls; %ls).\n", letter.c_str(), fmtTime(last->h.createdFileTime).c_str(), why.c_str());
+            appendLog(L"snapshot.log", nowText() + L"  " + letter + L"  no changes, skipped (change journal)");
+            return 0;
+        }
+        pr(L"Change check: %ls - taking the snapshot.\n", why.c_str());
+    }
     const bool legacy = g_opt.legacyLznt1;                  // test hook: write an old-format LZNT1 image (0.4 layout)
     const int level = levelValue(g_opt.level.empty() ? setting(L"level", L"balanced") : g_opt.level);
     const bool wantInc = SKF_INC && !g_opt.full && !legacy && lower(setting(L"incremental", L"on")) != L"off";
@@ -1518,6 +1664,7 @@ static int cmdCreate(const std::wstring& vol, const std::wstring& storeOpt, int 
     }
     pr(L"\n=== Snapshot of %ls  ->  %ls%ls%ls\n", letter.c_str(), dir.c_str(), enc ? L"  [encrypted AES-256-GCM]" : L"", novss ? L"  [no VSS, volume locked]" : L"");
 
+    UsnState usn0 = legacy ? UsnState() : usnQuery(letter, skipMode);   // before the shadow copy: later changes all have a higher USN
     Shadow s; HANDLE hv;
     NTFS_VOLUME_DATA_BUFFER preNd{}; std::vector<uint8_t> preBits; bool havePre = false;
     if (novss) {   // data drive without VSS (WinPE, or 32-bit engine on 64-bit Windows): lock the volume so nothing changes while it is read
@@ -1659,11 +1806,8 @@ static int cmdCreate(const std::wstring& vol, const std::wstring& storeOpt, int 
     wcsncpy(H.sourceLetter, letter.c_str(), 7);
     { wchar_t lab[64] = {0}; GetVolumeInformationW((letter + L"\\").c_str(), lab, 64, nullptr, nullptr, nullptr, nullptr, 0); wcsncpy(H.sourceLabel, lab, 63); }
     wcsncpy(H.description, desc.c_str(), 127);
-    {   // origin: --tag wins, else the daily task (--scheduled) is "scheduled", everything else was made by the user
-        std::wstring tg = lower(g_opt.tag);
-        H.origin = tg == L"pre-install" || tg == L"preinstall" ? SO_PREINSTALL : tg == L"scheduled" ? SO_SCHEDULED :
-                   tg == L"manual" ? SO_MANUAL : g_opt.scheduled ? SO_SCHEDULED : SO_MANUAL;
-    }
+    H.origin = origin;
+    if (usn0.ok) { H.usnFlags = 1; H.usnJournalId = usn0.journalId; H.usnNext = usn0.nextUsn; }
     if (!legacy) {
         H.compAlg = CA_ZSTD; H.compLevel = level;
         skc::randomBytes(H.snapId, 16);
@@ -1776,7 +1920,13 @@ static int cmdCreate(const std::wstring& vol, const std::wstring& storeOpt, int 
         }
     }
     if (batch.count) writeBatch();
-    if (!legacy) {   // chunk map: zstd-compressed, encrypted with the snapshot's key when the snapshot is encrypted
+    // fallback check (no journal proof): every used chunk equals the parent's and no chunk was freed -> nothing to keep
+    bool sameAsParent = false;
+    if (skipMode && inc && !wasRestored && stored == 0 && inherited == usedCount) {
+        sameAsParent = true;
+        for (uint64_t c = 0; c < totalChunks && sameAsParent; ++c) if (((pmap[(size_t)c].flags & ME_USED) != 0) != (used[(size_t)c] != 0)) sameAsParent = false;
+    }
+    if (!legacy && !sameAsParent) {   // chunk map: zstd-compressed, encrypted with the snapshot's key when the snapshot is encrypted
         size_t raw = map.size() * sizeof(MapEnt);
         std::vector<uint8_t> mb(ZSTD_compressBound(raw) + 16);
         size_t ml = ZSTD_compress(mb.data(), mb.size() - 16, map.data(), raw, 3);
@@ -1803,8 +1953,16 @@ static int cmdCreate(const std::wstring& vol, const std::wstring& storeOpt, int 
     for (auto c : cctx) ZSTD_freeCCtx(c);
     if (ws) VirtualFree(ws, 0, MEM_RELEASE);
     VirtualFree(encBuf, 0, MEM_RELEASE);
+    std::wstring parentTime = inc ? fmtTime(parent.H.createdFileTime) : L"";
     parent.close();     // close the parent before any rotation touches it
+    if (sameAsParent) {
+        DeleteFileW(tmpPath.c_str());
+        pr(L"\n%ls: no changes, skipped (all %llu used chunks match the snapshot of %ls).\n", letter.c_str(), (unsigned long long)usedCount, parentTime.c_str());
+        appendLog(L"snapshot.log", nowText() + L"  " + letter + L"  no changes, skipped (chunk fingerprints)");
+        return 0;
+    }
     if (!MoveFileExW(tmpPath.c_str(), outPath.c_str(), MOVEFILE_REPLACE_EXISTING)) die(L"rename image");
+    if (wasRestored) { DeleteFileW(restoredFlag(dir, H.volumeSerial).c_str()); DeleteFileW(restoredFlag(pdDir(), H.volumeSerial).c_str()); }
     double sec = (GetTickCount() - t0) / 1000.0;
     pr(L"\nDone: %ls  (%ls, %.1f%% of used data, %.0f s)%ls\n", outPath.c_str(), gb(bytesOut).c_str(),
             usedCount ? bytesOut * 100.0 / (usedCount * (double)CHUNK) : 0.0, sec, inc ? L"  [incremental]" : L"");
@@ -1921,6 +2079,13 @@ static int cmdRestore(const std::wstring& storeOpt, const std::wstring& sel, con
     DeviceIoControl(ht, FSCTL_UNLOCK_VOLUME, nullptr, 0, nullptr, 0, &br, nullptr);
     CloseHandle(ht);
     if (ok && SKF_EXCLUDE) keepRestore(root, ks);
+    {   // the drive went back in time: the next scheduled snapshot must not be skipped on the change journal's word
+        HANDLE hf = CreateFileW(restoredFlag(dirOf(img), H.volumeSerial).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+        if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
+        CreateDirectoryW(pdDir().c_str(), nullptr);
+        hf = CreateFileW(restoredFlag(pdDir(), H.volumeSerial).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+        if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
+    }
     pr(ok ? L"Restore finished. Reboot now.\n" : L"RESTORE FAILED - volume may be inconsistent; try again or pick another snapshot.\n");
     return ok ? 0 : 10;
 }
@@ -2977,7 +3142,7 @@ static int cmdSchedule(const std::vector<std::wstring>& a) {
         trig = L"<CalendarTrigger><StartBoundary>" + std::wstring(b) + L"</StartBoundary><Enabled>true</Enabled><ScheduleByWeek><DaysOfWeek><" + day +
                L" /></DaysOfWeek><WeeksInterval>1</WeeksInterval></ScheduleByWeek></CalendarTrigger>";
     } else { epr(L"ERROR: use daily HH:MM or weekly DAY HH:MM\n"); return 1; }
-    std::wstring args = sub == L"snapshot" ? L"create auto --background --scheduled --desc \"Daily auto\""
+    std::wstring args = sub == L"snapshot" ? L"create auto --background --scheduled --skip-if-unchanged --desc \"Daily auto\""
                       : sub == L"verify"   ? L"verify-all --log --background --notify"
                                            : L"check --notify --log";
     if (int rc = createTask(name, trig, args)) return rc;
@@ -3056,6 +3221,7 @@ static const wchar_t* CONFIG_KEYS[][3] = {
     {L"retention", L"gfs", L"gfs | keep"},
     {L"gfs", L"7,4,12", L"daily,weekly,monthly"},
     {L"keep", L"0", L"snapshots per drive when retention=keep (0 = no limit)"},
+    {L"skipunchanged", L"on", L"daily snapshot skipped when nothing changed (on / off)"},
     {L"notify", L"on", L"on | off (pop-up alerts)"},
     {L"threads", L"0", L"compression threads (0 = automatic)"},
 };
@@ -3072,7 +3238,7 @@ static int cmdConfig(const std::vector<std::wstring>& a) {
     std::wstring v = lower(a[1]);
     bool ok = true;
     if (key == L"level") ok = v == L"fast" || v == L"balanced" || v == L"max" || (_wtoi(v.c_str()) >= 1 && _wtoi(v.c_str()) <= 22);
-    else if (key == L"incremental" || key == L"notify") ok = v == L"on" || v == L"off";
+    else if (key == L"incremental" || key == L"notify" || key == L"skipunchanged") ok = v == L"on" || v == L"off";
     else if (key == L"retention") ok = v == L"gfs" || v == L"keep";
     else if (key == L"gfs") { int d, w, m; ok = swscanf(v.c_str(), L"%d,%d,%d", &d, &w, &m) == 3 && d >= 0 && w >= 0 && m >= 0; }
     else ok = !v.empty() && iswdigit(v[0]);
@@ -3220,6 +3386,7 @@ L"%ls\n\n"
 L"  snapkit create  <C:> [D: ...] | auto   [--keep N] [--desc \"label\"] [--store auto|<folder>|<X:>|\\\\nas\\share]\n"
 L"                  [--level fast|balanced|max] [--full] [--no-exclude] [--background] [--encrypt] [--novss]\n"
 L"                  [--tag manual|pre-install|scheduled]  (manual + pre-install: GFS keeps them 7 days)\n"
+L"                  [--skip-if-unchanged]  (scheduled only: no new snapshot when nothing changed; config skipunchanged)\n"
 L"  snapkit list    [--store ...] [--tsv]          (Type: full / inc<parent#>; full* = older LZNT1 image)\n"
 L"  snapkit verify  <#|file>        snapkit verify-all [--log] [--notify]      snapkit verify-log [N]\n"
 L"  snapkit restore <#|file> [--target auto|<letter>] [--yes] [--no-keep] [--store ...]\n"
@@ -3289,6 +3456,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--init") g_opt.initStores = true;
         else if (a == L"--scheduled") g_opt.scheduled = true;
         else if (a == L"--tag" && i + 1 < argc) g_opt.tag = argv[++i];
+        else if (a == L"--skip-if-unchanged") g_opt.skipUnchanged = true;
         else if (a == L"--quiet") g_opt.quiet = true;
         else if (a == L"--yes") yes = true;
         else if (a == L"--default") isDefault = true;
