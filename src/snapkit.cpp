@@ -48,7 +48,7 @@
 #define SKF_VERIFY   1   // verify-all + log + scheduled tasks (weekly verify)
 #define SKF_BG       1   // background priority, pause on battery
 #define SKF_STOREMAP 1   // store per drive (cross-store on 2-disk PCs) + store-plan
-#define SKF_MOVE     0   // store-move + low-space alert
+#define SKF_MOVE     1   // store-move + low-space alert
 #define SKF_NAS      0   // network / NAS store
 #define SKF_HEALTH   0   // Disk Health Guard (SMART / NVMe)
 
