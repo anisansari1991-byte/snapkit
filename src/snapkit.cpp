@@ -42,7 +42,7 @@
 
 // 0.5b is switched on ONE FEATURE AT A TIME; each one gets its CI tests and must be green before the next (rule of 2026-12-14).
 #define SKF_ZSTD     1   // zstd compression, 3 levels, new image format v3 (old LZNT1 images still read)
-#define SKF_EXCLUDE  0   // exclude list: Skip (not saved) and Keep (not rolled back)
+#define SKF_EXCLUDE  1   // exclude list: Skip (not saved) and Keep (not rolled back)
 #define SKF_INC      0   // incremental snapshots (changed chunks only) + merge on delete
 #define SKF_GFS      0   // smart retention 7 daily / 4 weekly / 12 monthly + prune
 #define SKF_VERIFY   0   // verify-all + log + scheduled tasks (weekly verify)
@@ -194,6 +194,7 @@ struct Options {
     std::wstring level;            // fast | balanced | max (empty = settings)
     bool full = false, noExclude = false, noKeep = false, background = false, notify = false, logToFile = false;
     bool dryRun = false, keepOld = false, legacyLznt1 = false, scheduled = false, quiet = false, apply = false, keepMode = false;
+    bool initStores = false;
     std::wstring forDrive, user;
     int threads = -1;
 };
@@ -2646,6 +2647,16 @@ static int cmdStorePlan(std::vector<std::wstring> drives) {
     for (auto& s : allStores()) if (!isUnc(s)) stores.push_back({s, diskOfPath(s)});
     std::set<int> protDisks;
     for (auto& d : drives) protDisks.insert(diskNumberOf(normLetter(d)));
+    if (g_opt.initStores && protDisks.size() >= 2) {      // setup (cross-store): a store folder on every protected disk that has none yet
+        std::set<int> withStore; for (auto& s : stores) withStore.insert(s.second);
+        for (auto& dr : drives) {
+            std::wstring d = normLetter(dr); int disk = diskNumberOf(d);
+            if (disk < 0 || withStore.count(disk)) continue;
+            if (cmdStoreInit(d, false) == 0) withStore.insert(disk);
+        }
+        stores.clear();
+        for (auto& s : allStores()) if (!isUnc(s)) stores.push_back({s, diskOfPath(s)});
+    }
     auto m = loadStoreMap();
     int missing = 0;
     pr(g_opt.tsv ? L"" : L"Drive  Disk  ->  Store disk  Store\n");
@@ -3158,7 +3169,7 @@ L"  snapkit retention gfs [D W M] | keep N        snapkit prune [--dry-run]\n"
 L"  snapkit config [key [value]]       (level, incremental, fullevery, retention, gfs, keep, notify, threads)\n"
 L"  snapkit schedule snapshot daily HH:MM | verify weekly DAY HH:MM | health daily HH:MM | list | remove <kind|all>\n"
 L"  snapkit store-init <X:> [--default] [--encrypt] [--for C:,D:]     snapkit store-map [<C:> <store>|auto]\n"
-L"  snapkit store-plan [C: D:] [--apply]   snapkit store-move <from> <to> [--keep-old]   snapkit space [--notify]\n"
+L"  snapkit store-plan [C: D:] [--init] [--apply]   snapkit store-move <from> <to> [--keep-old]   snapkit space [--notify]\n"
 L"  snapkit nas-add \\\\server\\share [--user U] [--pass P] [--default] [--for C:]   nas-list | nas-remove <unc>\n"
 L"  snapkit health [--notify] [--log]  (SMART / NVMe Disk Health Guard)\n"
 L"  snapkit password set|clear|check|status [--password <current>] [--new <new>]\n"
@@ -3213,6 +3224,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--keep-old") g_opt.keepOld = true;
         else if (a == L"--legacy-lznt1") g_opt.legacyLznt1 = true;
         else if (a == L"--apply") g_opt.apply = true;
+        else if (a == L"--init") g_opt.initStores = true;
         else if (a == L"--scheduled") g_opt.scheduled = true;
         else if (a == L"--quiet") g_opt.quiet = true;
         else if (a == L"--yes") yes = true;

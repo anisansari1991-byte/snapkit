@@ -7,6 +7,10 @@ $bin  = if ($env:SK_BIN) { $env:SK_BIN } else { Join-Path $root 'out' }
 $logs = Join-Path $root 'logs'; New-Item -ItemType Directory -Force $logs | Out-Null
 $sk   = Join-Path $bin 'snapkit64.exe'
 $results = [System.Collections.Generic.List[string]]::new()
+# 0.5b features are switched on one at a time; each one adds its test file here once it is built (tests/t05b_<name>.ps1)
+$T05B = @('zstd','exclude')
+$T05B_AFTER_SETUP = @()
+$T05B_END = @()
 if (-not (Test-Path (Join-Path $bin 'snapkit64.exe'))) { Write-Host "==> FAIL : no build in $bin (run build.sh)"; Write-Host "Failures: 1 of 1"; exit 1 }
 
 function Log($m) { $line = '[' + (Get-Date).ToString('HH:mm:ss') + '] ' + $m; Write-Host $line; Add-Content "$logs\all.log" $line }
@@ -296,7 +300,7 @@ $r = Run $sk @('delete',"$nL"); Result 'unlock, then delete works' ($r.code -eq 
 foreach ($lbl in 'encsnap','x86novss','rot2') { $r = Run $sk @('list'); $n = SnapNum $r.out $lbl; if ($n) { Run $sk @('delete',"$n") | Out-Null } }
 
 # ---------------------------------------------------------------- 6d. 0.5b features (one file per feature)
-foreach ($t in 'zstd') { $f = Join-Path $PSScriptRoot "t05b_$t.ps1"; if (Test-Path $f) { . $f } else { Result "0.5b test file t05b_$t.ps1" $false } }
+foreach ($t in $T05B) { $f = Join-Path $PSScriptRoot "t05b_$t.ps1"; if (Test-Path $f) { . $f } else { Result "0.5b test file t05b_$t.ps1" $false } }
 
 # --- GUI
 $gui = Join-Path $bin 'SnapKit.exe'
@@ -408,6 +412,8 @@ if ($vol) {
 } else { Result 'SNAPSTORE volume after setup' $false }
 Run 'reagentc.exe' @('/info') | Out-Null
 
+foreach ($t in $T05B_AFTER_SETUP) { . (Join-Path $PSScriptRoot "t05b_$t.ps1") }
+
 # ---------------------------------------------------------------- 8. Rescue USB (on a 20 GB virtual disk standing in for a USB HDD)
 $skp = "$env:ProgramFiles\SnapKit\snapkit64.exe"
 $dC = (Get-Partition -DriveLetter C).DiskNumber
@@ -435,6 +441,8 @@ if ($rv -and $rv.DriveLetter) {
     Result 'rescue USB: SNAPDATA store part' ($sv -and $sv.DriveLetter -and (Test-Path "$($sv.DriveLetter):\snapkit\snapkit.store"))
     $r = Run $skp @('stores'); Result 'SNAPDATA is the default store' ($r.out -match 'default')
 } else { Result 'rescue USB volume SKRESCUE' $false }
+
+foreach ($t in $T05B_END) { . (Join-Path $PSScriptRoot "t05b_$t.ps1") }
 
 # ---------------------------------------------------------------- summary
 Log ""; Log "================ SUMMARY ================"
