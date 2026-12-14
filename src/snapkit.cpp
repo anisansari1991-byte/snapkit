@@ -411,6 +411,9 @@ static std::wstring nasStoreDir(const std::wstring& unc) {
 
 // every snapshot store on this PC: the SNAPSTORE partition + every volume (internal HDD, USB HDD, pendrive) marked with
 // store-init + every NAS share added with nas-add that is reachable now
+static std::wstring readDefaultStore();
+static std::map<std::wstring, std::wstring> loadStoreMap();
+static std::wstring volumeOf(const std::wstring& path);
 static std::vector<std::wstring> allStores() {
     std::vector<std::wstring> out;
     for (auto& v : enumVolumes()) {
@@ -422,6 +425,21 @@ static std::vector<std::wstring> allStores() {
         std::wstring d = nasStoreDir(n.unc);
         if (nasReady(d) && fileExists(d + L"\\" + STORE_MARK)) out.push_back(d);
     }
+#if SKF_MOVE
+    // store folders that are not at a drive root (after store-move to E:\folder, or a per-drive map to one): the default store and the map targets
+    std::vector<std::wstring> extra; std::wstring def = readDefaultStore(); if (!def.empty()) extra.push_back(def);
+    for (auto& kv : loadStoreMap()) extra.push_back(kv.second);
+    auto key = [](const std::wstring& d) -> std::wstring {
+        if (d.size() >= 3 && d[1] == L':' && d[2] == L'\\') { std::wstring v = volumeOf(d); if (!v.empty()) return lower(v + d.substr(3)); }
+        return lower(d);
+    };
+    for (auto& d : extra) {
+        if (isUnc(d) || !fileExists(d + L"\\" + STORE_MARK)) continue;
+        bool dup = false; std::wstring k = key(d);
+        for (auto& o : out) if (key(o) == k) { dup = true; break; }
+        if (!dup) out.push_back(d);
+    }
+#endif
     return out;
 }
 static std::wstring configPath() {
