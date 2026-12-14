@@ -164,7 +164,7 @@ static bool buildFromWinRE(const wstring& work, const wstring& exeName, wstring&
 int wmain() {
     SetConsoleTitleW(L"SnapKit Setup");
     wprintf(L"==============================================\n"
-            L"   SnapKit Setup 0.5b -  snapshot & restore\n"
+            L"   SnapKit Setup 0.5c -  snapshot & restore\n"
             L"   Developed by Anis Ansari\n"
             L"   Contact: anis.ansari1991@gmail.com\n"
             L"==============================================\n\n");

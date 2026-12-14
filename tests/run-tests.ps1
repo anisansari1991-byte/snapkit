@@ -9,6 +9,8 @@ $sk   = Join-Path $bin 'snapkit64.exe'
 $results = [System.Collections.Generic.List[string]]::new()
 # 0.5b features are switched on one at a time; each one adds its test file here once it is built (tests/t05b_<name>.ps1)
 $T05B = @('zstd','exclude','incremental','gfs','skip','verify','background','storemap','move','nas','health','gui')
+# 0.5c features, same rule (tests/t05c_<name>.ps1, run right after the 0.5b feature tests)
+$T05C = @('audit')
 $T05B_AFTER_SETUP = @('setup')
 $T05B_END = @('uninstall')
 if (-not (Test-Path (Join-Path $bin 'snapkit64.exe'))) { Write-Host "==> FAIL : no build in $bin (run build.sh)"; Write-Host "Failures: 1 of 1"; exit 1 }
@@ -187,7 +189,7 @@ function CodeOf($out, $label) { if ($out -match ($label + ':\s*([A-Za-z2-7\-]+)'
 
 $r = Run $sk @('selftest');   Result 'engine selftest 64-bit (SHA-256, PBKDF2 CNG + own, AES-GCM NIST, ECDSA P-256)' ($r.code -eq 0)
 $r = Run $sk32 @('selftest'); Result 'engine selftest 32-bit (WoW64)' ($r.code -eq 0)
-$r = Run $sk @('about');      Result 'engine version 0.5b' ($r.out -match '0\.5b')
+$r = Run $sk @('about');      Result 'engine version 0.5c' ($r.out -match '0\.5c')
 
 # --- label / lock / rotation
 New-Item -ItemType Directory -Force 'T:\cmp' | Out-Null
@@ -316,6 +318,7 @@ $re1 = ReattachVhd "$vdir\data2.vhdx" 'V'; $re2 = ReattachVhd "$vdir\ext.vhdx" '
 $okRe = $re1 -and $re2 -and $re3
 Result '0.5b: test disks V: E: K: attached again' $okRe
 foreach ($t in $T05B) { $f = Join-Path $PSScriptRoot "t05b_$t.ps1"; if (Test-Path $f) { . $f } else { Result "0.5b test file t05b_$t.ps1" $false } }
+foreach ($t in $T05C) { $f = Join-Path $PSScriptRoot "t05c_$t.ps1"; if (Test-Path $f) { . $f } else { Result "0.5c test file t05c_$t.ps1" $false } }
 foreach ($f in 'ext','fat','data2') { DiskPart @("select vdisk file=`"$vdir\$f.vhdx`"", "detach vdisk") | Out-Null }
 
 # --- GUI

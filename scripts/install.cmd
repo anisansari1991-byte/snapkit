@@ -108,7 +108,7 @@ if /i "%MODE%"=="cross" (
 rem --- 6. "Apps and Features" entry -------------------------------------------
 set ARP=HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SnapKit
 reg add "%ARP%" /f /v DisplayName /d "SnapKit - Snapshot and Restore" >nul
-reg add "%ARP%" /f /v DisplayVersion /d "0.5b" >nul
+reg add "%ARP%" /f /v DisplayVersion /d "0.5c" >nul
 reg add "%ARP%" /f /v Publisher /d "Anis Ansari" >nul
 reg add "%ARP%" /f /v Contact /d "anis.ansari1991@gmail.com" >nul
 reg add "%ARP%" /f /v HelpLink /d "mailto:anis.ansari1991@gmail.com" >nul

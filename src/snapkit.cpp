@@ -17,6 +17,7 @@
 #include <winioctl.h>
 #include <winnetwk.h>
 #include <wtsapi32.h>
+#include <sddl.h>
 #include <objbase.h>
 #include <vss.h>
 #include <vswriter.h>
@@ -51,6 +52,15 @@
 #define SKF_MOVE     1   // store-move + low-space alert
 #define SKF_NAS      1   // network / NAS store
 #define SKF_HEALTH   1   // Disk Health Guard (SMART / NVMe)
+// 0.5c, same rule: one feature at a time, each CI-green before the next.
+#define SKF_AUDIT    1   // audit log: who / when / what, SHA-256 hash chain + registry head anchor
+#define SKF_DIFF     0   // snapshot diff report (NTFS MFT of two snapshots): added / changed / deleted, text + CSV
+#define SKF_WATCH    0   // pre-install / Windows Update auto snapshot watcher (no driver), rate-limited
+#define SKF_BOOTKEY  0   // boot hotkey / boot menu timeout for SnapKit Restore (bcdedit)
+#define SKF_RESCUE   0   // boot-fail auto rescue (3 failed starts -> SnapKit Restore)
+#define SKF_SHIELD   0   // ransomware shield: USN rate + entropy + canary files
+#define SKF_TELEGRAM 0   // Telegram alerts + PIN commands (own bot token, DPAPI)
+#define SKF_REPORT   0   // one-page health report PDF (EN + AR), written from scratch
 
 static const char*    SK_MAGIC   = "SNAPKIT1";
 static const uint32_t SK_VERSION = 1;          // plain image (0.4)
@@ -60,7 +70,7 @@ static const uint32_t CHUNK      = 1u << 20;        // 1 MiB per chunk
 static const wchar_t* STORE_LABEL = L"SNAPSTORE";
 static const wchar_t* STORE_DIR   = L"snapkit";
 static const wchar_t* STORE_MARK  = L"snapkit.store";   // marker file: any volume with <root>\snapkit\snapkit.store is a store
-static const wchar_t* SK_VER      = L"0.5b";
+static const wchar_t* SK_VER      = L"0.5c";
 static const wchar_t* SK_CREDIT   = L"Developed by Anis Ansari  -  anis.ansari1991@gmail.com";
 static const wchar_t* ZSTD_NOTE   = L"Compression: zstd 1.5.7 (BSD licence) - Copyright (c) Meta Platforms, Inc. and affiliates. See 'snapkit licenses'.";
 
@@ -143,6 +153,14 @@ static bool isZero(const uint8_t* p, size_t n) { for (size_t i = 0; i < n; ++i) 
 static bool isIncremental(const SkHeader& H) { return H.version == SK_VERSION3 && !isZero(H.parentId, 16); }
 static const wchar_t* originName(uint32_t o) { return o == SO_SCHEDULED ? L"scheduled" : o == SO_MANUAL ? L"manual" : o == SO_PREINSTALL ? L"pre-install" : L"unknown"; }
 
+
+// 0.5c audit log: every ExitProcess() path (die, missing store, bad snapshot number ...) still writes its audit line
+static void auditAtExit(UINT code);
+#define ExitProcess(c) (auditAtExit((UINT)(c)), ::ExitProcess(c))
+static std::wstring g_auditObj, g_auditAction;
+static bool auditWrite(const std::wstring& action, const std::wstring& result, const std::wstring& detail);   // snapshot file chosen by pickImage (shown in the audit line)
+// settings-type commands of later 0.5c features that are audited (except their "status" / "list")
+static const wchar_t* const SK_AUDIT_EXTRA[] = { L"watch", L"boot-key", L"rescue", L"shield", L"telegram" };
 // ---------------------------------------------------------------- ntdll helpers
 typedef LONG (NTAPI *PFN_RtlGetCompressionWorkSpaceSize)(USHORT, PULONG, PULONG);
 typedef LONG (NTAPI *PFN_RtlCompressBuffer)(USHORT, PUCHAR, ULONG, PUCHAR, ULONG, ULONG, PULONG, PVOID);
@@ -204,6 +222,7 @@ struct Options {
     bool dryRun = false, keepOld = false, legacyLznt1 = false, scheduled = false, quiet = false, apply = false, keepMode = false;
     bool initStores = false, skipUnchanged = false;   // skipUnchanged: --skip-if-unchanged (daily task)
     std::wstring forDrive, user, tag;   // tag: manual | pre-install | scheduled (create)
+    bool csv = false;              // 0.5c: --csv (audit export, diff)
     int threads = -1;
 };
 static Options g_opt;
@@ -1997,10 +2016,11 @@ static int cmdCreate(const std::wstring& vol, const std::wstring& storeOpt, int 
 
 // ---------------------------------------------------------------- read/verify/restore core
 static std::wstring pickImage(const std::vector<std::wstring>& dirs, const std::wstring& sel) {
-    if (sel.find(L'\\') != std::wstring::npos || sel.find(L'.') != std::wstring::npos) return sel;
+    if (sel.find(L'\\') != std::wstring::npos || sel.find(L'.') != std::wstring::npos) { g_auditObj = sel; return sel; }
     auto imgs = listImages(dirs);
     int n = _wtoi(sel.c_str());
     if (n < 1 || n > (int)imgs.size()) { epr(L"ERROR: no snapshot number %ls (see 'snapkit list').\n", sel.c_str()); ExitProcess(6); }
+    g_auditObj = imgs[n - 1].path;
     return imgs[n - 1].path;
 }
 // verify (hTarget == INVALID) or restore a snapshot together with the parents it is based on.
@@ -2268,6 +2288,7 @@ static int deleteSnapshot(const std::wstring& path, bool verbose) {
         for (auto& k : kids) if (int rc = mergeIntoChild(path, k, verbose)) return rc;
     }
     if (!DeleteFileW(path.c_str())) { epr(L"ERROR: cannot delete %ls (error %lu)\n", path.c_str(), GetLastError()); return 2; }
+    if (g_auditAction != L"delete") auditWrite(L"delete", L"ok", L"automatic (retention / rotation)  [" + nameOf(path) + L"]");
     return 0;
 }
 static int cmdDelete(const std::wstring& storeOpt, const std::wstring& sel) {
@@ -3297,6 +3318,245 @@ static int cmdLicenses() {
     return 0;
 }
 
+
+// ---------------------------------------------------------------- 0.5c feature 1: audit log (who / when / what, hash chain)
+// %ProgramData%\SnapKit\audit.log, one UTF-8 line per action, tab separated:
+//   seq  time(UTC)  user  SID  action  result  detail  prevhash  hash
+// hash = SHA-256 over "prevhash \t seq \t time \t user \t SID \t action \t result \t detail" (hex). The first line's prevhash
+// is 64 zeros. Changing, inserting or removing any line breaks the chain; cutting lines off the END is caught by the
+// head anchor (last seq + hash) kept in HKLM\SOFTWARE\SnapKit\AuditHead (admin-only, 64-bit view on every build).
+// The file is created by an elevated engine, so ordinary users can read it but not change it (ProgramData ACL).
+// Logged: create, restore, delete, lock, unlock, label, password set/clear/reset (and wrong password checks), and every
+// settings change (config, retention, exclude, schedule, store-*, nas-*, prune). Read-only commands are not logged.
+// Passwords never reach the log (--password / --new / --pass values are written as ***).
+#if SKF_AUDIT
+static std::wstring g_auditDetail;
+static bool g_auditPending = false;
+static std::wstring auditPath() { return pdDir() + L"\\audit.log"; }
+static std::wstring auditClean(std::wstring s) {
+    for (auto& c : s) if (c == L'\t' || c == L'\r' || c == L'\n') c = L' ';
+    return s;
+}
+static std::string hexOf(const uint8_t* p, size_t n) {
+    static const char* H = "0123456789abcdef"; std::string s;
+    for (size_t i = 0; i < n; ++i) { s += H[p[i] >> 4]; s += H[p[i] & 15]; }
+    return s;
+}
+static std::string auditHash(const std::string& prev, const std::vector<std::string>& f) {   // f = seq..detail (7 fields)
+    std::string m = prev; for (auto& x : f) { m += '\t'; m += x; }
+    uint8_t h[32]; skc::sha256(m.data(), m.size(), h);
+    return hexOf(h, 32);
+}
+static std::vector<std::string> splitTabA(const std::string& s) {
+    std::vector<std::string> v; size_t st = 0;
+    while (true) { size_t e = s.find('\t', st); if (e == std::string::npos) { v.push_back(s.substr(st)); break; } v.push_back(s.substr(st, e - st)); st = e + 1; }
+    return v;
+}
+static bool readAuditRaw(std::vector<std::string>& lines) {     // no size cap (readLines stops at 4 MB)
+    lines.clear();
+    HANDLE h = CreateFileW(auditPath().c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    std::string all; char b[65536]; DWORD n;
+    while (ReadFile(h, b, sizeof(b), &n, nullptr) && n) all.append(b, n);
+    CloseHandle(h);
+    size_t st = 0;
+    while (st < all.size()) {
+        size_t e = all.find('\n', st); if (e == std::string::npos) e = all.size();
+        std::string l = all.substr(st, e - st); if (!l.empty() && l.back() == '\r') l.pop_back();
+        if (!l.empty()) lines.push_back(l);
+        st = e + 1;
+    }
+    return true;
+}
+static bool auditHeadGet(std::string& head) {
+    HKEY k; head.clear();
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\SnapKit", 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &k) != ERROR_SUCCESS) return false;
+    wchar_t buf[200] = {0}; DWORD sz = sizeof(buf) - sizeof(wchar_t), type = 0;
+    bool ok = RegQueryValueExW(k, L"AuditHead", nullptr, &type, (BYTE*)buf, &sz) == ERROR_SUCCESS && type == REG_SZ;
+    RegCloseKey(k);
+    if (ok) head = toUtf8(buf);
+    return ok;
+}
+static void auditHeadSet(const std::string& head) {
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\SnapKit", 0, nullptr, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, nullptr, &k, nullptr) != ERROR_SUCCESS) return;
+    std::wstring w = fromUtf8(head);
+    RegSetValueExW(k, L"AuditHead", 0, REG_SZ, (const BYTE*)w.c_str(), (DWORD)((w.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(k);
+}
+static void tokenUser(std::wstring& name, std::wstring& sid) {
+    name = L"?"; sid = L"?";
+    HANDLE t;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t)) return;
+    DWORD n = 0; GetTokenInformation(t, TokenUser, nullptr, 0, &n);
+    std::vector<uint8_t> b(n ? n : 1);
+    if (n && GetTokenInformation(t, TokenUser, b.data(), n, &n)) {
+        PSID s = ((TOKEN_USER*)b.data())->User.Sid;
+        LPWSTR ss = nullptr; if (ConvertSidToStringSidW(s, &ss)) { sid = ss; LocalFree(ss); }
+        wchar_t nm[256], dom[256]; DWORD a = 256, d = 256; SID_NAME_USE use;
+        if (LookupAccountSidW(nullptr, s, nm, &a, dom, &d, &use)) name = std::wstring(dom) + L"\\" + nm;
+    }
+    CloseHandle(t);
+}
+static std::wstring utcNow() {
+    SYSTEMTIME st; GetSystemTime(&st);
+    wchar_t b[40]; swprintf(b, 40, L"%04u-%02u-%02uT%02u:%02u:%02uZ", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    return b;
+}
+// append one entry (serialized by a machine-wide mutex); false when ProgramData cannot be written (e.g. WinPE read-only)
+static bool auditWrite(const std::wstring& action, const std::wstring& result, const std::wstring& detail) {
+    std::wstring pd = pdDir(); if (pd.empty()) return false;
+    CreateDirectoryW(pd.c_str(), nullptr);
+    HANDLE mx = CreateMutexW(nullptr, FALSE, L"Global\\SnapKitAudit");
+    if (mx) WaitForSingleObject(mx, 10000);
+    bool ok = false;
+    HANDLE h = CreateFileW(auditPath().c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        // last line -> prev hash + seq (read the tail only)
+        LARGE_INTEGER sz; GetFileSizeEx(h, &sz);
+        std::string prev(64, '0'); uint64_t seq = 1;
+        if (sz.QuadPart > 0) {
+            LONGLONG back = sz.QuadPart > 8192 ? 8192 : sz.QuadPart;
+            LARGE_INTEGER p; p.QuadPart = sz.QuadPart - back; SetFilePointerEx(h, p, nullptr, FILE_BEGIN);
+            std::string tail((size_t)back, 0); DWORD n = 0; ReadFile(h, &tail[0], (DWORD)back, &n, nullptr); tail.resize(n);
+            while (!tail.empty() && (tail.back() == '\n' || tail.back() == '\r')) tail.pop_back();
+            size_t nl = tail.rfind('\n'); std::string last = nl == std::string::npos ? tail : tail.substr(nl + 1);
+            auto f = splitTabA(last);
+            if (f.size() == 9) { prev = f[8]; seq = _strtoui64(f[0].c_str(), nullptr, 10) + 1; }
+        }
+        std::wstring user, sid; tokenUser(user, sid);
+        std::vector<std::string> f = { std::to_string(seq), toUtf8(utcNow()), toUtf8(auditClean(user)), toUtf8(sid), toUtf8(auditClean(action)),
+                                       toUtf8(auditClean(result)), toUtf8(auditClean(detail)) };
+        std::string hash = auditHash(prev, f), line;
+        for (auto& x : f) { line += x; line += '\t'; }
+        line += prev + "\t" + hash + "\r\n";
+        LARGE_INTEGER e; e.QuadPart = 0; SetFilePointerEx(h, e, nullptr, FILE_END);
+        DWORD w = 0; ok = WriteFile(h, line.data(), (DWORD)line.size(), &w, nullptr) && w == line.size();
+        FlushFileBuffers(h); CloseHandle(h);
+        if (ok) auditHeadSet(std::to_string(seq) + " " + hash);
+    }
+    if (mx) { ReleaseMutex(mx); CloseHandle(mx); }
+    return ok;
+}
+// which commands are audited, and under which action name ("" = not audited)
+static std::wstring auditActionOf(const std::wstring& cmd, const std::vector<std::wstring>& a) {
+    std::wstring s0 = a.empty() ? L"" : lower(a[0]);
+    if (cmd == L"create" || cmd == L"restore" || cmd == L"delete" || cmd == L"lock" || cmd == L"unlock" || cmd == L"label") return cmd;
+    if (cmd == L"password") { if (s0 == L"set") return L"password-set"; if (s0 == L"clear") return L"password-clear"; if (s0 == L"check") return L"password-check"; return L""; }
+    if (cmd == L"reset-apply") return L"password-reset";
+    if (cmd == L"config" && a.size() >= 2) return L"settings";
+    if (cmd == L"retention" && !a.empty()) return L"settings";
+    if (cmd == L"exclude" && !a.empty() && s0 != L"list") return L"settings";
+    if (cmd == L"schedule" && !a.empty() && s0 != L"list") return L"settings";
+    if (cmd == L"store-map" && a.size() >= 2) return L"settings";
+    if (cmd == L"store-plan" && g_opt.apply) return L"settings";
+    if (cmd == L"store-init" || cmd == L"store-encrypt" || cmd == L"store-move" || cmd == L"nas-add" || cmd == L"nas-remove") return L"settings";
+    if (cmd == L"prune" && !g_opt.dryRun) return L"settings";
+    for (auto* c : SK_AUDIT_EXTRA) if (cmd == c && !(a.size() == 1 && (s0 == L"status" || s0 == L"list"))) return L"settings";
+    return L"";
+}
+static void auditBegin(int argc, wchar_t** argv, const std::wstring& cmd, const std::vector<std::wstring>& a) {
+    g_auditAction = auditActionOf(cmd, a);
+    if (g_auditAction.empty()) return;
+    std::wstring d;
+    for (int i = 1; i < argc; ++i) {
+        std::wstring x = argv[i];
+        if (!d.empty()) d += L' ';
+        d += x.find(L' ') != std::wstring::npos ? L"\"" + x + L"\"" : x;
+        if ((x == L"--password" || x == L"--new" || x == L"--pass") && i + 1 < argc) { d += L" ***"; ++i; }
+    }
+    g_auditDetail = d; g_auditPending = true;
+}
+static void auditFinish(int rc) {
+    if (!g_auditPending) return;
+    g_auditPending = false;
+    if (g_auditAction == L"password-check" && rc == 0) return;   // only wrong password checks are worth a line
+    std::wstring det = g_auditDetail;
+    if (!g_auditObj.empty()) det += L"  [" + nameOf(g_auditObj) + L"]";
+    auditWrite(g_auditAction, rc == 0 ? L"ok" : L"fail(" + std::to_wstring(rc) + L")", det);
+}
+static void auditAtExit(UINT code) { auditFinish((int)code); }
+
+struct AuditCheck { size_t entries = 0; size_t badLine = 0; std::wstring problem; };
+static AuditCheck auditVerify(const std::vector<std::string>& lines) {
+    AuditCheck c; std::string prev(64, '0'); uint64_t lastSeq = 0;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        auto f = splitTabA(lines[i]);
+        if (f.size() != 9) { c.badLine = i + 1; c.problem = L"line is not a valid audit entry"; return c; }
+        uint64_t seq = _strtoui64(f[0].c_str(), nullptr, 10);
+        if (seq != lastSeq + 1) { c.badLine = i + 1; c.problem = L"sequence jumps (entry removed or inserted)"; return c; }
+        if (f[7] != prev) { c.badLine = i + 1; c.problem = L"previous-hash link broken (entry removed, inserted or reordered)"; return c; }
+        std::vector<std::string> body(f.begin(), f.begin() + 7);
+        if (auditHash(prev, body) != f[8]) { c.badLine = i + 1; c.problem = L"entry was changed (hash mismatch)"; return c; }
+        prev = f[8]; lastSeq = seq; ++c.entries;
+    }
+    std::string head;
+    if (auditHeadGet(head)) {
+        std::string want = lines.empty() ? std::string() : std::to_string(lastSeq) + " " + prev;
+        if (head != want) { c.badLine = lines.size(); c.problem = L"end of the log does not match the saved head (last entries removed or log replaced; head = " + fromUtf8(head) + L")"; }
+    }
+    return c;
+}
+static std::wstring csvQ(const std::wstring& s) {
+    std::wstring r = L"\""; for (wchar_t ch : s) { if (ch == L'"') r += L"\"\""; else r += ch; } return r + L"\"";
+}
+// snapkit audit [list] [N] [--tsv] | verify | export <file> [--csv]
+static int cmdAudit(const std::vector<std::wstring>& a) {
+    std::wstring sub = a.empty() ? L"list" : lower(a[0]);
+    std::vector<std::string> lines;
+    bool have = readAuditRaw(lines);
+    if (sub == L"verify") {
+        if (!have) { std::string head; if (auditHeadGet(head) && !head.empty()) { pr(L"TAMPERED: audit.log is missing but the saved head says %ls\n", fromUtf8(head).c_str()); return 30; }
+                     pr(L"Audit log is empty (nothing recorded yet).\n"); return 0; }
+        auto c = auditVerify(lines);
+        if (!c.problem.empty()) { pr(L"TAMPERED: line %zu: %ls\n", c.badLine, c.problem.c_str()); return 30; }
+        pr(L"Audit log OK: %zu entries, hash chain intact, end matches the saved head.\n", c.entries);
+        return 0;
+    }
+    if (sub == L"export") {
+        if (a.size() < 2) { epr(L"usage: snapkit audit export <file> [--csv]\n"); return 1; }
+        std::wstring lf = lower(a[1]); bool csv = g_opt.csv || (lf.size() > 4 && lf.substr(lf.size() - 4) == L".csv");
+        std::string out = csv ? "\xEF\xBB\xBF" : "";
+        out += toUtf8(csv ? L"seq,time_utc,user,sid,action,result,detail,hash\r\n"
+                          : std::wstring(L"SnapKit audit log - ") + SK_CREDIT + L"\r\n");
+        for (auto& l : lines) {
+            auto f = splitTabA(l); if (f.size() != 9) continue;
+            std::wstring w[9]; for (int i = 0; i < 9; ++i) w[i] = fromUtf8(f[i]);
+            std::wstring row = csv ? csvQ(w[0]) + L"," + csvQ(w[1]) + L"," + csvQ(w[2]) + L"," + csvQ(w[3]) + L"," + csvQ(w[4]) + L"," + csvQ(w[5]) + L"," + csvQ(w[6]) + L"," + csvQ(w[8])
+                                   : w[0] + L"  " + w[1] + L"  " + w[2] + L"  " + w[4] + L"  " + w[5] + L"  " + w[6];
+            out += toUtf8(row) + "\r\n";
+        }
+        auto c = auditVerify(lines);
+        if (!csv) out += toUtf8(c.problem.empty() ? L"Chain: intact (" + std::to_wstring(c.entries) + L" entries)\r\n" : L"Chain: TAMPERED at line " + std::to_wstring(c.badLine) + L"\r\n");
+        if (!writeBytes(a[1], out.data(), out.size())) { epr(L"ERROR: cannot write %ls\n", a[1].c_str()); return 1; }
+        pr(L"Exported %zu audit entries to %ls\n", lines.size(), a[1].c_str());
+        return 0;
+    }
+    if (sub == L"list" || iswdigit(sub[0])) {
+        size_t n = 50;
+        if (iswdigit(sub[0])) n = (size_t)_wtoi(sub.c_str()); else if (a.size() >= 2) n = (size_t)_wtoi(a[1].c_str());
+        if (n == 0) n = lines.size();
+        size_t from = lines.size() > n ? lines.size() - n : 0;
+        if (!g_opt.tsv) pr(L"SnapKit audit log (%zu entries, newest last)  -  %ls\n", lines.size(), SK_CREDIT);
+        for (size_t i = from; i < lines.size(); ++i) {
+            auto f = splitTabA(lines[i]); if (f.size() != 9) continue;
+            if (g_opt.tsv) pr(L"%ls\t%ls\t%ls\t%ls\t%ls\t%ls\t%ls\n", fromUtf8(f[0]).c_str(), fromUtf8(f[1]).c_str(), fromUtf8(f[2]).c_str(), fromUtf8(f[3]).c_str(),
+                              fromUtf8(f[4]).c_str(), fromUtf8(f[5]).c_str(), fromUtf8(f[6]).c_str());
+            else pr(L"%5ls  %ls  %-24ls %-15ls %-9ls %ls\n", fromUtf8(f[0]).c_str(), fromUtf8(f[1]).c_str(), fromUtf8(f[2]).c_str(), fromUtf8(f[4]).c_str(),
+                    fromUtf8(f[5]).c_str(), fromUtf8(f[6]).c_str());
+        }
+        return 0;
+    }
+    epr(L"usage: snapkit audit [list] [N] [--tsv] | verify | export <file> [--csv]\n");
+    return 1;
+}
+#else
+static void auditBegin(int, wchar_t**, const std::wstring&, const std::vector<std::wstring>&) {}
+static void auditFinish(int) {}
+static void auditAtExit(UINT) {}
+static int cmdAudit(const std::vector<std::wstring>&) { return 1; }
+static bool auditWrite(const std::wstring&, const std::wstring&, const std::wstring&) { return false; }
+#endif
 // built-in crypto self test (CI): SHA-256, PBKDF2 (CNG vs own), AES-GCM (NIST vectors + tamper), ECDSA, base32
 static int cmdSelftest() {
     int fails = 0;
@@ -3413,6 +3673,7 @@ L"  snapkit nas-add \\\\server\\share [--user U] [--pass P] [--default] [--for C
 L"  snapkit health [--notify] [--log]  (SMART / NVMe Disk Health Guard)\n"
 L"  snapkit password set|clear|check|status [--password <current>] [--new <new>]\n"
 L"  snapkit reset-request | reset-apply <code> [--new <password>]\n"
+L"  snapkit audit [N] [--tsv] | verify | export <file> [--csv]   (who / when / what; tamper-evident hash chain)\n"
 L"  snapkit store-encrypt on|off       snapkit stores | volumes | disks | info <#> | restore-at-boot | selftest | licenses | about\n\n"
 L"Without --store, snapshots are listed from every store on the PC (hidden SNAPSTORE, marked drives, NAS stores).\n"
 L"A restore password (if set) is needed for restore and delete: --password, SK_PASSWORD, or typed.\n"
@@ -3425,6 +3686,8 @@ static std::vector<std::wstring> splitDrives(const std::wstring& a) {   // "C: D
     return v;
 }
 
+static int dispatch(const std::wstring& cmd, std::vector<std::wstring>& poss, const std::wstring& pos, const std::wstring& store, const std::wstring& target,
+                    const std::wstring& desc, const std::wstring& passArg, int keep, bool yes, bool isDefault, bool usb, bool fixedOk, bool havePass, uint64_t need);
 int wmain(int argc, wchar_t** argv) {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);   // no "insert a disk" popups for empty card readers
     if (!loadNtdll()) { epr(L"ERROR: ntdll functions missing\n"); return 1; }
@@ -3468,6 +3731,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--tag" && i + 1 < argc) g_opt.tag = argv[++i];
         else if (a == L"--skip-if-unchanged") g_opt.skipUnchanged = true;
         else if (a == L"--quiet") g_opt.quiet = true;
+        else if (a == L"--csv") g_opt.csv = true;
         else if (a == L"--yes") yes = true;
         else if (a == L"--default") isDefault = true;
         else if (a == L"--usb") usb = true;
@@ -3478,6 +3742,13 @@ int wmain(int argc, wchar_t** argv) {
     if (!SKF_BG) g_opt.background = false;
     if (!SKF_STOREMAP) g_opt.forDrive.clear();
     if (!poss.empty()) pos = poss[0];
+    auditBegin(argc, argv, cmd, poss);
+    int rc = dispatch(cmd, poss, pos, store, target, desc, passArg, keep, yes, isDefault, usb, fixedOk, havePass, need);
+    auditFinish(rc);
+    return rc;
+}
+static int dispatch(const std::wstring& cmd, std::vector<std::wstring>& poss, const std::wstring& pos, const std::wstring& store, const std::wstring& target,
+                    const std::wstring& desc, const std::wstring& passArg, int keep, bool yes, bool isDefault, bool usb, bool fixedOk, bool havePass, uint64_t need) {
     auto arg = [&](size_t i) { return i < poss.size() ? poss[i] : std::wstring(); };
     if (cmd == L"create")  {
         if (poss.empty()) { usage(); return 1; }
@@ -3524,6 +3795,7 @@ int wmain(int argc, wchar_t** argv) {
     if (SKF_NAS && cmd == L"nas-add")    { if (pos.empty()) { usage(); return 1; } return cmdNasAdd(pos, isDefault, passArg, havePass); }
     if (SKF_NAS && cmd == L"nas-list")   return cmdNasList();
     if (SKF_NAS && cmd == L"nas-remove") { if (pos.empty()) { usage(); return 1; } return cmdNasRemove(pos); }
+    if (SKF_AUDIT && cmd == L"audit") return cmdAudit(poss);
     if (SKF_HEALTH && (cmd == L"health" || cmd == L"check")) return cmdHealth();
     if (cmd == L"about" || cmd == L"--version") { pr(L"SnapKit %ls\n%ls\n%ls\n", SK_VER, SK_CREDIT, ZSTD_NOTE); return 0; }
     usage();

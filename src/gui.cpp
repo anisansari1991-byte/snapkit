@@ -23,6 +23,7 @@
 #include <string>
 #include <vector>
 #include <functional>
+#include <algorithm>
 
 static const wchar_t* APP_CLASS = L"SnapKitMain";
 static const wchar_t* DLG_CLASS = L"SnapKitDialog";
@@ -46,11 +47,14 @@ enum Str {
     S_COL_STORE, S_COL_FREE, S_COL_SNAPS, S_COL_KIND, S_COL_FOR, S_MOVE_STORE, S_ADD_NAS, S_PLAN, S_SPACE, S_DISKS,
     S_MOVE_DEST, S_NAS_UNC, S_NAS_USER, S_NAS_PASS, S_PLAN_APPLY, S_SPACE_LOW, S_SELECT_STORE, S_DEFAULT_MARK, S_LICENSES,
     S_SKIP_UNCHANGED,
+    // 0.5c
+    S_AUDIT, S_AUDIT_TITLE, S_COL_TIME, S_COL_USER, S_COL_ACTION, S_COL_RESULT, S_COL_DETAIL, S_AUDIT_VERIFY, S_EXPORT_CSV, S_EXPORT_TXT,
+    S_AUDIT_OK, S_AUDIT_BAD, S_EXPORT_TO,
     S_COUNT
 };
 struct StrRow { Str id; const wchar_t* en; const wchar_t* ar; };
 static const StrRow STRINGS[] = {
-    {S_TITLE, L"SnapKit 0.5b - Developed by Anis Ansari", L"SnapKit 0.5b - تطوير أنيس أنصاري - Developed by Anis Ansari"},
+    {S_TITLE, L"SnapKit 0.5c - Developed by Anis Ansari", L"SnapKit 0.5c - تطوير أنيس أنصاري - Developed by Anis Ansari"},
     {S_REFRESH, L"Refresh", L"تحديث"},
     {S_CREATE, L"Create snapshot...", L"إنشاء لقطة..."},
     {S_VERIFY, L"Verify", L"تحقق"},
@@ -112,8 +116,8 @@ static const StrRow STRINGS[] = {
     {S_RESET_CODE, L"Reset code:", L"رمز إعادة التعيين:"},
     {S_REQUEST_CODE, L"Request code:", L"رمز الطلب:"},
     {S_FOOTER, L"Developed by Anis Ansari  -  anis.ansari1991@gmail.com", L"تطوير أنيس أنصاري  -  Developed by Anis Ansari  -  anis.ansari1991@gmail.com"},
-    {S_ABOUT_TEXT, L"SnapKit 0.5b - driver-free snapshot & restore for Windows 7 to 11\n\nDeveloped by Anis Ansari\nanis.ansari1991@gmail.com\n\nCompression: zstd 1.5.7 (BSD licence, Copyright (c) Meta Platforms, Inc. and affiliates)",
-                   L"SnapKit 0.5b - لقطات واستعادة بدون تعريفات لنظام ويندوز 7 إلى 11\n\nتطوير أنيس أنصاري\nDeveloped by Anis Ansari\nanis.ansari1991@gmail.com\n\nالضغط: zstd 1.5.7 (ترخيص BSD، حقوق النشر Meta Platforms, Inc. and affiliates)"},
+    {S_ABOUT_TEXT, L"SnapKit 0.5c - driver-free snapshot & restore for Windows 7 to 11\n\nDeveloped by Anis Ansari\nanis.ansari1991@gmail.com\n\nCompression: zstd 1.5.7 (BSD licence, Copyright (c) Meta Platforms, Inc. and affiliates)",
+                   L"SnapKit 0.5c - لقطات واستعادة بدون تعريفات لنظام ويندوز 7 إلى 11\n\nتطوير أنيس أنصاري\nDeveloped by Anis Ansari\nanis.ansari1991@gmail.com\n\nالضغط: zstd 1.5.7 (ترخيص BSD، حقوق النشر Meta Platforms, Inc. and affiliates)"},
     {S_NO_DRIVES, L"Select at least one drive.", L"اختر قرصاً واحداً على الأقل."},
     {S_STORES_TITLE, L"Stores and disks", L"المخازن والأقراص"},
     {S_EXTRACTED, L"Extraction finished.", L"اكتمل الاستخراج."},
@@ -187,6 +191,20 @@ static const StrRow STRINGS[] = {
     {S_DEFAULT_MARK, L"default", L"افتراضي"},
     {S_LICENSES, L"Licences", L"التراخيص"},
     {S_SKIP_UNCHANGED, L"Skip daily snapshot when nothing changed", L"تخطي اللقطة اليومية عند عدم وجود أي تغيير"},
+    // 0.5c
+    {S_AUDIT, L"Audit log", L"سجل التدقيق"},
+    {S_AUDIT_TITLE, L"Audit log - who did what and when (tamper-evident)", L"سجل التدقيق - من فعل ماذا ومتى (مقاوم للتلاعب)"},
+    {S_COL_TIME, L"Time (UTC)", L"الوقت (UTC)"},
+    {S_COL_USER, L"User", L"المستخدم"},
+    {S_COL_ACTION, L"Action", L"الإجراء"},
+    {S_COL_RESULT, L"Result", L"النتيجة"},
+    {S_COL_DETAIL, L"Details", L"التفاصيل"},
+    {S_AUDIT_VERIFY, L"Verify chain", L"التحقق من السلسلة"},
+    {S_EXPORT_CSV, L"Export CSV...", L"تصدير CSV..."},
+    {S_EXPORT_TXT, L"Export text...", L"تصدير نص..."},
+    {S_AUDIT_OK, L"The audit log is intact: the hash chain is unbroken.", L"سجل التدقيق سليم: سلسلة التجزئة غير منقطعة."},
+    {S_AUDIT_BAD, L"WARNING: the audit log was changed!", L"تحذير: تم تغيير سجل التدقيق!"},
+    {S_EXPORT_TO, L"Save to file:", L"حفظ في الملف:"},
 };
 static int g_lang = 0;                       // 0 English, 1 Arabic
 static const wchar_t* T(Str id) {
@@ -299,7 +317,7 @@ static std::vector<std::wstring> splitTab(const std::wstring& s) {
 
 // ---------------------------------------------------------------- main window state
 enum { ID_LIST = 100, ID_LOG, ID_STATUS, ID_BTN0 = 200 };
-static const Str BUTTONS[] = { S_REFRESH, S_CREATE, S_VERIFY, S_RESTORE, S_BROWSE, S_DELETE, S_LABEL, S_LOCK, S_PASSWORD, S_STORES, S_SETTINGS, S_HEALTH, S_ABOUT, S_LANG };
+static const Str BUTTONS[] = { S_REFRESH, S_CREATE, S_VERIFY, S_RESTORE, S_BROWSE, S_DELETE, S_LABEL, S_LOCK, S_PASSWORD, S_STORES, S_SETTINGS, S_HEALTH, S_AUDIT, S_ABOUT, S_LANG };
 static const int NBUTTONS = sizeof(BUTTONS) / sizeof(BUTTONS[0]);
 static HWND g_main, g_list, g_log, g_status, g_btn[NBUTTONS];
 static HFONT g_font, g_mono;
@@ -381,7 +399,7 @@ static int selectedRow() {
 static void layout() {
     if (!g_main || !g_status || !g_list || !g_log) return;
     RECT rc; GetClientRect(g_main, &rc);
-    int W = rc.right, H = rc.bottom, m = 8, bh = 30, perRow = 7;
+    int W = rc.right, H = rc.bottom, m = 8, bh = 30, perRow = (NBUTTONS + 1) / 2;
     int bw = (W - m * (perRow + 1)) / perRow; if (bw < 60) bw = 60;
     for (int i = 0; i < NBUTTONS; ++i)
         MoveWindow(g_btn[i], m + (i % perRow) * (bw + m), m + (i / perRow) * (bh + 6), bw, bh, TRUE);
@@ -919,6 +937,44 @@ static void actSettings() {
     };
     runModal(g_main, ui.d, st);
 }
+// ---- 0.5c: audit log viewer (engine: audit --tsv / verify / export)
+struct AuditUi { HWND d = nullptr, list = nullptr; };
+static HWND buildAuditDialog(DlgState& st, AuditUi& ui) {
+    int W = 900, H = 480;
+    ui.d = newDialog(g_main, T(S_AUDIT_TITLE), W, H, &st);
+    ui.list = addList(ui.d, 12, 12, W - 24, H - 110, {{S_COL_NUM, 50}, {S_COL_TIME, 150}, {S_COL_USER, 170}, {S_COL_ACTION, 110}, {S_COL_RESULT, 70}, {S_COL_DETAIL, 320}});
+    addCtl(ui.d, L"STATIC", T(S_FOOTER), 0, 12, H - 92, W - 24, 20, -1);
+    const std::pair<int, Str> btns[] = { {300, S_AUDIT_VERIFY}, {301, S_EXPORT_CSV}, {302, S_EXPORT_TXT}, {303, S_REFRESH}, {IDCANCEL, S_CLOSE} };
+    int x = 12, bw = (W - 24 - 4 * 8) / 5;
+    for (auto& b : btns) { addCtl(ui.d, L"BUTTON", T(b.second), WS_TABSTOP, x, H - 50, bw, 32, b.first); x += bw + 8; }
+    return ui.d;
+}
+static std::vector<std::vector<std::wstring>> auditRows(const std::wstring& tsv) {
+    std::vector<std::vector<std::wstring>> rows;
+    for (auto& l : splitLines(tsv)) { auto f = splitTab(l); if (f.size() >= 7) rows.push_back({f[0], f[1], f[2], f[4], f[5], f[6]}); }
+    std::reverse(rows.begin(), rows.end());   // newest first
+    return rows;
+}
+static void loadAudit(AuditUi& ui) { std::wstring o; runEngine(L"audit 500 --tsv", o); listSet(ui.list, auditRows(o)); }
+static void actAudit() {
+    DlgState st; AuditUi ui;
+    buildAuditDialog(st, ui);
+    loadAudit(ui);
+    st.onCommand = [&](HWND h, int id) {
+        if (id < 300) return true;
+        std::wstring o;
+        if (id == 300) { int rc = runEngine(L"audit verify", o); msg(h, (rc == 0 ? std::wstring(T(S_AUDIT_OK)) : std::wstring(T(S_AUDIT_BAD))) + L"\n\n" + o, rc == 0 ? MB_ICONINFORMATION : MB_ICONERROR); return false; }
+        if (id == 303) { loadAudit(ui); return false; }
+        wchar_t docs[MAX_PATH] = {0}; SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr, 0, docs);
+        std::wstring def = std::wstring(docs) + (id == 301 ? L"\\snapkit-audit.csv" : L"\\snapkit-audit.txt");
+        std::vector<std::wstring> v;
+        if (formDialog(h, T(id == 301 ? S_EXPORT_CSV : S_EXPORT_TXT), L"", {{T(S_EXPORT_TO), false, def}}, v) != IDOK || v.empty() || v[0].empty()) return false;
+        int rc = runEngine(L"audit export " + quoteArg(v[0]) + (id == 301 ? L" --csv" : L""), o);
+        msg(h, rc ? F(S_FAILED, rc) + L"\n" + o : std::wstring(T(S_DONE)) + L"\n" + o, rc ? MB_ICONERROR : MB_ICONINFORMATION);
+        return false;
+    };
+    runModal(g_main, ui.d, st);
+}
 static void actAbout() { msg(g_main, T(S_ABOUT_TEXT), MB_ICONINFORMATION); }
 
 // browse files inside a snapshot + extract
@@ -1001,6 +1057,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             case S_STORES: actStores(); break;
             case S_SETTINGS: actSettings(); break;
             case S_HEALTH: actHealth(); break;
+            case S_AUDIT: actAudit(); break;
             case S_ABOUT: actAbout(); break;
             case S_LANG: setLanguage(g_lang ? 0 : 1); break;
             default: break;
@@ -1101,6 +1158,22 @@ static int selftest(const std::wstring& logPath) {
                 d && mv && nas && plan && sp && text(mv) == T(S_MOVE_STORE) && text(plan) == T(S_PLAN) && colCount(ui.list) == 6 && isRtl(d) == rtlWant);
           DestroyWindow(d); }
         if (lang == 1) check(L"0.5b: Arabic text on new buttons", text(btnOf(S_SETTINGS)) == STRINGS[S_SETTINGS].ar && text(btnOf(S_HEALTH)) == STRINGS[S_HEALTH].ar);
+    }
+    // ---- 0.5c
+    for (int lang = 0; lang < 2; ++lang) {
+        setLanguage(lang);
+        const wchar_t* L_ = lang ? L"Arabic" : L"English";
+        auto isRtl = [](HWND h) { return (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_LAYOUTRTL) != 0; };
+        HWND ab = btnOf(S_AUDIT);
+        check((std::wstring(L"0.5c: Audit log button - ") + L_).c_str(), ab && text(ab) == (lang ? STRINGS[S_AUDIT].ar : STRINGS[S_AUDIT].en) && isRtl(ab) == (lang == 1));
+        DlgState st; AuditUi ui; HWND d = buildAuditDialog(st, ui);
+        HWND v = GetDlgItem(d, 300), c = GetDlgItem(d, 301), t = GetDlgItem(d, 302);
+        auto rows = auditRows(L"1\t2026-12-14T10:00:00Z\tPC\\anis\tS-1-5-21\tcreate\tok\tcreate T:\n2\t2026-12-14T10:01:00Z\tPC\\anis\tS-1-5-21\tdelete\tok\tdelete 1\n");
+        listSet(ui.list, rows);
+        check((std::wstring(L"0.5c: Audit dialog (list, verify, export CSV + text) - ") + L_).c_str(),
+              d && v && c && t && colCount(ui.list) == 6 && isRtl(d) == (lang == 1) && text(d) == T(S_AUDIT_TITLE) && text(v) == T(S_AUDIT_VERIFY) &&
+              ListView_GetItemCount(ui.list) == 2 && rows[0][3] == L"delete");
+        DestroyWindow(d);
     }
     setLanguage(0);
     check(L"0.5b: About names zstd licence", std::wstring(STRINGS[S_ABOUT_TEXT].en).find(L"zstd") != std::wstring::npos && std::wstring(STRINGS[S_ABOUT_TEXT].ar).find(L"zstd") != std::wstring::npos);
