@@ -44,7 +44,7 @@
 #define SKF_ZSTD     1   // zstd compression, 3 levels, new image format v3 (old LZNT1 images still read)
 #define SKF_EXCLUDE  1   // exclude list: Skip (not saved) and Keep (not rolled back)
 #define SKF_INC      1   // incremental snapshots (changed chunks only) + merge on delete
-#define SKF_GFS      0   // smart retention 7 daily / 4 weekly / 12 monthly + prune
+#define SKF_GFS      1   // smart retention 7 daily / 4 weekly / 12 monthly + prune
 #define SKF_VERIFY   0   // verify-all + log + scheduled tasks (weekly verify)
 #define SKF_BG       0   // background priority, pause on battery
 #define SKF_STOREMAP 0   // store per drive (cross-store on 2-disk PCs) + store-plan
