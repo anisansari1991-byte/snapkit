@@ -300,7 +300,23 @@ $r = Run $sk @('delete',"$nL"); Result 'unlock, then delete works' ($r.code -eq 
 foreach ($lbl in 'encsnap','x86novss','rot2') { $r = Run $sk @('list'); $n = SnapNum $r.out $lbl; if ($n) { Run $sk @('delete',"$n") | Out-Null } }
 
 # ---------------------------------------------------------------- 6d. 0.5b features (one file per feature)
+# the 0.4 test disks were detached after section 6b; the store / move / NAS tests need them again (V: data2, E: ext, K: fat)
+function ReattachVhd($path, $letter) {
+    DiskPart @("select vdisk file=`"$path`"", "attach vdisk") | Out-Null
+    Start-Sleep 2
+    if (-not (Test-Path "${letter}:\")) {
+        $dn = (Get-Disk | Where-Object { $_.Location -eq $path } | Select-Object -First 1).Number
+        $pp = Get-Partition -DiskNumber $dn -ErrorAction SilentlyContinue | Where-Object { $_.Type -ne 'Reserved' -and $_.Size -gt 100MB } | Select-Object -First 1
+        if ($pp) { $pp | Set-Partition -NewDriveLetter $letter -ErrorAction SilentlyContinue }
+        Start-Sleep 1
+    }
+    return (Test-Path "${letter}:\")
+}
+$re1 = ReattachVhd "$vdir\data2.vhdx" 'V'; $re2 = ReattachVhd "$vdir\ext.vhdx" 'E'; $re3 = ReattachVhd "$vdir\fat.vhdx" 'K'
+$okRe = $re1 -and $re2 -and $re3
+Result '0.5b: test disks V: E: K: attached again' $okRe
 foreach ($t in $T05B) { $f = Join-Path $PSScriptRoot "t05b_$t.ps1"; if (Test-Path $f) { . $f } else { Result "0.5b test file t05b_$t.ps1" $false } }
+foreach ($f in 'ext','fat','data2') { DiskPart @("select vdisk file=`"$vdir\$f.vhdx`"", "detach vdisk") | Out-Null }
 
 # --- GUI
 $gui = Join-Path $bin 'SnapKit.exe'
