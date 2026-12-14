@@ -64,7 +64,7 @@
 #define SKF_DIFF     1   // snapshot diff report (NTFS MFT of two snapshots): added / changed / deleted, text + CSV
 #define SKF_RESTDEL  1   // restore deleted files only (snapshot vs live drive; copies back missing files, never overwrites)
 #define SKF_WATCH    1   // pre-install / Windows Update auto snapshot watcher (no driver), rate-limited
-#define SKF_BOOTKEY  0   // boot hotkey / boot menu timeout for SnapKit Restore (bcdedit)
+#define SKF_BOOTKEY  1   // boot hotkey / boot menu timeout for SnapKit Restore (bcdedit)
 #define SKF_RESCUE   0   // boot-fail auto rescue (3 failed starts -> SnapKit Restore)
 #define SKF_SHIELD   0   // ransomware shield: USN rate + entropy + canary files
 #define SKF_TELEGRAM 0   // Telegram alerts + PIN commands (own bot token, DPAPI)

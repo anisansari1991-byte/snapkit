@@ -54,6 +54,7 @@ enum Str {
     S_DIFF, S_DIFF_TITLE, S_DIFF_WITH, S_COL_CHANGE, S_COL_PATH, S_COL_OLDSIZE, S_COL_NEWSIZE, S_CH_ADDED, S_CH_CHANGED, S_CH_DELETED, S_DIFF_SUMMARY, S_RD_GO,
     S_RM_DELETED, S_RM_CHANGED, S_RD_TITLE, S_RD_NOTHING,
     S_PROTECT, S_PROTECT_TITLE, S_WATCH_ON, S_WATCH_GAP,
+    S_BOOTKEY_ON, S_BOOTMENU_ON,
     S_COUNT
 };
 struct StrRow { Str id; const wchar_t* en; const wchar_t* ar; };
@@ -235,6 +236,8 @@ static const StrRow STRINGS[] = {
     {S_PROTECT_TITLE, L"Protection - automatic safety features", L"الحماية - ميزات الأمان التلقائية"},
     {S_WATCH_ON, L"Take a snapshot before software installs and Windows Update installs", L"أخذ لقطة قبل تثبيت البرامج وتحديثات ويندوز"},
     {S_WATCH_GAP, L"At most one pre-install snapshot every (minutes):", L"لقطة واحدة قبل التثبيت كحد أقصى كل (دقائق):"},
+    {S_BOOTKEY_ON, L"Boot hotkey: press F11 while the PC starts to open SnapKit Restore", L"مفتاح الإقلاع: اضغط F11 أثناء بدء التشغيل لفتح استعادة SnapKit"},
+    {S_BOOTMENU_ON, L"Also show the boot menu with SnapKit Restore for 5 seconds at every start", L"إظهار قائمة الإقلاع مع استعادة SnapKit لمدة 5 ثوانٍ عند كل تشغيل"},
 };
 static int g_lang = 0;                       // 0 English, 1 Arabic
 static const wchar_t* T(Str id) {
@@ -999,7 +1002,7 @@ static void actSettings() {
     runModal(g_main, ui.d, st);
 }
 // ---- 0.5c: Protection dialog (install watcher; later features add their rows here)
-struct ProtUi { HWND d = nullptr, watch = nullptr, gap = nullptr; int y = 0; };
+struct ProtUi { HWND d = nullptr, watch = nullptr, gap = nullptr, bootkey = nullptr, bootmenu = nullptr; int y = 0; };
 static HWND buildProtectDialog(DlgState& st, ProtUi& ui) {
     int W = 620, H = 470;
     ui.d = newDialog(g_main, T(S_PROTECT_TITLE), W, H, &st);
@@ -1007,18 +1010,24 @@ static HWND buildProtectDialog(DlgState& st, ProtUi& ui) {
     addCtl(ui.d, L"STATIC", T(S_WATCH_GAP), 0, 36, 42, 380, 20, -1);
     ui.gap = addCtl(ui.d, L"EDIT", L"60", WS_TABSTOP | ES_NUMBER, 430, 40, 80, 24, 331, WS_EX_CLIENTEDGE);
     ui.y = 76;
+    ui.bootkey = addCtl(ui.d, L"BUTTON", T(S_BOOTKEY_ON), WS_TABSTOP | BS_AUTOCHECKBOX, 12, ui.y, W - 24, 24, 332);
+    ui.bootmenu = addCtl(ui.d, L"BUTTON", T(S_BOOTMENU_ON), WS_TABSTOP | BS_AUTOCHECKBOX, 36, ui.y + 28, W - 48, 24, 333);
+    ui.y += 62;
     addCtl(ui.d, L"STATIC", T(S_FOOTER), 0, 12, H - 76, W - 24, 20, -1);
     addCtl(ui.d, L"BUTTON", T(S_APPLY), WS_TABSTOP | BS_DEFPUSHBUTTON, W - 264, H - 44, 120, 30, IDOK);
     addCtl(ui.d, L"BUTTON", T(S_CLOSE), WS_TABSTOP, W - 136, H - 44, 120, 30, IDCANCEL);
     return ui.d;
 }
 static void loadProtect(ProtUi& ui) {
+    { std::wstring o; if (runEngine(L"boot-key status --tsv", o) == 0) SendMessageW(ui.bootkey, BM_SETCHECK, BST_CHECKED, 0);
+      for (auto& l : splitLines(o)) { auto f = splitTab(l); if (f.size() >= 4 && _wcsicmp(f[3].c_str(), L"yes") == 0) SendMessageW(ui.bootmenu, BM_SETCHECK, BST_CHECKED, 0); } }
     std::wstring o; runEngine(L"watch status --tsv", o);
     for (auto& l : splitLines(o)) { auto f = splitTab(l); if (f.size() >= 4) { SendMessageW(ui.watch, BM_SETCHECK, f[0] == L"on" ? BST_CHECKED : BST_UNCHECKED, 0); SetWindowTextW(ui.gap, f[3].c_str()); } }
 }
 static void actProtect() {
     DlgState st; ProtUi ui; buildProtectDialog(st, ui); loadProtect(ui);
     bool wasOn = SendMessageW(ui.watch, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    bool wasKey = SendMessageW(ui.bootkey, BM_GETCHECK, 0, 0) == BST_CHECKED, wasMenu = SendMessageW(ui.bootmenu, BM_GETCHECK, 0, 0) == BST_CHECKED;
     st.onCommand = [&](HWND h, int id) {
         if (id != IDOK) return id == IDCANCEL;
         std::wstring o, all; int rc = 0;
@@ -1026,6 +1035,8 @@ static void actProtect() {
         if (!g.empty()) { rc |= runEngine(L"watch gap " + g, o); all += o; }
         bool on = SendMessageW(ui.watch, BM_GETCHECK, 0, 0) == BST_CHECKED;
         if (on != wasOn) { rc |= runEngine(on ? L"watch on" : L"watch off", o); all += o; wasOn = on; }
+        bool key = SendMessageW(ui.bootkey, BM_GETCHECK, 0, 0) == BST_CHECKED, menu = SendMessageW(ui.bootmenu, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        if (key != wasKey || (key && menu != wasMenu)) { if (key && wasKey) { runEngine(L"boot-key off", o); } rc |= runEngine(key ? (menu ? L"boot-key on --menu 5" : L"boot-key on") : L"boot-key off", o); all += o; wasKey = key; wasMenu = menu; }
         appendLog(all);   // protect-apply
         msg(h, rc ? F(S_FAILED, rc) + L"\n" + all : std::wstring(T(S_SAVED)), rc ? MB_ICONERROR : MB_ICONINFORMATION);
         return false;
@@ -1329,6 +1340,7 @@ static int selftest(const std::wstring& logPath) {
         check((std::wstring(L"0.5c: Protection dialog - install watcher on/off + gap - ") + L_).c_str(),
               btnOf(S_PROTECT) && text(btnOf(S_PROTECT)) == T(S_PROTECT) && d && text(d) == T(S_PROTECT_TITLE) && text(ui.watch) == T(S_WATCH_ON) &&
               GetDlgItem(d, 330) == ui.watch && GetDlgItem(d, 331) == ui.gap && isRtl(d) == (lang == 1) && isRtl(ui.watch) == (lang == 1));
+        check((std::wstring(L"0.5c: Protection dialog - boot hotkey + boot menu - ") + L_).c_str(), ui.bootkey && GetDlgItem(d, 332) == ui.bootkey && GetDlgItem(d, 333) == ui.bootmenu && text(ui.bootkey) == T(S_BOOTKEY_ON));
         DestroyWindow(d);
     }
     for (int lang = 0; lang < 2; ++lang) {
