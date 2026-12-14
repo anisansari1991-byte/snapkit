@@ -23,7 +23,8 @@ Remove-Item "$vst\T_29990101_000000.ski" -Force
 $r = Run $sk @('schedule','verify','weekly','SUN','03:00'); Result 'schedule verify weekly SUN 03:00' ($r.code -eq 0)
 $q = Run 'schtasks.exe' @('/query','/tn','SnapKit Weekly Verify','/xml')
 Result 'task "SnapKit Weekly Verify" registered (verify-all --log)' ($q.code -eq 0 -and $q.out -match 'verify-all --log' -and $q.out -match '<Sunday' -and $q.out -match 'S-1-5-18')
-Result 'task does not start on battery + low priority + credit' ($q.out -match '<DisallowStartIfOnBatteries>true' -and $q.out -match '<Priority>7' -and $q.out -match 'Developed by Anis Ansari')
+# Priority 7 (below normal) is Task Scheduler's default and is left out of the XML export
+Result 'task does not start on battery + low priority + credit' ($q.out -match '<DisallowStartIfOnBatteries>true' -and $q.out -notmatch '<Priority>[0-6]<' -and $q.out -match 'Developed by Anis Ansari')
 $r = Run $sk @('schedule','snapshot','daily','13:00'); $q = Run 'schtasks.exe' @('/query','/tn','SnapKit Daily Snapshot','/xml')
 Result 'schedule snapshot daily 13:00 (create auto)' ($r.code -eq 0 -and $q.code -eq 0 -and $q.out -match 'create auto')
 $r = Run $sk @('schedule','list'); Result 'schedule list shows both on' ($r.code -eq 0 -and $r.out -match 'verify\s+SnapKit Weekly Verify\s+on' -and $r.out -match 'snapshot\s+SnapKit Daily Snapshot\s+on')
