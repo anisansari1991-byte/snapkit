@@ -373,6 +373,7 @@ static std::vector<NasEntry> loadNas() {
     return out;
 }
 static bool saveNas(const std::vector<NasEntry>& v) {
+    if (v.empty()) { std::wstring f = pdDir() + L"\\nas.dat"; return DeleteFileW(f.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND; }   // DPAPI refuses an empty blob
     std::string s;
     for (auto& e : v) s += toUtf8(e.unc) + "\t" + toUtf8(e.user) + "\t" + toUtf8(e.pass) + "\n";
     std::vector<uint8_t> plain(s.begin(), s.end()), blob;
@@ -2823,7 +2824,7 @@ static int cmdNasRemove(const std::wstring& uncIn) {
     auto all = loadNas(); size_t n = all.size();
     all.erase(std::remove_if(all.begin(), all.end(), [&](const NasEntry& x) { return _wcsicmp(x.unc.c_str(), unc.c_str()) == 0; }), all.end());
     if (all.size() == n) { epr(L"ERROR: %ls is not a saved network store.\n", unc.c_str()); return 1; }
-    saveNas(all);
+    if (!saveNas(all)) { epr(L"ERROR: cannot update the saved network stores.\n"); return 4; }
     WNetCancelConnection2W(shareRoot(unc).c_str(), 0, TRUE);
     pr(L"Network store removed (the snapshots on the share were not deleted).\n");
     return 0;
