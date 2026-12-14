@@ -51,7 +51,7 @@ foreach ($g in 'SnapKit.exe', 'SnapKit-x86.exe') {
     $glog = "$logs\gui05c-delta-$g.txt"
     $p = Start-Process (Join-Path $bin $g) -ArgumentList @('--selftest', "`"$glog`"") -Wait -PassThru
     $t = if (Test-Path $glog) { Get-Content $glog -Raw } else { '' }
-    Result "GUI $g : Restore dialog (full restore fast, write-all -> --full) EN + AR" ($p.ExitCode -eq 0 -and ([regex]::Matches($t, 'PASS\s+0\.5c: Restore dialog')).Count -eq 2)
+    Result "GUI $g : Restore dialog (full restore fast, write-all -> --full) EN + AR" ($p.ExitCode -eq 0 -and ([regex]::Matches($t, 'PASS\s+0\.5c: Restore dialog \(full')).Count -eq 2)
 }
 for ($k = 0; $k -lt 3; $k++) { $r = Run $sk @('list','--store',$dts); $m2 = SnapNum $r.out 'delta-'; if ($m2) { Run $sk @('delete',"$m2",'--store',$dts) | Out-Null } }
 Remove-Item $dts -Recurse -Force -ErrorAction SilentlyContinue
