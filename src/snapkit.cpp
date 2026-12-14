@@ -69,6 +69,8 @@ enum : uint32_t { HF_LOCKED = 1, HF_ENCRYPTED = 2 };              // header attr
 enum : uint32_t { MF_PRESENT = 1, MF_ZSTD = 2, MF_ENC = 4 };      // header mapFlags (0.5b)
 enum : uint32_t { ME_USED = 1, ME_ZERO = 2, ME_EXCL = 4 };        // chunk map entry flags (0.5b)
 enum : uint32_t { CA_LZNT1 = 0, CA_ZSTD = 1 };
+enum : uint32_t { SO_UNKNOWN = 0, SO_SCHEDULED = 1, SO_MANUAL = 2, SO_PREINSTALL = 3 };   // header origin
+static const uint32_t GFS_EXEMPT_DAYS = 7;   // manual + pre-install snapshots skip the one-per-day GFS rule this long
 
 #pragma pack(push, 1)
 struct SkHeader {                 // 4096 bytes on disk
@@ -114,7 +116,9 @@ struct SkHeader {                 // 4096 bytes on disk
     uint64_t usedChunks;          // chunks in use in this snapshot's volume state
     uint64_t inheritedChunks;     // of those: unchanged since the parent, so read from the parent chain
     uint64_t excludedChunks;      // chunks zeroed by the exclude list (Skip mode)
-    uint8_t  pad[4096 - 484 - 228 - 104];
+    // ---- 0.5b follow-up: who made the snapshot (0 in older images = unknown, normal retention)
+    uint32_t origin;              // SO_SCHEDULED | SO_MANUAL | SO_PREINSTALL
+    uint8_t  pad[4096 - 484 - 228 - 104 - 4];
 };
 struct SkRecord {
     uint64_t index;
@@ -134,6 +138,7 @@ static_assert(sizeof(MapEnt) == 16, "map entry size");
 static bool knownVersion(uint32_t v) { return v == SK_VERSION || v == SK_VERSION_ENC || v == SK_VERSION3; }
 static bool isZero(const uint8_t* p, size_t n) { for (size_t i = 0; i < n; ++i) if (p[i]) return false; return true; }
 static bool isIncremental(const SkHeader& H) { return H.version == SK_VERSION3 && !isZero(H.parentId, 16); }
+static const wchar_t* originName(uint32_t o) { return o == SO_SCHEDULED ? L"scheduled" : o == SO_MANUAL ? L"manual" : o == SO_PREINSTALL ? L"pre-install" : L"unknown"; }
 
 // ---------------------------------------------------------------- ntdll helpers
 typedef LONG (NTAPI *PFN_RtlGetCompressionWorkSpaceSize)(USHORT, PULONG, PULONG);
@@ -195,7 +200,7 @@ struct Options {
     bool full = false, noExclude = false, noKeep = false, background = false, notify = false, logToFile = false;
     bool dryRun = false, keepOld = false, legacyLznt1 = false, scheduled = false, quiet = false, apply = false, keepMode = false;
     bool initStores = false;
-    std::wstring forDrive, user;
+    std::wstring forDrive, user, tag;   // tag: manual | pre-install | scheduled (create)
     int threads = -1;
 };
 static Options g_opt;
@@ -1654,6 +1659,11 @@ static int cmdCreate(const std::wstring& vol, const std::wstring& storeOpt, int 
     wcsncpy(H.sourceLetter, letter.c_str(), 7);
     { wchar_t lab[64] = {0}; GetVolumeInformationW((letter + L"\\").c_str(), lab, 64, nullptr, nullptr, nullptr, nullptr, 0); wcsncpy(H.sourceLabel, lab, 63); }
     wcsncpy(H.description, desc.c_str(), 127);
+    {   // origin: --tag wins, else the daily task (--scheduled) is "scheduled", everything else was made by the user
+        std::wstring tg = lower(g_opt.tag);
+        H.origin = tg == L"pre-install" || tg == L"preinstall" ? SO_PREINSTALL : tg == L"scheduled" ? SO_SCHEDULED :
+                   tg == L"manual" ? SO_MANUAL : g_opt.scheduled ? SO_SCHEDULED : SO_MANUAL;
+    }
     if (!legacy) {
         H.compAlg = CA_ZSTD; H.compLevel = level;
         skc::randomBytes(H.snapId, 16);
@@ -1933,9 +1943,9 @@ static int cmdList(const std::wstring& storeOpt) {
         for (size_t i = 0; i < imgs.size(); ++i) {
             auto& h = imgs[i].h;
             std::wstring comp = h.version == SK_VERSION3 ? L"zstd-" + std::to_wstring(h.compLevel) : L"lznt1";
-            pr(L"%zu\t%ls\t%ls\t%llu\t%ls\t%d\t%d\t%d\t%ls\t%ls\t%zu\t%ls\t%u\n", i + 1, fmtTime(h.createdFileTime).c_str(), h.sourceLetter,
+            pr(L"%zu\t%ls\t%ls\t%llu\t%ls\t%d\t%d\t%d\t%ls\t%ls\t%zu\t%ls\t%u\t%ls\n", i + 1, fmtTime(h.createdFileTime).c_str(), h.sourceLetter,
                (unsigned long long)h.storedBytes, h.description, (h.attrFlags & HF_LOCKED) ? 1 : 0, (h.attrFlags & HF_ENCRYPTED) ? 1 : 0,
-               h.complete ? 1 : 0, imgs[i].path.c_str(), kindOf(h).c_str(), parentNo(h), comp.c_str(), h.chainDepth);
+               h.complete ? 1 : 0, imgs[i].path.c_str(), kindOf(h).c_str(), parentNo(h), comp.c_str(), h.chainDepth, originName(h.origin));
         }
         return 0;
     }
@@ -2112,6 +2122,12 @@ static int isoWeekKey(uint64_t ft) {
     int yday = cum[tm - 1] + td + ((tm > 2 && ((ty % 4 == 0 && ty % 100 != 0) || ty % 400 == 0)) ? 1 : 0);
     return ty * 100 + (yday - 1) / 7 + 1;
 }
+// GFS exemption (0.5b follow-up): manual and pre-install snapshots are not thinned by the one-per-day rule while they are
+// younger than GFS_EXEMPT_DAYS days; after that normal GFS applies. Scheduled / unknown-origin snapshots follow GFS as before.
+static bool gfsExempt(uint32_t origin, uint64_t created, uint64_t now) {
+    if (origin != SO_MANUAL && origin != SO_PREINSTALL) return false;
+    return now < created || now - created < GFS_EXEMPT_DAYS * FT_DAY;     // a clock set back counts as young
+}
 // times = local FILETIMEs sorted newest first. true = keep
 static std::vector<bool> gfsSelect(const std::vector<uint64_t>& times, const std::vector<bool>& locked, int D, int W, int M) {
     std::vector<bool> keep(times.size(), false);
@@ -2134,8 +2150,15 @@ static int pruneGfs(const std::wstring& dir, uint64_t serial, int D, int W, int 
     for (auto& e : listImages(dir)) if (e.h.volumeSerial == serial && e.h.complete) v.push_back(e);
     std::sort(v.begin(), v.end(), [](const ImgEntry& a, const ImgEntry& b) { return a.h.createdFileTime > b.h.createdFileTime; });
     std::vector<uint64_t> t; std::vector<bool> lk;
-    for (auto& e : v) { t.push_back(localFt(e.h.createdFileTime)); lk.push_back((e.h.attrFlags & HF_LOCKED) != 0); }
+    FILETIME nf; if (!testNow(nf)) GetSystemTimeAsFileTime(&nf);
+    uint64_t now = ((uint64_t)nf.dwHighDateTime << 32) | nf.dwLowDateTime;
+    size_t exempt = 0;
+    for (auto& e : v) {        // locked snapshots, and young manual / pre-install ones, are kept outside the GFS slots
+        bool ex = gfsExempt(e.h.origin, e.h.createdFileTime, now); exempt += ex;
+        t.push_back(localFt(e.h.createdFileTime)); lk.push_back((e.h.attrFlags & HF_LOCKED) != 0 || ex);
+    }
     auto keep = gfsSelect(t, lk, D, W, M);
+    if (exempt && dryRun) pr(L"GFS: %zu manual / pre-install snapshot(s) younger than %u days are kept.\n", exempt, GFS_EXEMPT_DAYS);
     int removed = 0, failed = 0;
     for (size_t i = 0; i < v.size(); ++i) {          // newest first: middle snapshots merge cheaply into their newer child
         if (keep[i]) continue;
@@ -2272,11 +2295,11 @@ static int cmdInfo(const std::wstring& storeOpt, const std::wstring& sel) {
             (unsigned long long)((H.volumeBytes + 1048575) / 1048576), H.sourceLabel, fmtTime(H.createdFileTime).c_str());
     std::wstring parent;
     if (isIncremental(H)) { parent = findImageById(H.parentId, dirOf(img)); if (parent.empty()) parent = L"MISSING (taken " + fmtTime(H.parentTime) + L")"; }
-    pr(L"FORMAT=%u\nKIND=%ls\nPARENT=%ls\nDEPTH=%u\nCOMPRESSION=%ls\nLEVEL=%d\nSTORED_MB=%llu\nUSED_CHUNKS=%llu\nINHERITED_CHUNKS=%llu\nEXCLUDED_CHUNKS=%llu\nENCRYPTED=%d\nLOCKED=%d\n",
+    pr(L"FORMAT=%u\nKIND=%ls\nPARENT=%ls\nDEPTH=%u\nCOMPRESSION=%ls\nLEVEL=%d\nSTORED_MB=%llu\nUSED_CHUNKS=%llu\nINHERITED_CHUNKS=%llu\nEXCLUDED_CHUNKS=%llu\nENCRYPTED=%d\nLOCKED=%d\nORIGIN=%ls\n",
        H.version, H.version != SK_VERSION3 ? L"full" : (isIncremental(H) ? L"incremental" : L"full"), parent.c_str(), H.chainDepth,
        H.version == SK_VERSION3 ? L"zstd" : L"lznt1", H.compLevel, (unsigned long long)(H.storedBytes >> 20),
        (unsigned long long)H.usedChunks, (unsigned long long)H.inheritedChunks, (unsigned long long)H.excludedChunks,
-       (H.attrFlags & HF_ENCRYPTED) ? 1 : 0, (H.attrFlags & HF_LOCKED) ? 1 : 0);
+       (H.attrFlags & HF_ENCRYPTED) ? 1 : 0, (H.attrFlags & HF_LOCKED) ? 1 : 0, originName(H.origin));
     return 0;
 }
 static int diskNumberOf(const std::wstring& volPathOrLetter) {
@@ -3162,6 +3185,10 @@ static int cmdSelftest() {
         int kept = 0; for (bool b : k) kept += b;
         bool firstWeek = true; for (int i = 0; i < 7; ++i) firstWeek = firstWeek && k[(size_t)i];
         check(L"GFS retention selection (7 daily / 4 weekly / 12 monthly, locked kept)", firstWeek && k[45] && kept >= 10 && kept <= 16);
+        uint64_t now = base + FT_DAY / 2;   // manual / pre-install exempt for 7 days, scheduled / unknown never
+        check(L"GFS exemption: manual + pre-install kept 7 days, scheduled not",
+              gfsExempt(SO_MANUAL, base, now) && gfsExempt(SO_PREINSTALL, base - 6 * FT_DAY, now) && !gfsExempt(SO_SCHEDULED, base, now) &&
+              !gfsExempt(SO_UNKNOWN, base, now) && !gfsExempt(SO_MANUAL, base - 8 * FT_DAY, now) && !gfsExempt(SO_PREINSTALL, base - 7 * FT_DAY, now));
     }
     if (SKF_HEALTH) {   // SMART judge: healthy, reallocated sectors, failing
         uint8_t d[512] = {0}, th[512] = {0};
@@ -3192,6 +3219,7 @@ L"SnapKit %ls - driver-free snapshot & restore\n"
 L"%ls\n\n"
 L"  snapkit create  <C:> [D: ...] | auto   [--keep N] [--desc \"label\"] [--store auto|<folder>|<X:>|\\\\nas\\share]\n"
 L"                  [--level fast|balanced|max] [--full] [--no-exclude] [--background] [--encrypt] [--novss]\n"
+L"                  [--tag manual|pre-install|scheduled]  (manual + pre-install: GFS keeps them 7 days)\n"
 L"  snapkit list    [--store ...] [--tsv]          (Type: full / inc<parent#>; full* = older LZNT1 image)\n"
 L"  snapkit verify  <#|file>        snapkit verify-all [--log] [--notify]      snapkit verify-log [N]\n"
 L"  snapkit restore <#|file> [--target auto|<letter>] [--yes] [--no-keep] [--store ...]\n"
@@ -3260,6 +3288,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--apply") g_opt.apply = true;
         else if (a == L"--init") g_opt.initStores = true;
         else if (a == L"--scheduled") g_opt.scheduled = true;
+        else if (a == L"--tag" && i + 1 < argc) g_opt.tag = argv[++i];
         else if (a == L"--quiet") g_opt.quiet = true;
         else if (a == L"--yes") yes = true;
         else if (a == L"--default") isDefault = true;

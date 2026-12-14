@@ -10,7 +10,7 @@ $i = 0
 foreach ($dd in $dates) {
     $env:SK_TEST_NOW = "$dd 12:00"
     "gfs $dd" | Set-Content 'T:\files\note.txt'
-    $r = Run $sk @('create','T:','--store',$gst,'--desc',"gfs-$dd")     # no --keep: the retention setting decides
+    $r = Run $sk @('create','T:','--store',$gst,'--desc',"gfs-$dd",'--scheduled')     # no --keep: the retention setting decides (daily = scheduled)
     if ($r.code -ne 0) { $i = -100 }
     if ($dd -eq '2026-09-01') { $rl = Run $sk @('list','--store',$gst); $n = SnapNum $rl.out 'gfs-2026-09-01'; Run $sk @('lock',"$n",'--store',$gst) | Out-Null }
     $i++
@@ -43,3 +43,43 @@ $r = Run $sk @('retention'); Result 'retention gfs (defaults back to 7,4,12)' ($
 $r = Run $sk @('list','--store',$gst); $n = SnapNum $r.out 'gfs-2026-09-01'; if ($n) { Run $sk @('unlock',"$n",'--store',$gst) | Out-Null }
 for ($k = 0; $k -lt 5; $k++) { $r = Run $sk @('list','--store',$gst); $n = SnapNum $r.out 'gfs-'; if ($n) { Run $sk @('delete',"$n",'--store',$gst) | Out-Null } }
 Remove-Item $gst -Recurse -Force -ErrorAction SilentlyContinue
+
+# ---------------------------------------------------------------- 0.5b follow-up: manual / pre-install snapshots skip the one-per-day rule for 7 days
+Log "---- 0.5b: GFS exemption for manual + pre-install snapshots ----"
+$r = Run $sk @('selftest'); Result 'selftest: GFS exemption unit test' ($r.out -match 'PASS\s+GFS exemption')
+$gx = 'S:\gfsexempt'; New-Item -ItemType Directory -Force $gx | Out-Null
+function GxLabels() { $r = Run $sk @('list','--store',$gx,'--tsv'); @(($r.out -split "`n") | ForEach-Object { ($_ -split "`t")[4] } | Where-Object { $_ -match '^gx-' } | Sort-Object) }
+$okc = $true
+$steps = @(@('2026-11-10 09:00','gx-manual',@()), @('2026-11-10 10:00','gx-preinst',@('--tag','pre-install')), @('2026-11-10 20:00','gx-daily',@('--scheduled')))
+foreach ($s in $steps) {
+    $env:SK_TEST_NOW = $s[0]; "gx $($s[1])" | Set-Content 'T:\files\note.txt'
+    $r = Run $sk (@('create','T:','--store',$gx,'--desc',$s[1]) + $s[2]); if ($r.code -ne 0) { $okc = $false }
+}
+$got = GxLabels
+Result 'GFS exempt: manual + pre-install + later scheduled on the same day are all kept' ($okc -and ($got -join ',') -eq 'gx-daily,gx-manual,gx-preinst') ($got -join ',')
+$r = Run $sk @('list','--store',$gx,'--tsv'); $rows = @(($r.out -split "`n") | Where-Object { $_ -match "`tgx-" })
+$orig = @{}; foreach ($row in $rows) { $c = $row -split "`t"; $orig[$c[4]] = $c[13].Trim() }
+Result 'list --tsv shows the origin (manual / pre-install / scheduled)' ($orig['gx-manual'] -eq 'manual' -and $orig['gx-preinst'] -eq 'pre-install' -and $orig['gx-daily'] -eq 'scheduled') (($orig.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ')
+$n = SnapNum (Run $sk @('list','--store',$gx)).out 'gx-preinst'; $r = Run $sk @('info',"$n",'--store',$gx)
+Result 'info shows ORIGIN=pre-install' ($r.out -match 'ORIGIN=pre-install')
+# 6 days later: still inside the 7-day window -> nothing removed
+$env:SK_TEST_NOW = '2026-11-16 20:00'; "gx d6" | Set-Content 'T:\files\note.txt'
+$r = Run $sk @('create','T:','--store',$gx,'--desc','gx-d6','--scheduled'); $got = GxLabels
+Result 'GFS exempt: 6 days later the manual + pre-install snapshots are still kept' ($r.code -eq 0 -and ($got -join ',') -eq 'gx-d6,gx-daily,gx-manual,gx-preinst') ($got -join ',')
+# 8 days later: older than 7 days -> normal GFS (newest per day) removes them, the scheduled one of that day stays
+$env:SK_TEST_NOW = '2026-11-18 20:00'; "gx d8" | Set-Content 'T:\files\note.txt'
+$r = Run $sk @('create','T:','--store',$gx,'--desc','gx-d8','--scheduled'); $got = GxLabels
+Result 'GFS exempt: older than 7 days the manual + pre-install snapshots are pruned normally' ($r.code -eq 0 -and ($got -join ',') -eq 'gx-d6,gx-d8,gx-daily') ($got -join ',')
+# a locked manual snapshot stays forever (as before)
+$env:SK_TEST_NOW = '2026-11-19 08:00'; "gx lk" | Set-Content 'T:\files\note.txt'
+Run $sk @('create','T:','--store',$gx,'--desc','gx-lockman') | Out-Null
+$n = SnapNum (Run $sk @('list','--store',$gx)).out 'gx-lockman'; Run $sk @('lock',"$n",'--store',$gx) | Out-Null
+$env:SK_TEST_NOW = '2026-12-05 20:00'; "gx d25" | Set-Content 'T:\files\note.txt'
+$r = Run $sk @('create','T:','--store',$gx,'--desc','gx-d25','--scheduled'); $got = GxLabels
+Result 'GFS exempt: a locked manual snapshot is still kept after 16 days' ($r.code -eq 0 -and $got -contains 'gx-lockman') ($got -join ',')
+$okv = $true; $r = Run $sk @('list','--store',$gx,'--tsv'); foreach ($row in @(($r.out -split "`n") | Where-Object { $_ -match "`tgx-" })) { $c = $row -split "`t"; if ((Run $sk @('verify',$c[0],'--store',$gx)).code -ne 0) { $okv = $false } }
+Result 'GFS exempt: every snapshot left verifies' $okv
+Remove-Item Env:SK_TEST_NOW
+$n = SnapNum (Run $sk @('list','--store',$gx)).out 'gx-lockman'; if ($n) { Run $sk @('unlock',"$n",'--store',$gx) | Out-Null }
+for ($k = 0; $k -lt 6; $k++) { $r = Run $sk @('list','--store',$gx); $n = SnapNum $r.out 'gx-'; if ($n) { Run $sk @('delete',"$n",'--store',$gx) | Out-Null } }
+Remove-Item $gx -Recurse -Force -ErrorAction SilentlyContinue
