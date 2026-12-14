@@ -50,6 +50,7 @@ enum Str {
     // 0.5c
     S_AUDIT, S_AUDIT_TITLE, S_COL_TIME, S_COL_USER, S_COL_ACTION, S_COL_RESULT, S_COL_DETAIL, S_AUDIT_VERIFY, S_EXPORT_CSV, S_EXPORT_TXT,
     S_AUDIT_OK, S_AUDIT_BAD, S_EXPORT_TO,
+    S_RESTORE_TITLE, S_RM_FULL, S_RM_FULLALL,
     S_COUNT
 };
 struct StrRow { Str id; const wchar_t* en; const wchar_t* ar; };
@@ -205,6 +206,10 @@ static const StrRow STRINGS[] = {
     {S_AUDIT_OK, L"The audit log is intact: the hash chain is unbroken.", L"سجل التدقيق سليم: سلسلة التجزئة غير منقطعة."},
     {S_AUDIT_BAD, L"WARNING: the audit log was changed!", L"تحذير: تم تغيير سجل التدقيق!"},
     {S_EXPORT_TO, L"Save to file:", L"حفظ في الملف:"},
+    {S_RESTORE_TITLE, L"Restore snapshot", L"استعادة لقطة"},
+    {S_RM_FULL, L"Full restore - the whole drive goes back to this snapshot (fast: only changed parts are written)",
+                L"استعادة كاملة - يعود القرص بالكامل إلى هذه اللقطة (سريعة: تتم كتابة الأجزاء المتغيرة فقط)"},
+    {S_RM_FULLALL, L"Write every part of the drive (slower, same result)", L"كتابة كل أجزاء القرص (أبطأ، النتيجة نفسها)"},
 };
 static int g_lang = 0;                       // 0 English, 1 Arabic
 static const wchar_t* T(Str id) {
@@ -654,6 +659,21 @@ static void actCreate() {
     startJob(args);
 }
 static void actVerify() { int r; if (!needSel(r)) return; startJob(L"verify " + g_rows[r].num); }
+// 0.5c restore dialog: mode (A) full restore (delta engine; "write every part" = --full)
+struct RestoreUi { HWND d = nullptr, full = nullptr, all = nullptr; bool allChunks = false; };
+static HWND buildRestoreDialog(DlgState& st, RestoreUi& ui, const std::wstring& confirm) {
+    int W = 560, H = 250;
+    ui.d = newDialog(g_main, T(S_RESTORE_TITLE), W, H, &st);
+    addCtl(ui.d, L"STATIC", confirm, 0, 12, 12, W - 24, 60, -1);
+    ui.full = addCtl(ui.d, L"BUTTON", T(S_RM_FULL), WS_TABSTOP | WS_GROUP | BS_AUTORADIOBUTTON | BS_MULTILINE, 12, 78, W - 24, 40, 310);
+    SendMessageW(ui.full, BM_SETCHECK, BST_CHECKED, 0);
+    ui.all = addCtl(ui.d, L"BUTTON", T(S_RM_FULLALL), WS_TABSTOP | BS_AUTOCHECKBOX, 36, 124, W - 48, 24, 312);
+    addCtl(ui.d, L"STATIC", T(S_FOOTER), 0, 12, H - 76, W - 24, 20, -1);
+    addCtl(ui.d, L"BUTTON", T(S_OKBTN), WS_TABSTOP | BS_DEFPUSHBUTTON, W - 264, H - 44, 120, 30, IDOK);
+    addCtl(ui.d, L"BUTTON", T(S_CANCEL), WS_TABSTOP, W - 136, H - 44, 120, 30, IDCANCEL);
+    st.onCommand = [&ui](HWND, int id) { if (id >= 300 && id != IDOK && id != IDCANCEL) return false; ui.allChunks = SendMessageW(ui.all, BM_GETCHECK, 0, 0) == BST_CHECKED; return true; };
+    return ui.d;
+}
 static void actRestore() {
     int r; if (!needSel(r)) return;
     const Row& row = g_rows[r];
@@ -671,9 +691,11 @@ static void actRestore() {
         else msg(g_main, F(S_FAILED, rc), MB_ICONERROR);
         return;
     }
-    if (msg(g_main, F(S_CONFIRM_RESTORE, row.num.c_str(), row.drive.c_str()), MB_YESNO | MB_ICONWARNING) != IDYES) return;
+    DlgState st; RestoreUi ui;
+    buildRestoreDialog(st, ui, F(S_CONFIRM_RESTORE, row.num.c_str(), row.drive.c_str()));
+    if (runModal(g_main, ui.d, st) != IDOK) return;
     if (!passwordEnv(g_main, env)) return;
-    startJob(L"restore " + row.num + L" --target auto --yes", env);
+    startJob(L"restore " + row.num + L" --target auto --yes" + (ui.allChunks ? L" --full" : L""), env);
 }
 static void actDelete() {
     int r; if (!needSel(r)) return;
@@ -1160,6 +1182,17 @@ static int selftest(const std::wstring& logPath) {
         if (lang == 1) check(L"0.5b: Arabic text on new buttons", text(btnOf(S_SETTINGS)) == STRINGS[S_SETTINGS].ar && text(btnOf(S_HEALTH)) == STRINGS[S_HEALTH].ar);
     }
     // ---- 0.5c
+    for (int lang = 0; lang < 2; ++lang) {
+        setLanguage(lang);
+        const wchar_t* L_ = lang ? L"Arabic" : L"English";
+        auto isRtl = [](HWND h) { return (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_LAYOUTRTL) != 0; };
+        DlgState st; RestoreUi ui; HWND d = buildRestoreDialog(st, ui, L"test");
+        bool ok = d && ui.full && ui.all && isRtl(d) == (lang == 1) && text(d) == T(S_RESTORE_TITLE) && text(ui.full) == T(S_RM_FULL) &&
+                  SendMessageW(ui.full, BM_GETCHECK, 0, 0) == BST_CHECKED && SendMessageW(ui.all, BM_GETCHECK, 0, 0) == BST_UNCHECKED;
+        SendMessageW(ui.all, BM_SETCHECK, BST_CHECKED, 0); st.onCommand(d, IDOK);
+        check((std::wstring(L"0.5c: Restore dialog (full restore, fast by default, write-all option -> --full) - ") + L_).c_str(), ok && ui.allChunks);
+        DestroyWindow(d);
+    }
     for (int lang = 0; lang < 2; ++lang) {
         setLanguage(lang);
         const wchar_t* L_ = lang ? L"Arabic" : L"English";

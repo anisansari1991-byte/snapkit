@@ -18,6 +18,9 @@
 #include <winnetwk.h>
 #include <wtsapi32.h>
 #include <sddl.h>
+#include <tlhelp32.h>
+#include <aclapi.h>
+#include <winhttp.h>
 #include <objbase.h>
 #include <vss.h>
 #include <vswriter.h>
@@ -33,9 +36,12 @@
 #include <algorithm>
 #include <cstdarg>
 #include <functional>
+#include <deque>
+#include <cmath>
 #include "sk_crypto.h"
 #include "sk_ntfs.h"
 #include "sk_smart.h"
+#include "sk_pdf.h"
 #include "sk_pubkey.h"
 #include "sk_zstd_license.h"
 #include "../third_party/zstd/lib/zstd.h"
@@ -54,7 +60,9 @@
 #define SKF_HEALTH   1   // Disk Health Guard (SMART / NVMe)
 // 0.5c, same rule: one feature at a time, each CI-green before the next.
 #define SKF_AUDIT    1   // audit log: who / when / what, SHA-256 hash chain + registry head anchor
+#define SKF_DELTA    1   // fast (delta) full restore: only chunks that differ from the target are written (--full = all)
 #define SKF_DIFF     0   // snapshot diff report (NTFS MFT of two snapshots): added / changed / deleted, text + CSV
+#define SKF_RESTDEL  0   // restore deleted files only (snapshot vs live drive; copies back missing files, never overwrites)
 #define SKF_WATCH    0   // pre-install / Windows Update auto snapshot watcher (no driver), rate-limited
 #define SKF_BOOTKEY  0   // boot hotkey / boot menu timeout for SnapKit Restore (bcdedit)
 #define SKF_RESCUE   0   // boot-fail auto rescue (3 failed starts -> SnapKit Restore)
@@ -158,7 +166,8 @@ static const wchar_t* originName(uint32_t o) { return o == SO_SCHEDULED ? L"sche
 static void auditAtExit(UINT code);
 #define ExitProcess(c) (auditAtExit((UINT)(c)), ::ExitProcess(c))
 static std::wstring g_auditObj, g_auditAction;
-static bool auditWrite(const std::wstring& action, const std::wstring& result, const std::wstring& detail);   // snapshot file chosen by pickImage (shown in the audit line)
+static bool auditWrite(const std::wstring& action, const std::wstring& result, const std::wstring& detail);
+static void tgNotify(const std::wstring& text);   // 0.5c Telegram alert (no-op when not set up)   // snapshot file chosen by pickImage (shown in the audit line)
 // settings-type commands of later 0.5c features that are audited (except their "status" / "list")
 static const wchar_t* const SK_AUDIT_EXTRA[] = { L"watch", L"boot-key", L"rescue", L"shield", L"telegram" };
 // ---------------------------------------------------------------- ntdll helpers
@@ -223,6 +232,15 @@ struct Options {
     bool initStores = false, skipUnchanged = false;   // skipUnchanged: --skip-if-unchanged (daily task)
     std::wstring forDrive, user, tag;   // tag: manual | pre-install | scheduled (create)
     bool csv = false;              // 0.5c: --csv (audit export, diff)
+    bool deep = false;             // 0.5c: --deep (diff compares content too)
+    std::wstring outFile;          // 0.5c: --out <file> (diff)
+    std::wstring signal;           // 0.5c: --signal <event> (create: set once the shadow copy exists; install watcher)
+    std::wstring entry, osEntry, key;   // 0.5c: --entry {guid}, --os {guid}, --key F11 (boot-key / rescue)
+    std::wstring chat, pin;        // 0.5c: --chat <id>, --pin <PIN> (telegram set)
+    std::wstring lang;             // 0.5c: --lang en|ar (report)
+    int menuSeconds = -1;          // 0.5c: --menu N (boot-key)
+    bool preview = false;          // 0.5c: --preview (restore-deleted)
+    std::wstring changedTo;        // 0.5c: --changed-to <folder> (restore-deleted)
     int threads = -1;
 };
 static Options g_opt;
@@ -1709,6 +1727,7 @@ static int cmdCreate(const std::wstring& vol, const std::wstring& storeOpt, int 
         pr(L"Volume %ls locked (no VSS).\n", letter.c_str());
     } else {
         s = vssCreate(letter);
+        if (!g_opt.signal.empty()) { HANDLE e = OpenEventW(EVENT_MODIFY_STATE, FALSE, g_opt.signal.c_str()); if (e) { SetEvent(e); CloseHandle(e); } }   // 0.5c watcher
         hv = CreateFileW(s.device.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
         if (hv == INVALID_HANDLE_VALUE) die(L"open snapshot device");
     }
@@ -2025,7 +2044,11 @@ static std::wstring pickImage(const std::vector<std::wstring>& dirs, const std::
 }
 // verify (hTarget == INVALID) or restore a snapshot together with the parents it is based on.
 // Every chunk is decoded and checked (CRC / GCM tag, and for 0.5b images the XXH64 + CRC fingerprint of the chunk map).
-static bool processImage(const std::wstring& path, HANDLE hTarget, SkHeader* outH) {
+// 0.5c delta restore (hTarget given, delta on): each chunk of the target is read first; when its XXH64 + CRC32 fingerprint
+// equals the snapshot's chunk map entry (0.5b+ images) or its bytes equal the decoded chunk (older images), it is skipped.
+// Only differing chunks are written, so the result is the same as writing every chunk. --full writes every chunk.
+static uint64_t g_restWritten = 0, g_restTotal = 0, g_restBytes = 0;
+static bool processImage(const std::wstring& path, HANDLE hTarget, SkHeader* outH, bool delta = false) {
     Chain c; std::wstring err;
     if (!buildChain(path, c, err)) { epr(L"ERROR: %ls\n", err.c_str()); return false; }
     if (outH) *outH = c.H();
@@ -2036,18 +2059,36 @@ static bool processImage(const std::wstring& path, HANDLE hTarget, SkHeader* out
     uint64_t total = 0, done = 0;
     for (auto s : c.src) if (s >= 0) ++total;
     bool ok = true;
+    uint8_t* cur = (delta && hTarget != INVALID_HANDLE_VALUE) ? (uint8_t*)bigAlloc(H.chunkSize) : nullptr;
+    g_restWritten = g_restTotal = g_restBytes = 0;
     for (size_t i = 0; i < c.src.size() && ok; ++i) {
         if (c.src[i] < 0) continue;
         uint32_t rs = 0;
+        bool haveCur = false; uint32_t clen = 0;
+        if (cur) {
+            ++g_restTotal;
+            uint64_t at = (uint64_t)i * H.chunkSize;
+            clen = (uint32_t)std::min<uint64_t>(H.chunkSize, H.volumeBytes > at ? H.volumeBytes - at : 0);
+            haveCur = clen && seekTo(hTarget, at) && readAll(hTarget, cur, clen);
+            if (haveCur && !c.map.empty() && xxh64(cur, clen) == c.map[i].hash && pCrc(0, cur, clen) == c.map[i].crc) {
+                if ((++done & 255) == 0) pr(L"\r  %3llu%%   ", (unsigned long long)(done * 100 / (total ? total : 1)));
+                continue;                                     // same content already on the target
+            }
+        }
         if (const wchar_t* e = chainChunk(c, i, payload, raw, rs)) {
             epr(L"ERROR: %ls at chunk %llu (%ls)\n", e, (unsigned long long)i, nameOf(c.imgs[(size_t)c.src[i]]->path).c_str()); ok = false; break;
         }
         if (hTarget != INVALID_HANDLE_VALUE) {
-            if (!seekTo(hTarget, (uint64_t)i * H.chunkSize) || !writeAll(hTarget, raw, rs)) die(L"write to target volume");
+            bool same = cur && haveCur && c.map.empty() && rs == clen && memcmp(cur, raw, rs) == 0;
+            if (!same) {
+                if (!seekTo(hTarget, (uint64_t)i * H.chunkSize) || !writeAll(hTarget, raw, rs)) die(L"write to target volume");
+                ++g_restWritten; g_restBytes += rs;
+            }
         }
         if ((++done & 255) == 0) pr(L"\r  %3llu%%   ", (unsigned long long)(done * 100 / (total ? total : 1)));
     }
     if (ok) pr(L"\r  100%%   \n");
+    if (cur) VirtualFree(cur, 0, MEM_RELEASE);
     VirtualFree(raw, 0, MEM_RELEASE);
     return ok;
 }
@@ -2103,8 +2144,14 @@ static int cmdRestore(const std::wstring& storeOpt, const std::wstring& sel, con
         die(L"cannot lock target volume (it is in use - restore C: from the boot menu, not from running Windows)");
     DeviceIoControl(ht, FSCTL_DISMOUNT_VOLUME, nullptr, 0, nullptr, 0, &br, nullptr);
     DeviceIoControl(ht, FSCTL_ALLOW_EXTENDED_DASD_IO, nullptr, 0, nullptr, 0, &br, nullptr);
-    pr(L"Restoring ...\n");
-    bool ok = processImage(img, ht, nullptr);
+    bool delta = SKF_DELTA && !g_opt.full;
+    pr(delta ? L"Restoring (fast: only chunks that differ are written; --full writes all) ...\n" : L"Restoring (writing every chunk) ...\n");
+    bool ok = processImage(img, ht, nullptr, delta);
+    if (ok && SKF_DELTA) {
+        if (!delta) { g_restTotal = g_restWritten; }
+        pr(L"%llu of %llu chunks written (%ls)%ls\n", (unsigned long long)g_restWritten, (unsigned long long)g_restTotal, gb(g_restBytes).c_str(),
+           delta ? L", the rest were already identical" : L", full write");
+    }
     FlushFileBuffers(ht);
     DeviceIoControl(ht, FSCTL_UNLOCK_VOLUME, nullptr, 0, nullptr, 0, &br, nullptr);
     CloseHandle(ht);
@@ -2378,6 +2425,7 @@ static void notifyUser(const std::wstring& text, bool popup) {
         if (h != INVALID_HANDLE_VALUE) { std::string u = toUtf8(ts + text + L"\r\n"); DWORD w; WriteFile(h, u.data(), (DWORD)u.size(), &w, nullptr); CloseHandle(h); }
     }
     epr(L"ALERT: %ls\n", text.c_str());
+    if (SKF_TELEGRAM) tgNotify(text);
     if (popup) {
         std::wstring title = L"SnapKit - Developed by Anis Ansari";
         DWORD resp = 0;
@@ -3095,7 +3143,7 @@ static std::wstring xmlEsc(const std::wstring& s) {
 }
 static const wchar_t* TASK_NAMES[][2] = { {L"snapshot", L"SnapKit Daily Snapshot"}, {L"verify", L"SnapKit Weekly Verify"}, {L"health", L"SnapKit Health Check"} };
 static std::wstring taskName(const std::wstring& kind) { for (auto& t : TASK_NAMES) if (kind == t[0]) return t[1]; return L""; }
-static int createTask(const std::wstring& name, const std::wstring& trigger, const std::wstring& args) {
+static int createTask(const std::wstring& name, const std::wstring& trigger, const std::wstring& args, bool forever = false) {
     wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
     std::wstring x =
         L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n"
@@ -3105,7 +3153,7 @@ static int createTask(const std::wstring& name, const std::wstring& trigger, con
         L"  <Principals><Principal id=\"Author\"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>\r\n"
         L"  <Settings>\r\n"
         L"    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n"
-        L"    <DisallowStartIfOnBatteries>true</DisallowStartIfOnBatteries>\r\n"
+        L"    <DisallowStartIfOnBatteries>" + std::wstring(forever ? L"false" : L"true") + L"</DisallowStartIfOnBatteries>\r\n"
         L"    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n"
         L"    <AllowHardTerminate>true</AllowHardTerminate>\r\n"
         L"    <StartWhenAvailable>true</StartWhenAvailable>\r\n"
@@ -3116,7 +3164,7 @@ static int createTask(const std::wstring& name, const std::wstring& trigger, con
         L"    <Hidden>false</Hidden>\r\n"
         L"    <RunOnlyIfIdle>false</RunOnlyIfIdle>\r\n"
         L"    <WakeToRun>false</WakeToRun>\r\n"
-        L"    <ExecutionTimeLimit>PT12H</ExecutionTimeLimit>\r\n"
+        L"    <ExecutionTimeLimit>" + std::wstring(forever ? L"PT0S" : L"PT12H") + L"</ExecutionTimeLimit>\r\n"
         L"    <Priority>7</Priority>\r\n"
         L"  </Settings>\r\n"
         L"  <Actions Context=\"Author\"><Exec><Command>" + xmlEsc(exe) + L"</Command><Arguments>" + xmlEsc(args) + L"</Arguments></Exec></Actions>\r\n"
@@ -3444,6 +3492,7 @@ static std::wstring auditActionOf(const std::wstring& cmd, const std::vector<std
     if (cmd == L"create" || cmd == L"restore" || cmd == L"delete" || cmd == L"lock" || cmd == L"unlock" || cmd == L"label") return cmd;
     if (cmd == L"password") { if (s0 == L"set") return L"password-set"; if (s0 == L"clear") return L"password-clear"; if (s0 == L"check") return L"password-check"; return L""; }
     if (cmd == L"reset-apply") return L"password-reset";
+    if (cmd == L"restore-deleted" && !g_opt.preview) return L"restore-deleted";
     if (cmd == L"config" && a.size() >= 2) return L"settings";
     if (cmd == L"retention" && !a.empty()) return L"settings";
     if (cmd == L"exclude" && !a.empty() && s0 != L"list") return L"settings";
@@ -3452,7 +3501,7 @@ static std::wstring auditActionOf(const std::wstring& cmd, const std::vector<std
     if (cmd == L"store-plan" && g_opt.apply) return L"settings";
     if (cmd == L"store-init" || cmd == L"store-encrypt" || cmd == L"store-move" || cmd == L"nas-add" || cmd == L"nas-remove") return L"settings";
     if (cmd == L"prune" && !g_opt.dryRun) return L"settings";
-    for (auto* c : SK_AUDIT_EXTRA) if (cmd == c && !(a.size() == 1 && (s0 == L"status" || s0 == L"list"))) return L"settings";
+    for (auto* c : SK_AUDIT_EXTRA) if (cmd == c && !(a.empty() || s0 == L"status" || s0 == L"list" || s0 == L"run")) return L"settings";
     return L"";
 }
 static void auditBegin(int argc, wchar_t** argv, const std::wstring& cmd, const std::vector<std::wstring>& a) {
@@ -3463,7 +3512,7 @@ static void auditBegin(int argc, wchar_t** argv, const std::wstring& cmd, const 
         std::wstring x = argv[i];
         if (!d.empty()) d += L' ';
         d += x.find(L' ') != std::wstring::npos ? L"\"" + x + L"\"" : x;
-        if ((x == L"--password" || x == L"--new" || x == L"--pass") && i + 1 < argc) { d += L" ***"; ++i; }
+        if ((x == L"--password" || x == L"--new" || x == L"--pass" || x == L"--pin") && i + 1 < argc) { d += L" ***"; ++i; }
     }
     g_auditDetail = d; g_auditPending = true;
 }
@@ -3474,6 +3523,7 @@ static void auditFinish(int rc) {
     std::wstring det = g_auditDetail;
     if (!g_auditObj.empty()) det += L"  [" + nameOf(g_auditObj) + L"]";
     auditWrite(g_auditAction, rc == 0 ? L"ok" : L"fail(" + std::to_wstring(rc) + L")", det);
+    if (SKF_TELEGRAM && g_auditAction == L"create" && rc != 0) tgNotify(L"Snapshot FAILED (code " + std::to_wstring(rc) + L"): " + det);
 }
 static void auditAtExit(UINT code) { auditFinish((int)code); }
 
@@ -3556,6 +3606,1219 @@ static void auditFinish(int) {}
 static void auditAtExit(UINT) {}
 static int cmdAudit(const std::vector<std::wstring>&) { return 1; }
 static bool auditWrite(const std::wstring&, const std::wstring&, const std::wstring&) { return false; }
+#endif
+
+// ---------------------------------------------------------------- 0.5c feature 3: snapshot diff report
+// snapkit diff <#old> <#new|live> [path] [--tsv|--csv] [--out <file>] [--deep]
+// Both snapshots are opened with the built-in NTFS MFT reader (no mounting, nothing written). Every file and folder
+// is listed once by path; a file is CHANGED when its size or last-write time differs (--deep also compares the
+// content of files whose size and time are equal). NTFS system files ($MFT ...) and System Volume Information are left out.
+// "live" as the second side compares a snapshot with the drive as it is now (used by "restore deleted files only").
+#if SKF_DIFF
+struct DiffEnt { std::wstring path; uint64_t size = 0, mtime = 0; bool dir = false; uint64_t rec = 0; };
+typedef std::map<std::wstring, DiffEnt> DiffMap;    // key = lower-case path
+static bool diffSkipName(const std::wstring& parent, const std::wstring& name) {
+    if (parent.empty() && (name.empty() || name[0] == L'$')) return true;                  // NTFS metadata at the root
+    if (parent.empty() && (_wcsicmp(name.c_str(), L"System Volume Information") == 0 || _wcsicmp(name.c_str(), L"$RECYCLE.BIN") == 0)) return true;
+    return name == L"." || name == L"..";
+}
+static void diffWalkSnap(skntfs::Volume& v, uint64_t rec, const std::wstring& prefix, DiffMap& out, int depth) {
+    if (depth > 64) return;
+    for (auto& c : v.children(rec)) {
+        std::wstring nm = wof(c.name);
+        if (diffSkipName(prefix, nm)) continue;
+        DiffEnt e; e.path = prefix.empty() ? nm : prefix + L"\\" + nm; e.dir = c.dir; e.size = c.size; e.mtime = c.mtime; e.rec = c.rec;
+        out[lower(e.path)] = e;
+        if (c.dir && !c.reparse) diffWalkSnap(v, c.rec, e.path, out, depth + 1);
+    }
+}
+static void diffWalkLive(const std::wstring& root, const std::wstring& prefix, DiffMap& out, int depth) {
+    if (depth > 64) return;
+    WIN32_FIND_DATAW fd;
+    HANDLE f = FindFirstFileW((root + (prefix.empty() ? L"" : L"\\" + prefix) + L"\\*").c_str(), &fd);
+    if (f == INVALID_HANDLE_VALUE) return;
+    do {
+        std::wstring nm = fd.cFileName;
+        if (diffSkipName(prefix, nm)) continue;
+        DiffEnt e; e.path = prefix.empty() ? nm : prefix + L"\\" + nm;
+        e.dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        e.size = e.dir ? 0 : ((uint64_t)fd.nFileSizeHigh << 32 | fd.nFileSizeLow);
+        e.mtime = (uint64_t)fd.ftLastWriteTime.dwHighDateTime << 32 | fd.ftLastWriteTime.dwLowDateTime;
+        out[lower(e.path)] = e;
+        if (e.dir && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) diffWalkLive(root, e.path, out, depth + 1);
+    } while (FindNextFileW(f, &fd));
+    FindClose(f);
+}
+static std::wstring normSub(std::wstring p) {
+    for (auto& c : p) if (c == L'/') c = L'\\';
+    while (!p.empty() && p[0] == L'\\') p.erase(0, 1);
+    if (p.size() >= 2 && p[1] == L':') { p.erase(0, 2); while (!p.empty() && p[0] == L'\\') p.erase(0, 1); }
+    while (!p.empty() && p.back() == L'\\') p.pop_back();
+    return p;
+}
+static bool underSub(const std::wstring& keyLower, const std::wstring& subLower) {
+    return subLower.empty() || keyLower == subLower || (keyLower.size() > subLower.size() && keyLower.compare(0, subLower.size(), subLower) == 0 && keyLower[subLower.size()] == L'\\');
+}
+static uint64_t hashSnapFile(skntfs::Volume& v, uint64_t rec, bool& ok) {
+    XXH64_state_t* st = XXH64_createState(); XXH64_reset(st, 0); std::string err;
+    ok = v.readFile(rec, [&](const uint8_t* p, size_t n) { if (n) XXH64_update(st, p, n); return true; }, err);
+    uint64_t h = XXH64_digest(st); XXH64_freeState(st); return h;
+}
+static uint64_t hashLiveFile(const std::wstring& path, bool& ok) {
+    ok = false;
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    XXH64_state_t* st = XXH64_createState(); XXH64_reset(st, 0);
+    std::vector<uint8_t> b(1 << 20); DWORD n; ok = true;
+    while (true) { if (!ReadFile(h, b.data(), (DWORD)b.size(), &n, nullptr)) { ok = false; break; } if (!n) break; XXH64_update(st, b.data(), n); }
+    CloseHandle(h);
+    uint64_t r = XXH64_digest(st); XXH64_freeState(st); return r;
+}
+struct DiffRow { wchar_t kind; const DiffEnt* a; const DiffEnt* b; };   // kind: A added, D deleted, M changed
+struct DiffSide { ImageReader ir; skntfs::Volume v; bool live = false; std::wstring liveRoot, title; DiffMap m; };
+static bool diffOpen(const std::wstring& storeOpt, const std::wstring& sel, DiffSide& s, const std::wstring& liveRootIfLive) {
+    if (_wcsicmp(sel.c_str(), L"live") == 0) {
+        if (liveRootIfLive.empty()) { epr(L"ERROR: the snapshot's drive is not mounted, 'live' cannot be compared.\n"); return false; }
+        s.live = true; s.liveRoot = liveRootIfLive; s.title = L"live drive " + liveRootIfLive;
+        diffWalkLive(s.liveRoot, L"", s.m, 0);
+        return true;
+    }
+    if (!openSnapFs(storeOpt, sel, s.ir, s.v)) return false;
+    s.title = L"#" + sel + L" " + std::wstring(s.ir.H.sourceLetter) + L" " + fmtTime(s.ir.H.createdFileTime) + L" (" + s.ir.H.description + L")";
+    diffWalkSnap(s.v, skntfs::Volume::ROOT, L"", s.m, 0);
+    return true;
+}
+// the live drive that holds a snapshot's volume (by NTFS serial; falls back to the recorded letter)
+static std::wstring liveRootOf(const SkHeader& H) {
+    for (auto& v : enumVolumes()) {
+        if (_wcsicmp(v.fs.c_str(), L"NTFS") != 0) continue;
+        HANDLE h = CreateFileW(rawVolumePath(v.guidPath).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        NTFS_VOLUME_DATA_BUFFER d; DWORD br = 0; uint64_t s = 0;
+        if (DeviceIoControl(h, FSCTL_GET_NTFS_VOLUME_DATA, nullptr, 0, &d, sizeof(d), &br, nullptr)) s = (uint64_t)d.VolumeSerialNumber.QuadPart;
+        CloseHandle(h);
+        if (s == H.volumeSerial) { if (!v.letter.empty()) return v.letter.substr(0, 2); std::wstring g = v.guidPath; if (!g.empty() && g.back() == L'\\') g.pop_back(); return g; }
+    }
+    std::wstring l = H.sourceLetter;
+    return (!l.empty() && fileExists(l + L"\\")) ? l.substr(0, 2) : L"";
+}
+static std::vector<DiffRow> diffCompute(DiffSide& A, DiffSide& B, const std::wstring& sub, bool deep) {
+    std::vector<DiffRow> rows; std::wstring sl = lower(normSub(sub));
+    for (auto& kv : A.m) {
+        if (!underSub(kv.first, sl)) continue;
+        auto it = B.m.find(kv.first);
+        if (it == B.m.end()) { rows.push_back({L'D', &kv.second, nullptr}); continue; }
+        const DiffEnt &a = kv.second, &b = it->second;
+        if (a.dir != b.dir) { rows.push_back({L'D', &a, nullptr}); rows.push_back({L'A', nullptr, &b}); continue; }
+        if (a.dir) continue;
+        bool changed = a.size != b.size || (a.mtime && b.mtime && a.mtime != b.mtime);
+        if (!changed && deep) {
+            bool o1 = false, o2 = false;
+            uint64_t h1 = A.live ? hashLiveFile(A.liveRoot + L"\\" + a.path, o1) : hashSnapFile(A.v, a.rec, o1);
+            uint64_t h2 = B.live ? hashLiveFile(B.liveRoot + L"\\" + b.path, o2) : hashSnapFile(B.v, b.rec, o2);
+            changed = !o1 || !o2 || h1 != h2;
+        }
+        if (changed) rows.push_back({L'M', &a, &b});
+    }
+    for (auto& kv : B.m) if (underSub(kv.first, sl) && A.m.find(kv.first) == A.m.end()) rows.push_back({L'A', nullptr, &kv.second});
+    std::sort(rows.begin(), rows.end(), [](const DiffRow& x, const DiffRow& y) {
+        const DiffEnt* ex = x.a ? x.a : x.b; const DiffEnt* ey = y.a ? y.a : y.b;
+        int c = _wcsicmp(ex->path.c_str(), ey->path.c_str()); return c ? c < 0 : x.kind < y.kind;
+    });
+    return rows;
+}
+static std::wstring ftIso(uint64_t ft) {
+    if (!ft) return L"";
+    FILETIME f; f.dwLowDateTime = (DWORD)ft; f.dwHighDateTime = (DWORD)(ft >> 32); SYSTEMTIME st; FileTimeToSystemTime(&f, &st);
+    wchar_t b[40]; swprintf(b, 40, L"%04u-%02u-%02uT%02u:%02u:%02uZ", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond); return b;
+}
+static const wchar_t* diffWord(wchar_t k) { return k == L'A' ? L"added" : k == L'D' ? L"deleted" : L"changed"; }
+static int cmdDiff(const std::wstring& storeOpt, const std::vector<std::wstring>& a) {
+    if (a.size() < 2) { epr(L"usage: snapkit diff <#old> <#new|live> [path] [--tsv|--csv] [--out <file>] [--deep]\n"); return 1; }
+    auto A = std::make_unique<DiffSide>(), B = std::make_unique<DiffSide>();
+    if (!diffOpen(storeOpt, a[0], *A, L"")) return g_lastErr ? g_lastErr : 23;
+    std::wstring liveRoot = _wcsicmp(a[1].c_str(), L"live") == 0 ? liveRootOf(A->ir.H) : L"";
+    if (!diffOpen(storeOpt, a[1], *B, liveRoot)) return g_lastErr ? g_lastErr : 23;
+    if (!B->live && A->ir.H.volumeSerial != B->ir.H.volumeSerial)
+        epr(L"NOTE: the two snapshots are of different drives (%ls / %ls); every path is compared anyway.\n", A->ir.H.sourceLetter, B->ir.H.sourceLetter);
+    std::wstring sub = a.size() >= 3 ? a[2] : L"";
+    auto rows = diffCompute(*A, *B, sub, g_opt.deep);
+    size_t nA = 0, nD = 0, nM = 0, dA = 0, dD = 0;
+    for (auto& r : rows) { const DiffEnt* e = r.a ? r.a : r.b; if (r.kind == L'A') (e->dir ? dA : nA)++; else if (r.kind == L'D') (e->dir ? dD : nD)++; else ++nM; }
+    std::wstring out;
+    bool csv = g_opt.csv || (!g_opt.outFile.empty() && lower(g_opt.outFile).size() > 4 && lower(g_opt.outFile).substr(lower(g_opt.outFile).size() - 4) == L".csv");
+    wchar_t sum[200]; swprintf(sum, 200, L"files: %zu added, %zu changed, %zu deleted; folders: %zu added, %zu deleted", nA, nM, nD, dA, dD);
+    if (csv) out = L"change,type,path,old_size,new_size,old_modified_utc,new_modified_utc\r\n";
+    else if (!g_opt.tsv) out = L"SnapKit snapshot diff  -  " + std::wstring(SK_CREDIT) + L"\r\nOld: " + A->title + L"\r\nNew: " + B->title + L"\r\n" +
+                               (sub.empty() ? L"" : L"Path: " + normSub(sub) + L"\r\n") + L"\r\n";
+    for (auto& r : rows) {
+        const DiffEnt* e = r.a ? r.a : r.b;
+        std::wstring os = r.a && !r.a->dir ? std::to_wstring(r.a->size) : L"", ns = r.b && !r.b->dir ? std::to_wstring(r.b->size) : L"";
+        if (csv) out += std::wstring(diffWord(r.kind)) + L"," + (e->dir ? L"folder" : L"file") + L"," + csvQ(e->path) + L"," + os + L"," + ns + L"," +
+                        (r.a ? ftIso(r.a->mtime) : L"") + L"," + (r.b ? ftIso(r.b->mtime) : L"") + L"\r\n";
+        else if (g_opt.tsv) out += std::wstring(1, r.kind) + L"\t" + (e->dir ? L"D" : L"F") + L"\t" + e->path + L"\t" + os + L"\t" + ns + L"\r\n";
+        else out += std::wstring(1, r.kind) + L"  " + e->path + (e->dir ? L"\\" : L"") +
+                    (r.kind == L'M' ? L"   (" + os + L" -> " + ns + L" bytes)" : (!e->dir ? L"   (" + (r.a ? os : ns) + L" bytes)" : L"")) + L"\r\n";
+    }
+    if (!csv && !g_opt.tsv) out += L"\r\n" + std::wstring(sum) + L"\r\n";
+    if (!g_opt.outFile.empty()) {
+        std::string u = (csv ? "\xEF\xBB\xBF" : "") + toUtf8(out);
+        if (!writeBytes(g_opt.outFile, u.data(), u.size())) { epr(L"ERROR: cannot write %ls\n", g_opt.outFile.c_str()); return 1; }
+        pr(L"Diff written to %ls\n%ls\n", g_opt.outFile.c_str(), sum);
+    } else { outW(STD_OUTPUT_HANDLE, out.c_str()); if (csv || g_opt.tsv) epr(L"%ls\n", sum); }
+    return 0;
+}
+#else
+static int cmdDiff(const std::wstring&, const std::vector<std::wstring>&) { return 1; }
+#endif
+
+// ---------------------------------------------------------------- 0.5c feature 4: restore deleted files only
+// snapkit restore-deleted <#> [path] [--preview] [--tsv] [--changed-to <folder>] [--yes]
+// Compares the snapshot with its drive as it is now (snapshot diff, "live" side) and copies back ONLY the files and
+// folders that are in the snapshot but missing on the drive, to their original paths. Nothing else is touched:
+// files that exist are never overwritten (CREATE_NEW), even if a file appeared between preview and copy.
+// --changed-to <folder>: the snapshot's version of every CHANGED file is also copied, into that folder (same sub-paths),
+// never over the live file. --preview lists what would be done and writes nothing.
+#if SKF_RESTDEL
+struct RdStats { uint64_t files = 0, dirs = 0, bytes = 0, skipped = 0, existed = 0; };
+static bool rdCopyFile(skntfs::Volume& v, const DiffEnt& e, const std::wstring& dest, RdStats& st) {
+    HANDLE h = CreateFileW(dest.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (GetLastError() == ERROR_FILE_EXISTS || GetLastError() == ERROR_ALREADY_EXISTS) { ++st.existed; epr(L"KEPT (exists now, not overwritten): %ls\n", dest.c_str()); }
+        else { ++st.skipped; epr(L"SKIPPED %ls: cannot create (error %lu)\n", dest.c_str(), GetLastError()); }
+        return false;
+    }
+    std::string err; uint64_t n = 0;
+    bool ok = v.readFile(e.rec, [&](const uint8_t* p, size_t len) { n += len; return len == 0 || writeAll(h, p, (DWORD)len); }, err);
+    if (ok && e.mtime) { FILETIME ft; ft.dwLowDateTime = (DWORD)e.mtime; ft.dwHighDateTime = (DWORD)(e.mtime >> 32); SetFileTime(h, nullptr, nullptr, &ft); }
+    CloseHandle(h);
+    if (!ok) { DeleteFileW(dest.c_str()); ++st.skipped; epr(L"SKIPPED %ls: %ls\n", e.path.c_str(), fromUtf8(err).c_str()); return false; }
+    ++st.files; st.bytes += n;
+    return true;
+}
+static int cmdRestoreDeleted(const std::wstring& storeOpt, const std::vector<std::wstring>& a, bool yes) {
+    if (a.empty()) { epr(L"usage: snapkit restore-deleted <#> [path] [--preview] [--tsv] [--changed-to <folder>] [--yes]\n"); return 1; }
+    if (!g_opt.preview) { if (int rc = requirePassword(L"restore")) return rc; }
+    auto A = std::make_unique<DiffSide>(), B = std::make_unique<DiffSide>();
+    if (!diffOpen(storeOpt, a[0], *A, L"")) return g_lastErr ? g_lastErr : 23;
+    std::wstring live = liveRootOf(A->ir.H);
+    if (live.empty()) { epr(L"ERROR: the drive of this snapshot (%ls) is not connected.\n", A->ir.H.sourceLetter); return 7; }
+    if (!diffOpen(storeOpt, L"live", *B, live)) return 7;
+    auto rows = diffCompute(*A, *B, a.size() >= 2 ? a[1] : L"", false);
+    std::vector<const DiffEnt*> missing, changed;
+    for (auto& r : rows) {
+        if (r.kind == L'D') missing.push_back(r.a);
+        else if (r.kind == L'M' && !g_opt.changedTo.empty()) changed.push_back(r.a);
+    }
+    uint64_t mb = 0; size_t nf = 0, nd = 0;
+    for (auto* e : missing) { if (e->dir) ++nd; else { ++nf; mb += e->size; } }
+    if (g_opt.tsv) {
+        for (auto* e : missing) pr(L"D\t%lc\t%ls\t%llu\n", e->dir ? L'D' : L'F', e->path.c_str(), (unsigned long long)e->size);
+        for (auto* e : changed) pr(L"M\tF\t%ls\t%llu\n", e->path.c_str(), (unsigned long long)e->size);
+    } else {
+        pr(L"Restore deleted files only  -  %ls\nSnapshot: %ls\nDrive now: %ls\n\n", SK_CREDIT, A->title.c_str(), live.c_str());
+        for (auto* e : missing) pr(L"  + %ls%ls\n", e->path.c_str(), e->dir ? L"\\" : L"");
+        for (auto* e : changed) pr(L"  ~ %ls  (changed: snapshot copy goes to %ls)\n", e->path.c_str(), g_opt.changedTo.c_str());
+        pr(L"\n%zu missing file(s) (%ls) and %zu missing folder(s) will be copied back to their original place%ls.\n"
+           L"Existing files are never overwritten; nothing else on the drive is changed.\n",
+           nf, gb(mb).c_str(), nd, changed.empty() ? L"" : (L"; " + std::to_wstring(changed.size()) + L" changed file(s) copied to " + g_opt.changedTo).c_str());
+    }
+    if (g_opt.preview) return 0;
+    if (missing.empty() && changed.empty()) { pr(L"Nothing is missing - nothing to do.\n"); return 0; }
+    if (!yes) {
+        pr(L"Type YES to copy them back: ");
+        wchar_t ans[16] = {0}; fgetws(ans, 16, stdin);
+        if (wcsncmp(ans, L"YES", 3) != 0) { pr(L"Cancelled.\n"); return 1; }
+    }
+    RdStats st;
+    for (auto* e : missing) {                      // sorted by path: a folder comes before its contents
+        std::wstring dest = live + L"\\" + e->path;
+        if (e->dir) { if (CreateDirectoryW(dest.c_str(), nullptr)) ++st.dirs; else if (GetLastError() != ERROR_ALREADY_EXISTS) { ++st.skipped; epr(L"SKIPPED folder %ls (error %lu)\n", dest.c_str(), GetLastError()); } }
+        else { size_t p = dest.find_last_of(L'\\'); if (p != std::wstring::npos) mkdirs(dest.substr(0, p)); rdCopyFile(A->v, *e, dest, st); }
+    }
+    for (auto* e : changed) {
+        std::wstring dest = g_opt.changedTo + L"\\" + e->path;
+        size_t p = dest.find_last_of(L'\\'); if (p != std::wstring::npos) mkdirs(dest.substr(0, p));
+        rdCopyFile(A->v, *e, dest, st);
+    }
+    pr(L"Copied back %llu file(s) (%ls) and %llu folder(s).%ls\n", (unsigned long long)st.files, gb(st.bytes).c_str(), (unsigned long long)st.dirs,
+       st.existed ? (L" " + std::to_wstring(st.existed) + L" file(s) existed again and were kept.").c_str() : L"");
+    if (st.skipped) { pr(L"%llu item(s) could not be copied (see above).\n", (unsigned long long)st.skipped); return 24; }
+    return 0;
+}
+#else
+static int cmdRestoreDeleted(const std::wstring&, const std::vector<std::wstring>&, bool) { return 1; }
+#endif
+
+// ---------------------------------------------------------------- 0.5c feature 5: pre-install / Windows Update auto snapshot
+// No driver. A tiny watcher ("snapkit watch run", started at boot by the task "SnapKit Install Watcher", idle priority)
+// looks at the process list every 2 s (one Toolhelp snapshot, well under 1 ms of CPU) for installers:
+//   msiexec.exe (MSI install), setup*.exe, install*.exe, *installer*.exe, *-setup.exe, *_setup.exe, wusa.exe (.msu),
+//   TiWorker.exe / TrustedInstaller.exe (Windows Update + component servicing installing).
+// On a hit it freezes the installer (NtSuspendProcess; never Windows Update's own processes) only until the shadow
+// copy of every watched drive exists (normally a few seconds, at most 3 minutes), then lets it run on. The snapshot
+// image is written afterwards in the background with --tag pre-install. Rate limit: one trigger per "gap" minutes
+// (default 60). Settings: watch on|off, watch gap <min>, watch drives <C: D:|auto>, watch store <store|default>.
+#if SKF_WATCH
+static const wchar_t* WATCH_TASK = L"SnapKit Install Watcher";
+typedef LONG (NTAPI *NtSuspendFn)(HANDLE);
+static bool watchSuspend(DWORD pid, bool suspend) {
+    static NtSuspendFn sus = (NtSuspendFn)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSuspendProcess");
+    static NtSuspendFn res = (NtSuspendFn)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtResumeProcess");
+    HANDLE h = OpenProcess(PROCESS_SUSPEND_RESUME, FALSE, pid);
+    if (!h) return false;
+    LONG st = suspend ? (sus ? sus(h) : -1) : (res ? res(h) : -1);
+    CloseHandle(h);
+    return st >= 0;
+}
+static bool globMatchLower(const std::wstring& n, const wchar_t* pat) { return globMatchW(pat, n); }
+// 0 = not an installer, 1 = installer (may be paused), 2 = Windows Update / servicing (never paused)
+static int installerKind(std::wstring name, DWORD parentPid, const std::map<DWORD, std::wstring>& names) {
+    name = lower(name);
+    if (name.rfind(L"snapkit", 0) == 0) return 0;                                  // our own setup / engine / GUI
+    if (name == L"tiworker.exe" || name == L"trustedinstaller.exe") return 2;
+    if (name == L"msiexec.exe") { auto it = names.find(parentPid); return (it != names.end() && lower(it->second) == L"services.exe") ? 2 : 1; }
+    static const wchar_t* pats[] = { L"setup*.exe", L"install*.exe", L"*installer*.exe", L"*-setup.exe", L"*_setup.exe", L"*setup_*.exe", L"wusa.exe" };
+    for (auto* p : pats) if (globMatchLower(name, p)) return 1;
+    return 0;
+}
+static std::wstring watchLogPath() { return pdDir() + L"\\watch.log"; }
+static void watchLog(const std::wstring& t) {
+    SYSTEMTIME st; GetLocalTime(&st); wchar_t ts[40];
+    swprintf(ts, 40, L"%04u-%02u-%02u %02u:%02u:%02u  ", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    CreateDirectoryW(pdDir().c_str(), nullptr);
+    HANDLE h = CreateFileW(watchLogPath().c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, 0, nullptr);
+    if (h != INVALID_HANDLE_VALUE) { std::string u = toUtf8(ts + t + L"\r\n"); DWORD w; WriteFile(h, u.data(), (DWORD)u.size(), &w, nullptr); CloseHandle(h); }
+    if (!g_opt.quiet) pr(L"%ls%ls\n", ts, t.c_str());
+}
+static uint64_t nowFt() { FILETIME f; GetSystemTimeAsFileTime(&f); return (uint64_t)f.dwHighDateTime << 32 | f.dwLowDateTime; }
+static std::vector<std::wstring> watchDrives() {
+    std::wstring d = setting(L"watchdrives", L"auto");
+    if (_wcsicmp(d.c_str(), L"auto") == 0) return autoDrives();
+    std::vector<std::wstring> v; std::wstring cur;
+    for (wchar_t c : d + L" ") { if (c == L' ' || c == L',') { if (!cur.empty()) v.push_back(cur); cur.clear(); } else cur += c; }
+    return v;
+}
+// take the pre-install snapshot(s); returns how long the installer was paused (ms)
+static DWORD watchTrigger(DWORD pid, const std::wstring& name, int kind) {
+    bool paused = kind == 1 && watchSuspend(pid, true);
+    DWORD t0 = GetTickCount();
+    watchLog(L"installer detected: " + name + L" (pid " + std::to_wstring(pid) + L")" + (paused ? L" - paused until the shadow copy exists" : kind == 2 ? L" - Windows Update / servicing (not paused)" : L" - could not pause"));
+    wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring store = setting(L"watchstore", L"");
+    for (auto& d : watchDrives()) {
+        std::wstring ev = L"Global\\SnapKitShadow-" + std::to_wstring(pid) + L"-" + std::to_wstring(GetTickCount());
+        HANDLE e = CreateEventW(nullptr, TRUE, FALSE, ev.c_str());
+        std::wstring cmd = L"\"" + std::wstring(exe) + L"\" create " + d + L" --tag pre-install --background --desc \"before " + name + L"\" --signal " + ev +
+                           (store.empty() ? L"" : L" --store \"" + store + L"\"");
+        STARTUPINFOW si{}; si.cb = sizeof(si); PROCESS_INFORMATION pi{};
+        if (CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, nullptr, nullptr, &si, &pi)) {
+            HANDLE w[2] = { e, pi.hProcess };
+            DWORD r = WaitForMultipleObjects(2, w, FALSE, 180000);
+            watchLog(L"  " + d + (r == WAIT_OBJECT_0 ? L": shadow copy made, snapshot continues in the background" : r == WAIT_OBJECT_0 + 1 ? L": snapshot process ended early (see snapshot.log)" : L": no shadow copy after 3 minutes - installer released"));
+            CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+        } else watchLog(L"  " + d + L": cannot start the snapshot (error " + std::to_wstring(GetLastError()) + L")");
+        if (e) CloseHandle(e);
+    }
+    DWORD ms = GetTickCount() - t0;
+    if (paused) { watchSuspend(pid, false); watchLog(L"  installer resumed after " + std::to_wstring(ms) + L" ms"); }
+    return ms;
+}
+static SECURITY_ATTRIBUTES* adminSa() {     // SYSTEM + Administrators: the GUI / CLI (admin) can see and stop the boot-task watcher (SYSTEM)
+    static SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, FALSE}; static bool init = false;
+    if (!init) { init = true; ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:(A;;GA;;;SY)(A;;GA;;;BA)", SDDL_REVISION_1, &sa.lpSecurityDescriptor, nullptr); }
+    return sa.lpSecurityDescriptor ? &sa : nullptr;
+}
+static int watchRun(int forSeconds) {
+    HANDLE mx = CreateMutexW(adminSa(), TRUE, L"Global\\SnapKitWatcher");
+    if (mx && GetLastError() == ERROR_ALREADY_EXISTS) { pr(L"The install watcher is already running.\n"); CloseHandle(mx); return 0; }
+    HANDLE stop = CreateEventW(adminSa(), TRUE, FALSE, L"Global\\SnapKitWatchStop");
+    if (stop) ResetEvent(stop);
+    SetPriorityClass(GetCurrentProcess(), IDLE_PRIORITY_CLASS);
+    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+    watchLog(std::wstring(L"install watcher started (gap ") + setting(L"watchgap", L"60") + L" min) - " + SK_CREDIT);
+    std::set<DWORD> seen; bool first = true; DWORD start = GetTickCount();
+    while (true) {
+        std::map<DWORD, std::wstring> names; std::vector<std::pair<DWORD, DWORD>> procs;   // pid, parent
+        HANDLE sn = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (sn != INVALID_HANDLE_VALUE) {
+            PROCESSENTRY32W pe{}; pe.dwSize = sizeof(pe);
+            for (BOOL ok = Process32FirstW(sn, &pe); ok; ok = Process32NextW(sn, &pe)) { names[pe.th32ProcessID] = pe.szExeFile; procs.push_back({pe.th32ProcessID, pe.th32ParentProcessID}); }
+            CloseHandle(sn);
+        }
+        std::set<DWORD> now;
+        for (auto& p : procs) {
+            now.insert(p.first);
+            if (first || seen.count(p.first)) continue;
+            int k = installerKind(names[p.first], p.second, names);
+            if (!k) continue;
+            uint64_t last = _wcstoui64(setting(L"watchlast", L"0").c_str(), nullptr, 10), gap = (uint64_t)_wtoi(setting(L"watchgap", L"60").c_str());
+            if (last && nowFt() - last < gap * 60ull * 10000000ull) { watchLog(L"installer detected: " + names[p.first] + L" - rate-limited (last pre-install snapshot less than " + std::to_wstring(gap) + L" min ago)"); continue; }
+            saveSetting(L"watchlast", std::to_wstring(nowFt()));
+            watchTrigger(p.first, names[p.first], k);
+        }
+        seen.swap(now); first = false;
+        if (forSeconds > 0 && (GetTickCount() - start) / 1000 >= (DWORD)forSeconds) break;
+        if (stop && WaitForSingleObject(stop, 2000) == WAIT_OBJECT_0) break;
+        if (!stop) Sleep(2000);
+    }
+    watchLog(L"install watcher stopped");
+    if (stop) CloseHandle(stop);
+    if (mx) { ReleaseMutex(mx); CloseHandle(mx); }
+    return 0;
+}
+static bool watcherRunning() { HANDLE m = OpenMutexW(SYNCHRONIZE, FALSE, L"Global\\SnapKitWatcher"); if (m) { CloseHandle(m); return true; } return false; }
+static int cmdWatch(const std::vector<std::wstring>& a) {
+    std::wstring sub = a.empty() ? L"status" : lower(a[0]);
+    wchar_t sys[MAX_PATH]; GetSystemDirectoryW(sys, MAX_PATH);
+    std::wstring schtasks = L"\"" + std::wstring(sys) + L"\\schtasks.exe\"";
+    if (sub == L"run") return watchRun(a.size() >= 2 ? _wtoi(a[1].c_str()) : 0);
+    if (sub == L"on") {
+        saveSetting(L"watch", L"on");
+        if (int rc = createTask(WATCH_TASK, L"<BootTrigger><Enabled>true</Enabled></BootTrigger>", L"watch run --quiet", true)) return rc;
+        std::string out; runProcess(schtasks + L" /run /tn \"" + std::wstring(WATCH_TASK) + L"\"", &out);
+        pr(L"Install watcher ON: a pre-install snapshot is taken before installers and Windows Update installs (at most one per %ls min).\n", setting(L"watchgap", L"60").c_str());
+        return 0;
+    }
+    if (sub == L"off") {
+        saveSetting(L"watch", L"off");
+        HANDLE stop = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"Global\\SnapKitWatchStop"); if (stop) { SetEvent(stop); CloseHandle(stop); }
+        std::string out; runProcess(schtasks + L" /delete /f /tn \"" + std::wstring(WATCH_TASK) + L"\"", &out);
+        for (int i = 0; i < 30 && watcherRunning(); ++i) Sleep(200);
+        pr(L"Install watcher OFF.\n");
+        return 0;
+    }
+    if (sub == L"gap") { if (a.size() < 2 || _wtoi(a[1].c_str()) < 0) { epr(L"usage: snapkit watch gap <minutes>\n"); return 1; } saveSetting(L"watchgap", std::to_wstring(_wtoi(a[1].c_str()))); pr(L"watch gap = %d min\n", _wtoi(a[1].c_str())); return 0; }
+    if (sub == L"drives") { std::wstring v; for (size_t i = 1; i < a.size(); ++i) v += (v.empty() ? L"" : L" ") + a[i]; if (v.empty()) v = L"auto"; saveSetting(L"watchdrives", v); pr(L"watch drives = %ls\n", v.c_str()); return 0; }
+    if (sub == L"store") { std::wstring v = a.size() >= 2 && _wcsicmp(a[1].c_str(), L"default") != 0 ? a[1] : L""; saveSetting(L"watchstore", v); pr(L"watch store = %ls\n", v.empty() ? L"default" : v.c_str()); return 0; }
+    if (sub == L"reset") { saveSetting(L"watchlast", L"0"); pr(L"Rate limit reset.\n"); return 0; }
+    if (sub == L"status") {
+        bool on = lower(setting(L"watch", L"off")) == L"on";
+        std::string out; bool task = runProcess(schtasks + L" /query /tn \"" + std::wstring(WATCH_TASK) + L"\"", &out) == 0;
+        uint64_t last = _wcstoui64(setting(L"watchlast", L"0").c_str(), nullptr, 10);
+        if (g_opt.tsv) pr(L"%ls\t%d\t%d\t%ls\t%ls\t%ls\n", on ? L"on" : L"off", task ? 1 : 0, watcherRunning() ? 1 : 0, setting(L"watchgap", L"60").c_str(),
+                          setting(L"watchdrives", L"auto").c_str(), last ? fmtTime(last).c_str() : L"-");
+        else pr(L"Install watcher: %ls  (task %ls, %ls)\nGap: %ls min   Drives: %ls   Store: %ls\nLast pre-install snapshot: %ls\nLog: %ls\n",
+                on ? L"ON" : L"OFF", task ? L"installed" : L"not installed", watcherRunning() ? L"running" : L"not running", setting(L"watchgap", L"60").c_str(),
+                setting(L"watchdrives", L"auto").c_str(), setting(L"watchstore", L"default").c_str(), last ? fmtTime(last).c_str() : L"never", watchLogPath().c_str());
+        return on ? 0 : 1;
+    }
+    epr(L"usage: snapkit watch on|off|status|gap <min>|drives <C: D:|auto>|store <store|default>|reset|run [seconds]\n");
+    return 1;
+}
+#else
+static int cmdWatch(const std::vector<std::wstring>&) { return 1; }
+#endif
+
+// ---------------------------------------------------------------- 0.5c features 6 + 7: boot hotkey, boot-fail auto rescue
+// Both only change Windows Boot Manager settings with bcdedit (no driver, nothing replaced on disk), work on BIOS and
+// UEFI PCs (both use the same Windows Boot Manager), and are undone exactly: the values that were there before are
+// saved in %ProgramData%\SnapKit\settings.ini and put back by "off".
+//
+// boot-key on [--key F11] [--menu N] : a key pressed while the PC starts boots SnapKit Restore
+//   ({bootmgr} customactions <key> 0x5400000F + custom:5400000F = SnapKit entry, the OEM "F11 recovery" mechanism);
+//   --menu N also shows the boot menu (with SnapKit Restore) for N seconds at every start, for PCs where the key
+//   is not seen (fast USB keyboards, UEFI fast boot, Windows Fast Startup).
+// rescue on : when Windows fails to start (Boot Manager sees 2 failed starts in a row, so the 3rd start), Windows
+//   opens SnapKit Restore instead of Automatic Repair: {default} recoverysequence = SnapKit entry, recoveryenabled yes.
+//   The restore menu asks the restore password (if set) before anything is written.
+#if SKF_BOOTKEY || SKF_RESCUE
+static int bcd(const std::wstring& args, std::string* out = nullptr) {
+    wchar_t sys[MAX_PATH]; GetSystemDirectoryW(sys, MAX_PATH);
+    std::string o; int rc = runProcess(L"\"" + std::wstring(sys) + L"\\bcdedit.exe\" " + args, &o);
+    if (out) *out = o;
+    return rc;
+}
+static std::wstring snapkitBootGuid() {
+    if (!g_opt.entry.empty()) return g_opt.entry;                       // --entry {guid} (tests, custom entries)
+    wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring dir = exe; dir = dir.substr(0, dir.find_last_of(L'\\'));
+    wchar_t pf[MAX_PATH] = {0}; GetEnvironmentVariableW(L"ProgramFiles", pf, MAX_PATH);
+    std::vector<uint8_t> b;
+    if (!readBytes(dir + L"\\bootentry.txt", b) && !readBytes(std::wstring(pf) + L"\\SnapKit\\bootentry.txt", b)) return L"";
+    std::string g(b.begin(), b.end()); size_t s0 = g.find('{'), s1 = g.find('}');
+    return (s0 == std::string::npos || s1 == std::string::npos || s1 < s0) ? L"" : fromUtf8(g.substr(s0, s1 - s0 + 1));
+}
+// value of one element in "bcdedit /enum <id> /v" output ("" = not set)
+static std::wstring bcdValue(const std::wstring& id, const std::wstring& name) {
+    std::string o; if (bcd(L"/enum " + id + L" /v", &o)) return L"";
+    std::wstring w = fromUtf8(o), ln = lower(name);
+    size_t st = 0;
+    while (st < w.size()) {
+        size_t e = w.find(L'\n', st); if (e == std::wstring::npos) e = w.size();
+        std::wstring l = trim(w.substr(st, e - st)); st = e + 1;
+        size_t sp = l.find_first_of(L" \t"); if (sp == std::wstring::npos) continue;
+        if (lower(l.substr(0, sp)) == ln) return trim(l.substr(sp));
+    }
+    return L"";
+}
+static bool guidExists(const std::wstring& g) { std::string o; return bcd(L"/enum " + g, &o) == 0; }
+#endif
+
+#if SKF_BOOTKEY
+// Boot Manager key codes used in customactions (0x10000kk000001): F11 = 0x85 and F12 = 0x86 are the OEM-documented ones
+static bool bootKeyCode(const std::wstring& k, std::wstring& code) {
+    std::wstring u = lower(k);
+    if (u == L"f11") code = L"0x1000085000001"; else if (u == L"f12") code = L"0x1000086000001"; else return false;
+    return true;
+}
+static int cmdBootKey(const std::vector<std::wstring>& a) {
+    std::wstring sub = a.empty() ? L"status" : lower(a[0]);
+    std::wstring guid = snapkitBootGuid();
+    if (sub == L"status") {
+        std::wstring ca = bcdValue(L"{bootmgr}", L"customactions"), cu = bcdValue(L"{bootmgr}", L"custom:5400000f");
+        bool on = !guid.empty() && !ca.empty() && _wcsicmp(cu.c_str(), guid.c_str()) == 0;
+        std::wstring key = setting(L"bootkey", L"F11"), menu = bcdValue(L"{bootmgr}", L"displaybootmenu"), to = bcdValue(L"{bootmgr}", L"timeout");
+        if (g_opt.tsv) pr(L"%ls\t%ls\t%ls\t%ls\t%ls\n", on ? L"on" : L"off", key.c_str(), guid.c_str(), menu.c_str(), to.c_str());
+        else pr(L"Boot hotkey: %ls%ls\nSnapKit Restore entry: %ls\nBoot menu shown: %ls, timeout %ls s\n", on ? L"ON - press " : L"OFF", on ? key.c_str() : L"",
+                guid.empty() ? L"(not installed)" : guid.c_str(), menu.empty() ? L"no" : menu.c_str(), to.empty() ? L"-" : to.c_str());
+        return on ? 0 : 1;
+    }
+    if (sub == L"on") {
+        if (guid.empty() || !guidExists(guid)) { epr(L"ERROR: the SnapKit Restore boot entry is not installed (run SnapKitSetup).\n"); return 4; }
+        std::wstring key = g_opt.key.empty() ? L"F11" : g_opt.key, code;
+        if (!bootKeyCode(key, code)) { epr(L"ERROR: --key must be F11 or F12 (the keys Windows Boot Manager documents for this).\n"); return 1; }
+        if (setting(L"bootkey_saved", L"") != L"1") {               // remember what was there, once
+            saveSetting(L"bootkey_prev_timeout", bcdValue(L"{bootmgr}", L"timeout"));
+            saveSetting(L"bootkey_prev_menu", bcdValue(L"{bootmgr}", L"displaybootmenu"));
+            saveSetting(L"bootkey_saved", L"1");
+        }
+        std::string o;
+        if (bcd(L"/set {bootmgr} customactions " + code + L" 0x5400000F", &o) || bcd(L"/set {bootmgr} custom:5400000F " + guid, &o)) {
+            epr(L"ERROR: bcdedit failed: %ls\n", fromUtf8(o).c_str()); return 4;
+        }
+        if (g_opt.menuSeconds >= 0) {
+            bcd(L"/set {bootmgr} displaybootmenu yes"); bcd(L"/timeout " + std::to_wstring(g_opt.menuSeconds));
+            saveSetting(L"bootmenu", std::to_wstring(g_opt.menuSeconds));
+        }
+        saveSetting(L"bootkey", key);
+        pr(L"Boot hotkey ON: press %ls while the PC starts to open SnapKit Restore (%ls).%ls\n", key.c_str(), guid.c_str(),
+           g_opt.menuSeconds >= 0 ? (L" The boot menu is also shown for " + std::to_wstring(g_opt.menuSeconds) + L" s.").c_str() : L"");
+        pr(L"Note: with Windows Fast Startup or UEFI fast boot the key may not be seen; use --menu N, or the Rescue USB.\n");
+        return 0;
+    }
+    if (sub == L"off") {
+        bcd(L"/deletevalue {bootmgr} customactions"); bcd(L"/deletevalue {bootmgr} custom:5400000F");
+        if (setting(L"bootkey_saved", L"") == L"1") {
+            std::wstring to = setting(L"bootkey_prev_timeout", L""), menu = lower(setting(L"bootkey_prev_menu", L""));
+            if (!to.empty()) bcd(L"/timeout " + to);
+            if (menu == L"yes") bcd(L"/set {bootmgr} displaybootmenu yes"); else bcd(L"/deletevalue {bootmgr} displaybootmenu");
+            saveSetting(L"bootkey_saved", L""); saveSetting(L"bootmenu", L"");
+        }
+        pr(L"Boot hotkey OFF (boot manager settings put back).\n");
+        return 0;
+    }
+    epr(L"usage: snapkit boot-key on [--key F11|F12] [--menu N] | off | status\n");
+    return 1;
+}
+#else
+static int cmdBootKey(const std::vector<std::wstring>&) { return 1; }
+#endif
+
+#if SKF_RESCUE
+static int cmdRescue(const std::vector<std::wstring>& a) {
+    std::wstring sub = a.empty() ? L"status" : lower(a[0]);
+    std::wstring guid = snapkitBootGuid(), os = g_opt.osEntry.empty() ? L"{default}" : g_opt.osEntry;
+    if (sub == L"status") {
+        std::wstring rs = bcdValue(os, L"recoverysequence"), re = lower(bcdValue(os, L"recoveryenabled"));
+        bool on = !guid.empty() && _wcsicmp(rs.c_str(), guid.c_str()) == 0 && re == L"yes";
+        if (g_opt.tsv) pr(L"%ls\t%ls\t%ls\t%ls\n", on ? L"on" : L"off", rs.c_str(), re.c_str(), setting(L"rescue_prev_seq", L"").c_str());
+        else pr(L"Boot-fail auto rescue: %ls\nWindows entry %ls: recoverysequence %ls, recoveryenabled %ls\n%ls", on ? L"ON" : L"OFF", os.c_str(),
+                rs.empty() ? L"-" : rs.c_str(), re.empty() ? L"-" : re.c_str(),
+                on ? L"After 2 failed starts in a row, the next start opens SnapKit Restore (restore password asked if set).\n" : L"");
+        return on ? 0 : 1;
+    }
+    if (sub == L"on") {
+        if (guid.empty() || !guidExists(guid)) { epr(L"ERROR: the SnapKit Restore boot entry is not installed (run SnapKitSetup).\n"); return 4; }
+        std::wstring prev = bcdValue(os, L"recoverysequence");
+        if (setting(L"rescue_saved", L"") != L"1") {
+            saveSetting(L"rescue_prev_seq", prev); saveSetting(L"rescue_prev_enabled", bcdValue(os, L"recoveryenabled")); saveSetting(L"rescue_saved", L"1");
+        }
+        std::string o;
+        if (bcd(L"/set " + os + L" recoverysequence " + guid, &o) || bcd(L"/set " + os + L" recoveryenabled yes", &o)) { epr(L"ERROR: bcdedit failed: %ls\n", fromUtf8(o).c_str()); return 4; }
+        bcd(L"/set " + os + L" bootstatuspolicy DisplayAllFailures");
+        pr(L"Boot-fail auto rescue ON: when Windows fails to start twice in a row, the next start opens SnapKit Restore (%ls).\n", guid.c_str());
+        if (!prev.empty() && _wcsicmp(prev.c_str(), guid.c_str()) != 0) pr(L"(Windows Recovery %ls is kept and comes back with 'snapkit rescue off'.)\n", prev.c_str());
+        return 0;
+    }
+    if (sub == L"off") {
+        if (setting(L"rescue_saved", L"") == L"1") {
+            std::wstring prev = setting(L"rescue_prev_seq", L""), en = lower(setting(L"rescue_prev_enabled", L""));
+            if (!prev.empty()) bcd(L"/set " + os + L" recoverysequence " + prev); else bcd(L"/deletevalue " + os + L" recoverysequence");
+            if (en == L"no") bcd(L"/set " + os + L" recoveryenabled no"); else if (en.empty()) bcd(L"/deletevalue " + os + L" recoveryenabled");
+            bcd(L"/deletevalue " + os + L" bootstatuspolicy");
+            saveSetting(L"rescue_saved", L"");
+        }
+        pr(L"Boot-fail auto rescue OFF (Windows recovery settings put back).\n");
+        return 0;
+    }
+    if (sub == L"simulate") {           // CI: what the boot manager would start after N failed starts (no reboot)
+        int fails = a.size() >= 2 ? _wtoi(a[1].c_str()) : 2;
+        std::wstring rs = bcdValue(os, L"recoverysequence"), re = lower(bcdValue(os, L"recoveryenabled"));
+        bool rec = fails >= 2 && re == L"yes" && !rs.empty();
+        std::wstring target = rec ? rs : os;
+        bool isSk = !guid.empty() && _wcsicmp(target.c_str(), guid.c_str()) == 0;
+        pr(L"After %d failed start(s): Boot Manager starts %ls%ls\n", fails, target.c_str(), isSk ? L" = SnapKit Restore" : rec ? L" (Windows recovery)" : L" (Windows)");
+        return isSk ? 0 : 1;
+    }
+    epr(L"usage: snapkit rescue on | off | status | simulate <failed starts>\n");
+    return 1;
+}
+#else
+static int cmdRescue(const std::vector<std::wstring>&) { return 1; }
+#endif
+
+// ---------------------------------------------------------------- 0.5c feature 8: ransomware shield
+// No driver. "snapkit shield run" (boot task "SnapKit Ransomware Shield", idle priority) every 3 s:
+//  1. reads the NTFS change journal (USN) of each protected drive from where it stopped (one FSCTL, no file scan) and
+//     counts files whose data was overwritten or that were renamed, in a sliding 30 s window;
+//  2. when that count passes the threshold (default 100 files / 30 s) it samples up to 8 of those files (first 4 KB,
+//     opened by file id) and computes their entropy: encrypted data is close to 8 bits/byte; it also notices one new
+//     extension given to most renamed files (".locked", ".crypt" ...);
+//  3. checks the canary files (hidden decoy documents SnapKit puts in the root of each protected drive and in Public
+//     Documents): any change, rename or delete of a canary is an alarm at once.
+// Alarm: the newest good snapshots of every protected drive (taken before the attack started) are LOCKED, the user is
+// warned (popup + alerts.log + audit log; Telegram when set up), and, unless "shield pause off", the process that
+// wrote the most data in the last seconds is paused (NtSuspendProcess; resume it with "snapkit shield resume <pid>").
+// Store protection: "shield on" also sets the snapshot stores' ACL to SYSTEM + Administrators only (inherited), so
+// ordinary (non-admin) processes cannot read, change or delete snapshots.
+#if SKF_SHIELD
+static const wchar_t* SHIELD_TASK = L"SnapKit Ransomware Shield";
+static const char CANARY_TEXT[] = "SnapKit canary file - do not change. Developed by Anis Ansari - anis.ansari1991@gmail.com\r\n"
+                                  "If this file is changed, renamed or deleted, SnapKit treats it as ransomware activity.\r\n";
+static std::vector<std::wstring> shieldDrives() {
+    std::wstring d = setting(L"shielddrives", L"auto");
+    if (_wcsicmp(d.c_str(), L"auto") == 0) return autoDrives();
+    std::vector<std::wstring> v; std::wstring cur;
+    for (wchar_t c : d + L" ") { if (c == L' ' || c == L',') { if (!cur.empty()) v.push_back(normLetter(cur)); cur.clear(); } else cur += c; }
+    return v;
+}
+static std::vector<std::wstring> canaryFiles() {
+    std::vector<std::wstring> v;
+    for (auto& d : shieldDrives()) { v.push_back(d + L"\\$SnapKit-Canary\\!0000-Important-Contract.docx"); v.push_back(d + L"\\$SnapKit-Canary\\~Accounts-2026.xlsx"); }
+    wchar_t pub[MAX_PATH] = {0};
+    if (GetEnvironmentVariableW(L"PUBLIC", pub, MAX_PATH)) v.push_back(std::wstring(pub) + L"\\Documents\\!0000-SnapKit-Canary.docx");
+    return v;
+}
+static void canaryPlace() {
+    for (auto& f : canaryFiles()) {
+        std::wstring dir = f.substr(0, f.find_last_of(L'\\'));
+        CreateDirectoryW(dir.c_str(), nullptr);
+        if (dir.find(L"$SnapKit-Canary") != std::wstring::npos) SetFileAttributesW(dir.c_str(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+        std::vector<uint8_t> b;
+        if (readBytes(f, b) && b.size() == sizeof(CANARY_TEXT) - 1 && memcmp(b.data(), CANARY_TEXT, b.size()) == 0) continue;
+        SetFileAttributesW(f.c_str(), FILE_ATTRIBUTE_NORMAL);
+        HANDLE h = CreateFileW(f.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_HIDDEN, nullptr);
+        if (h != INVALID_HANDLE_VALUE) { DWORD w; WriteFile(h, CANARY_TEXT, sizeof(CANARY_TEXT) - 1, &w, nullptr); CloseHandle(h); }
+    }
+}
+static std::wstring canaryBroken() {     // "" = all fine, else the first changed / missing canary
+    for (auto& f : canaryFiles()) {
+        std::vector<uint8_t> b;
+        if (!readBytes(f, b)) return f + L" (deleted or renamed)";
+        if (b.size() != sizeof(CANARY_TEXT) - 1 || memcmp(b.data(), CANARY_TEXT, b.size()) != 0) return f + L" (changed)";
+    }
+    return L"";
+}
+static double entropyOf(const uint8_t* p, size_t n) {
+    if (!n) return 0;
+    size_t c[256] = {0}; for (size_t i = 0; i < n; ++i) ++c[p[i]];
+    double e = 0; for (int i = 0; i < 256; ++i) if (c[i]) { double q = (double)c[i] / n; e -= q * log2(q); }
+    return e;
+}
+struct ShieldVol { std::wstring letter; HANDLE vol = INVALID_HANDLE_VALUE, root = INVALID_HANDLE_VALUE; uint64_t journal = 0; int64_t next = 0; };
+struct ShieldHit { DWORD tick; uint64_t frn; std::wstring ext; size_t vol; };
+static bool shieldOpen(ShieldVol& v) {
+    v.vol = CreateFileW(rawVolumePath(v.letter).c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (v.vol == INVALID_HANDLE_VALUE) return false;
+    USN_JOURNAL_DATA jd{}; DWORD br = 0;
+    if (!DeviceIoControl(v.vol, FSCTL_QUERY_USN_JOURNAL, nullptr, 0, &jd, sizeof(jd), &br, nullptr)) {
+        CREATE_USN_JOURNAL_DATA cj{}; cj.MaximumSize = 32ull << 20; cj.AllocationDelta = 4ull << 20;
+        DeviceIoControl(v.vol, FSCTL_CREATE_USN_JOURNAL, &cj, sizeof(cj), nullptr, 0, &br, nullptr);
+        if (!DeviceIoControl(v.vol, FSCTL_QUERY_USN_JOURNAL, nullptr, 0, &jd, sizeof(jd), &br, nullptr)) return false;
+    }
+    v.journal = jd.UsnJournalID; v.next = jd.NextUsn;
+    v.root = CreateFileW((v.letter + L"\\").c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    return true;
+}
+static double sampleEntropy(ShieldVol& v, uint64_t frn) {
+    if (v.root == INVALID_HANDLE_VALUE) return -1;
+    FILE_ID_DESCRIPTOR id{}; id.dwSize = sizeof(id); id.Type = FileIdType; id.FileId.QuadPart = (LONGLONG)frn;
+    HANDLE h = OpenFileById(v.root, &id, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, FILE_FLAG_SEQUENTIAL_SCAN);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    uint8_t b[4096]; DWORD n = 0; BOOL ok = ReadFile(h, b, sizeof(b), &n, nullptr); CloseHandle(h);
+    return ok && n >= 512 ? entropyOf(b, n) : -1;
+}
+// process that wrote the most bytes since the previous call (not SnapKit, not System)
+static DWORD topWriter(std::map<DWORD, uint64_t>& prev, std::wstring& name) {
+    std::map<DWORD, uint64_t> cur; DWORD best = 0; uint64_t bestD = 0; name.clear();
+    HANDLE sn = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (sn == INVALID_HANDLE_VALUE) return 0;
+    PROCESSENTRY32W pe{}; pe.dwSize = sizeof(pe);
+    DWORD self = GetCurrentProcessId();
+    for (BOOL ok = Process32FirstW(sn, &pe); ok; ok = Process32NextW(sn, &pe)) {
+        if (pe.th32ProcessID <= 4 || pe.th32ProcessID == self) continue;
+        HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+        if (!h) continue;
+        IO_COUNTERS io{}; if (GetProcessIoCounters(h, &io)) {
+            cur[pe.th32ProcessID] = io.WriteTransferCount;
+            auto it = prev.find(pe.th32ProcessID);
+            uint64_t d = it == prev.end() ? 0 : io.WriteTransferCount - it->second;
+            std::wstring n = lower(pe.szExeFile);
+            bool ours = n.rfind(L"snapkit", 0) == 0 || n == L"svchost.exe" || n == L"lsass.exe" || n == L"csrss.exe" || n == L"services.exe" || n == L"vssvc.exe";
+            if (!ours && d > bestD) { bestD = d; best = pe.th32ProcessID; name = pe.szExeFile; }
+        }
+        CloseHandle(h);
+    }
+    CloseHandle(sn);
+    prev.swap(cur);
+    return best;
+}
+static int lockNewestGood(uint64_t before) {           // lock the 2 newest complete snapshots per drive taken before 'before'
+    int locked = 0;
+    auto imgs = listImages(allStores());
+    std::map<std::wstring, int> perDrive;
+    for (size_t i = imgs.size(); i-- > 0;) {
+        auto& e = imgs[i];
+        if (!e.h.complete || e.h.createdFileTime >= before) continue;
+        std::wstring d = lower(std::wstring(e.h.sourceLetter));
+        if (perDrive[d] >= 2) continue;
+        ++perDrive[d];
+        if (!(e.h.attrFlags & HF_LOCKED) && rewriteHeader(e.path, [](SkHeader& H) { H.attrFlags |= HF_LOCKED; })) { ++locked; }
+    }
+    return locked;
+}
+static void shieldAlarm(const std::wstring& why, std::map<DWORD, uint64_t>& io, uint64_t attackStart);
+static void shieldAlarm(const std::wstring& why, std::map<DWORD, uint64_t>& io, uint64_t attackStart) {
+    std::wstring pname; DWORD pid = topWriter(io, pname);
+    int locked = lockNewestGood(attackStart);
+    std::wstring act;
+    if (pid && lower(setting(L"shieldpause", L"on")) != L"off") {
+        bool ok = watchSuspend(pid, true);
+        act = ok ? L" Paused process " + pname + L" (pid " + std::to_wstring(pid) + L"); resume with 'snapkit shield resume " + std::to_wstring(pid) + L"'."
+                 : L" Could not pause " + pname + L".";
+        if (ok) saveSetting(L"shieldpaused", std::to_wstring(pid));
+    } else if (pid) act = L" Most active writer: " + pname + L" (pid " + std::to_wstring(pid) + L").";
+    std::wstring text = L"RANSOMWARE SHIELD: " + why + L". " + std::to_wstring(locked) + L" recent good snapshot(s) locked." + act +
+                        L" Do not pay; restore from a locked snapshot.";
+    watchLog(text);
+    notifyUser(text, true);
+    auditWrite(L"shield-alarm", L"alarm", text);
+}
+static int shieldRun(int forSeconds) {
+    HANDLE mx = CreateMutexW(adminSa(), TRUE, L"Global\\SnapKitShield");
+    if (mx && GetLastError() == ERROR_ALREADY_EXISTS) { pr(L"The ransomware shield is already running.\n"); CloseHandle(mx); return 0; }
+    HANDLE stop = CreateEventW(adminSa(), TRUE, FALSE, L"Global\\SnapKitShieldStop"); if (stop) ResetEvent(stop);
+    SetPriorityClass(GetCurrentProcess(), IDLE_PRIORITY_CLASS);
+    canaryPlace();
+    std::vector<ShieldVol> vols;
+    for (auto& d : shieldDrives()) { ShieldVol v; v.letter = d; if (shieldOpen(v)) vols.push_back(v); }
+    int thr = _wtoi(setting(L"shieldthreshold", L"100").c_str()); if (thr < 10) thr = 10;
+    std::wstring dl; for (auto& v : vols) dl += v.letter + L" ";
+    watchLog(L"ransomware shield started: drives " + dl + L"threshold " + std::to_wstring(thr) + L" files / 30 s - " + SK_CREDIT);
+    std::deque<ShieldHit> hits; std::map<DWORD, uint64_t> io; std::wstring nm; topWriter(io, nm);
+    std::vector<uint8_t> buf(64 * 1024);
+    DWORD start = GetTickCount(), lastAlarm = 0; uint64_t attackStart = 0;
+    while (true) {
+        DWORD now = GetTickCount();
+        std::wstring cb = canaryBroken();
+        bool alarmed = false;
+        if (!cb.empty() && (!lastAlarm || now - lastAlarm > 60000)) {
+            shieldAlarm(L"canary file touched: " + cb, io, nowFt() - 600000000ull);   // snapshots older than 60 s
+            lastAlarm = now; alarmed = true; canaryPlace();
+        }
+        for (size_t vi = 0; vi < vols.size(); ++vi) {
+            ShieldVol& v = vols[vi];
+            READ_USN_JOURNAL_DATA rq{}; rq.StartUsn = v.next; rq.UsnJournalID = v.journal;
+            rq.ReasonMask = USN_REASON_DATA_OVERWRITE | USN_REASON_DATA_EXTEND | USN_REASON_DATA_TRUNCATION | USN_REASON_RENAME_NEW_NAME | USN_REASON_FILE_DELETE;
+            for (int loops = 0; loops < 64; ++loops) {
+                DWORD br = 0;
+                if (!DeviceIoControl(v.vol, FSCTL_READ_USN_JOURNAL, &rq, sizeof(rq), buf.data(), (DWORD)buf.size(), &br, nullptr) || br <= sizeof(USN)) {
+                    if (GetLastError() == ERROR_JOURNAL_ENTRY_DELETED) { USN_JOURNAL_DATA jd{}; DWORD b2; if (DeviceIoControl(v.vol, FSCTL_QUERY_USN_JOURNAL, nullptr, 0, &jd, sizeof(jd), &b2, nullptr)) { v.next = jd.NextUsn; v.journal = jd.UsnJournalID; } }
+                    break;
+                }
+                USN nextUsn = *(USN*)buf.data();
+                for (DWORD off = sizeof(USN); off + sizeof(USN_RECORD) <= br;) {
+                    USN_RECORD* r = (USN_RECORD*)(buf.data() + off);
+                    if (r->RecordLength == 0) break;
+                    if (r->MajorVersion == 2 && !(r->FileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                        std::wstring fn(r->FileName, r->FileNameLength / 2), lf = lower(fn);
+                        bool skip = lf.find(L"{3808876b-c176-4e48-b7ae-04046e6cc752}") != std::wstring::npos || (lf.size() > 4 && lf.substr(lf.size() - 4) == L".ski") ||
+                                    lf.find(L"snapkit-canary") != std::wstring::npos;
+                        if (!skip && (r->Reason & (USN_REASON_DATA_OVERWRITE | USN_REASON_RENAME_NEW_NAME))) {
+                            size_t dot = lf.find_last_of(L'.');
+                            hits.push_back({now, (uint64_t)r->FileReferenceNumber, (r->Reason & USN_REASON_RENAME_NEW_NAME) && dot != std::wstring::npos ? lf.substr(dot) : L"", vi});
+                        }
+                    }
+                    off += r->RecordLength;
+                }
+                rq.StartUsn = nextUsn; v.next = nextUsn;
+                if (br < buf.size() / 2) break;
+            }
+        }
+        while (!hits.empty() && now - hits.front().tick > 30000) hits.pop_front();
+        if (!alarmed && (!lastAlarm || now - lastAlarm > 60000)) {
+            std::set<uint64_t> files; std::map<std::wstring, size_t> exts; size_t renames = 0;
+            for (auto& h : hits) { files.insert(h.frn); if (!h.ext.empty()) { ++exts[h.ext]; ++renames; } }
+            if ((int)files.size() >= thr) {
+                if (!attackStart) attackStart = nowFt() - 300000000ull;      // 30 s back
+                double sum = 0; int n = 0; size_t step = std::max<size_t>(1, hits.size() / 8);
+                for (size_t k = 0; k < 8 && k * step < hits.size(); ++k) { const ShieldHit& h = hits[hits.size() - 1 - k * step]; double e = sampleEntropy(vols[h.vol], h.frn); if (e >= 0) { sum += e; ++n; } }
+                double avg = n ? sum / n : 0;
+                size_t topExt = 0; std::wstring ext; for (auto& kv : exts) if (kv.second > topExt) { topExt = kv.second; ext = kv.first; }
+                bool extSign = renames >= (size_t)thr / 2 && topExt * 10 >= renames * 6;
+                wchar_t why[300]; swprintf(why, 300, L"%zu files overwritten / renamed in 30 s, sampled entropy %.2f bits/byte%ls%ls", files.size(), avg,
+                                           extSign ? L", most renamed to " : L"", extSign ? ext.c_str() : L"");
+                if (avg >= 7.2 || extSign) { shieldAlarm(why, io, attackStart); lastAlarm = now; hits.clear(); }
+                else watchLog(std::wstring(L"shield: mass change but low entropy, not an alarm (") + why + L")");
+            } else attackStart = 0;
+        }
+        if ((now / 3000) % 5 == 0) topWriter(io, nm);         // keep the write counters fresh (every ~15 s)
+        else if (hits.size() > (size_t)thr / 4) topWriter(io, nm);
+        if (forSeconds > 0 && (GetTickCount() - start) / 1000 >= (DWORD)forSeconds) break;
+        if (stop && WaitForSingleObject(stop, 3000) == WAIT_OBJECT_0) break;
+        if (!stop) Sleep(3000);
+    }
+    for (auto& v : vols) { if (v.vol != INVALID_HANDLE_VALUE) CloseHandle(v.vol); if (v.root != INVALID_HANDLE_VALUE) CloseHandle(v.root); }
+    watchLog(L"ransomware shield stopped");
+    if (stop) CloseHandle(stop);
+    if (mx) { ReleaseMutex(mx); CloseHandle(mx); }
+    return 0;
+}
+static bool protectStoreAcl(const std::wstring& dir) {
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", SDDL_REVISION_1, &sd, nullptr)) return false;
+    BOOL present = FALSE, def = FALSE; PACL dacl = nullptr; GetSecurityDescriptorDacl(sd, &present, &dacl, &def);
+    DWORD rc = SetNamedSecurityInfoW((LPWSTR)dir.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, dacl, nullptr);
+    LocalFree(sd);
+    return rc == ERROR_SUCCESS;
+}
+static bool shieldRunning() { HANDLE m = OpenMutexW(SYNCHRONIZE, FALSE, L"Global\\SnapKitShield"); if (m) { CloseHandle(m); return true; } return false; }
+static int cmdShield(const std::vector<std::wstring>& a) {
+    std::wstring sub = a.empty() ? L"status" : lower(a[0]);
+    wchar_t sys[MAX_PATH]; GetSystemDirectoryW(sys, MAX_PATH);
+    std::wstring schtasks = L"\"" + std::wstring(sys) + L"\\schtasks.exe\"";
+    if (sub == L"run") return shieldRun(a.size() >= 2 ? _wtoi(a[1].c_str()) : 0);
+    if (sub == L"on") {
+        saveSetting(L"shield", L"on");
+        int n = 0; for (auto& d : allStores()) if (protectStoreAcl(d)) ++n;
+        canaryPlace();
+        if (int rc = createTask(SHIELD_TASK, L"<BootTrigger><Enabled>true</Enabled></BootTrigger>", L"shield run --quiet", true)) return rc;
+        std::string out; runProcess(schtasks + L" /run /tn \"" + std::wstring(SHIELD_TASK) + L"\"", &out);
+        pr(L"Ransomware shield ON (%d store(s) closed to non-admin processes, canary files placed).\n", n);
+        return 0;
+    }
+    if (sub == L"off") {
+        saveSetting(L"shield", L"off");
+        HANDLE stop = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"Global\\SnapKitShieldStop"); if (stop) { SetEvent(stop); CloseHandle(stop); }
+        std::string out; runProcess(schtasks + L" /delete /f /tn \"" + std::wstring(SHIELD_TASK) + L"\"", &out);
+        for (int i = 0; i < 30 && shieldRunning(); ++i) Sleep(200);
+        pr(L"Ransomware shield OFF (stores stay closed to non-admin processes).\n");
+        return 0;
+    }
+    if (sub == L"resume") {
+        DWORD pid = a.size() >= 2 ? (DWORD)_wtoi(a[1].c_str()) : (DWORD)_wtoi(setting(L"shieldpaused", L"0").c_str());
+        if (!pid || !watchSuspend(pid, false)) { epr(L"ERROR: cannot resume process %lu.\n", pid); return 1; }
+        saveSetting(L"shieldpaused", L""); pr(L"Process %lu resumed.\n", pid); return 0;
+    }
+    if (sub == L"pause") { if (a.size() < 2) { epr(L"usage: snapkit shield pause on|off\n"); return 1; } saveSetting(L"shieldpause", lower(a[1]) == L"off" ? L"off" : L"on"); pr(L"shield pause = %ls\n", lower(a[1]) == L"off" ? L"off" : L"on"); return 0; }
+    if (sub == L"threshold") { if (a.size() < 2 || _wtoi(a[1].c_str()) < 10) { epr(L"usage: snapkit shield threshold <files per 30 s, >= 10>\n"); return 1; } saveSetting(L"shieldthreshold", a[1]); pr(L"shield threshold = %ls files / 30 s\n", a[1].c_str()); return 0; }
+    if (sub == L"drives") { std::wstring v; for (size_t i = 1; i < a.size(); ++i) v += (v.empty() ? L"" : L" ") + a[i]; if (v.empty()) v = L"auto"; saveSetting(L"shielddrives", v); pr(L"shield drives = %ls\n", v.c_str()); return 0; }
+    if (sub == L"protect-store") { int n = 0; for (auto& d : allStores()) if (protectStoreAcl(d)) { ++n; pr(L"  %ls: SYSTEM + Administrators only\n", d.c_str()); } pr(L"%d store(s) protected.\n", n); return n ? 0 : 1; }
+    if (sub == L"status") {
+        bool on = lower(setting(L"shield", L"off")) == L"on";
+        std::string out; bool task = runProcess(schtasks + L" /query /tn \"" + std::wstring(SHIELD_TASK) + L"\"", &out) == 0;
+        std::wstring cb = canaryBroken();
+        if (g_opt.tsv) pr(L"%ls\t%d\t%d\t%ls\t%ls\t%ls\n", on ? L"on" : L"off", task ? 1 : 0, shieldRunning() ? 1 : 0, setting(L"shieldthreshold", L"100").c_str(),
+                          setting(L"shieldpause", L"on").c_str(), cb.empty() ? L"ok" : L"touched");
+        else pr(L"Ransomware shield: %ls  (task %ls, %ls)\nThreshold: %ls files / 30 s   Pause offending process: %ls   Drives: %ls\nCanary files: %ls\n",
+                on ? L"ON" : L"OFF", task ? L"installed" : L"not installed", shieldRunning() ? L"running" : L"not running", setting(L"shieldthreshold", L"100").c_str(),
+                setting(L"shieldpause", L"on").c_str(), setting(L"shielddrives", L"auto").c_str(), cb.empty() ? L"all fine" : cb.c_str());
+        return on ? 0 : 1;
+    }
+    epr(L"usage: snapkit shield on|off|status|threshold N|pause on|off|drives <C: D:|auto>|protect-store|resume [pid]|run [seconds]\n");
+    return 1;
+}
+#else
+static int cmdShield(const std::vector<std::wstring>&) { return 1; }
+#endif
+
+// ---------------------------------------------------------------- 0.5c feature 9: Telegram alerts + PIN commands
+// The user makes their OWN bot with @BotFather and enters the bot token + their chat id (Settings, or
+// "snapkit telegram set --chat <id> [--pin <PIN>]" with the token in SK_TG_TOKEN or typed). Token, chat id and the
+// PIN hash are stored DPAPI-encrypted (machine scope) in %ProgramData%\SnapKit\telegram.dat - never in plain text.
+// Alerts sent: snapshot failed, low store space, disk health, weekly verify damage, ransomware shield (every alert
+// that goes to alerts.log). Commands (only from the configured chat, each needs the PIN): /status <PIN>,
+// /snapshot <PIN>. 5 wrong PINs lock the commands for 15 minutes. Listener: boot task "SnapKit Telegram"
+// ("telegram listen", long-poll getUpdates, idle priority). HTTPS via WinHTTP (Windows 7+), no third-party code.
+// The API address can be changed for tests (telegram api http://127.0.0.1:port - a local mock server on CI).
+#if SKF_TELEGRAM
+static const wchar_t* TG_TASK = L"SnapKit Telegram";
+struct TgCfg { std::string token, chat, pinSalt, pinHash; };
+static std::wstring tgPath() { return pdDir() + L"\\telegram.dat"; }
+static bool tgLoad(TgCfg& c) {
+    std::vector<uint8_t> enc, plain;
+    if (!readBytes(tgPath(), enc) || !skc::dpapiUnprotect(enc, plain)) return false;
+    std::string s(plain.begin(), plain.end()); std::vector<std::string> f; size_t st = 0;
+    while (true) { size_t e = s.find('\n', st); if (e == std::string::npos) { f.push_back(s.substr(st)); break; } f.push_back(s.substr(st, e - st)); st = e + 1; }
+    if (f.size() < 4 || f[0].empty()) return false;
+    c.token = f[0]; c.chat = f[1]; c.pinSalt = f[2]; c.pinHash = f[3];
+    SecureZeroMemory(plain.data(), plain.size());
+    return true;
+}
+static bool tgSave(const TgCfg& c) {
+    std::string s = c.token + "\n" + c.chat + "\n" + c.pinSalt + "\n" + c.pinHash;
+    std::vector<uint8_t> plain(s.begin(), s.end()), enc;
+    bool ok = skc::dpapiProtect(plain, enc) && (CreateDirectoryW(pdDir().c_str(), nullptr), writeBytes(tgPath(), enc.data(), enc.size()));
+    SecureZeroMemory(plain.data(), plain.size()); SecureZeroMemory(&s[0], s.size());
+    return ok;
+}
+static std::string pinHashOf(const std::string& pin, const std::string& saltHex) {
+    uint8_t salt[16] = {0}; for (size_t i = 0; i < 16 && i * 2 + 1 < saltHex.size(); ++i) salt[i] = (uint8_t)strtoul(saltHex.substr(i * 2, 2).c_str(), nullptr, 16);
+    uint8_t k[32]; skc::pbkdf2(pin.data(), pin.size(), salt, 16, 20000, k, 32);
+    return hexOf(k, 32);
+}
+static std::string jsonEsc(const std::string& s) {
+    std::string r; for (unsigned char c : s) { if (c == '"' || c == '\\') { r += '\\'; r += (char)c; } else if (c == '\n') r += "\\n"; else if (c == '\r') {} else if (c < 0x20) r += ' '; else r += (char)c; }
+    return r;
+}
+// one HTTP(S) request with WinHTTP; returns status code (0 = no connection)
+static int tgHttp(const std::wstring& url, const std::string& body, std::string& resp) {
+    resp.clear();
+    URL_COMPONENTS uc{}; uc.dwStructSize = sizeof(uc);
+    wchar_t host[256] = {0}, path[2048] = {0}; uc.lpszHostName = host; uc.dwHostNameLength = 255; uc.lpszUrlPath = path; uc.dwUrlPathLength = 2047;
+    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) return 0;
+    HINTERNET s = WinHttpOpen(L"SnapKit/0.5c (Anis Ansari)", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!s) return 0;
+    WinHttpSetTimeouts(s, 10000, 10000, 15000, 40000);
+    int code = 0;
+    if (HINTERNET c = WinHttpConnect(s, host, uc.nPort, 0)) {
+        DWORD fl = uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0;
+        if (HINTERNET r = WinHttpOpenRequest(c, body.empty() ? L"GET" : L"POST", path, nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, fl)) {
+            const wchar_t* hdr = L"Content-Type: application/json\r\n";
+            if (WinHttpSendRequest(r, body.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : hdr, body.empty() ? 0 : (DWORD)-1L, (LPVOID)body.data(), (DWORD)body.size(), (DWORD)body.size(), 0) &&
+                WinHttpReceiveResponse(r, nullptr)) {
+                DWORD sc = 0, sz = sizeof(sc);
+                WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &sc, &sz, WINHTTP_NO_HEADER_INDEX);
+                code = (int)sc;
+                char b[8192]; DWORD n = 0;
+                while (WinHttpReadData(r, b, sizeof(b), &n) && n) resp.append(b, n);
+            }
+            WinHttpCloseHandle(r);
+        }
+        WinHttpCloseHandle(c);
+    }
+    WinHttpCloseHandle(s);
+    return code;
+}
+static std::wstring tgApi() { std::wstring a = setting(L"telegramapi", L"https://api.telegram.org"); while (!a.empty() && a.back() == L'/') a.pop_back(); return a; }
+static bool tgSendWith(const TgCfg& c, const std::wstring& text) {
+    std::string resp;
+    std::string body = "{\"chat_id\":\"" + jsonEsc(c.chat) + "\",\"text\":\"" + jsonEsc(toUtf8(text)) + "\"}";
+    int code = tgHttp(tgApi() + L"/bot" + fromUtf8(c.token) + L"/sendMessage", body, resp);
+    return code == 200;
+}
+static void tgNotify(const std::wstring& text) {      // called for every alert; silent when Telegram is not set up
+    TgCfg c; if (!tgLoad(c)) return;
+    wchar_t pc[64] = {0}; DWORD n = 64; GetComputerNameW(pc, &n);
+    tgSendWith(c, L"SnapKit on " + std::wstring(pc) + L": " + text);
+}
+// --- tiny JSON helpers for getUpdates (only the fields SnapKit needs)
+static bool jsonNum(const std::string& s, size_t from, const char* key, long long& v, size_t* at = nullptr) {
+    std::string k = std::string("\"") + key + "\""; size_t p = s.find(k, from); if (p == std::string::npos) return false;
+    p = s.find(':', p + k.size()); if (p == std::string::npos) return false; ++p; while (p < s.size() && s[p] == ' ') ++p;
+    v = strtoll(s.c_str() + p, nullptr, 10); if (at) *at = p; return true;
+}
+static bool jsonStr(const std::string& s, size_t from, const char* key, std::string& v) {
+    std::string k = std::string("\"") + key + "\""; size_t p = s.find(k, from); if (p == std::string::npos) return false;
+    p = s.find(':', p + k.size()); if (p == std::string::npos) return false; p = s.find('"', p); if (p == std::string::npos) return false;
+    v.clear();
+    for (++p; p < s.size() && s[p] != '"'; ++p) {
+        if (s[p] == '\\' && p + 1 < s.size()) { ++p; char e = s[p]; if (e == 'n') v += '\n'; else if (e == 'u' && p + 4 < s.size()) { unsigned cp = strtoul(s.substr(p + 1, 4).c_str(), nullptr, 16); p += 4; if (cp < 0x80) v += (char)cp; else v += '?'; } else v += e; }
+        else v += s[p];
+    }
+    return true;
+}
+static std::wstring tgStatusText() {
+    auto imgs = listImages(allStores());
+    std::wstring t = L"SnapKit " + std::wstring(SK_VER) + L" status\n" + std::to_wstring(imgs.size()) + L" snapshot(s)";
+    if (!imgs.empty()) { auto& e = imgs.back(); t += L", newest " + fmtTime(e.h.createdFileTime) + L" (" + e.h.sourceLetter + L" " + e.h.description + L")"; }
+    for (auto& d : allStores()) { ULARGE_INTEGER fr{}, tot{}; if (GetDiskFreeSpaceExW((d + L"\\").c_str(), &fr, &tot, nullptr)) t += L"\nStore " + d + L": " + gb(fr.QuadPart) + L" free"; }
+    t += L"\nShield: " + setting(L"shield", L"off") + L", install watcher: " + setting(L"watch", L"off");
+    return t;
+}
+static int tgHandle(TgCfg& c, const std::string& chat, const std::string& text) {
+    if (chat != c.chat) return 0;                                         // other chats are ignored silently
+    std::string cmd = text, pin; size_t sp = text.find(' ');
+    if (sp != std::string::npos) { cmd = text.substr(0, sp); pin = text.substr(sp + 1); while (!pin.empty() && pin.back() == ' ') pin.pop_back(); }
+    size_t at = cmd.find('@'); if (at != std::string::npos) cmd = cmd.substr(0, at);
+    if (cmd != "/status" && cmd != "/snapshot") { tgSendWith(c, L"SnapKit commands: /status <PIN>, /snapshot <PIN>"); return 0; }
+    uint64_t lockUntil = _wcstoui64(setting(L"tglock", L"0").c_str(), nullptr, 10);
+    if (lockUntil && nowFt() < lockUntil) { tgSendWith(c, L"Too many wrong PINs - commands are locked for 15 minutes."); return 0; }
+    if (c.pinHash.empty() || pin.empty() || pinHashOf(pin, c.pinSalt) != c.pinHash) {
+        int bad = _wtoi(setting(L"tgbad", L"0").c_str()) + 1;
+        if (bad >= 5) { saveSetting(L"tglock", std::to_wstring(nowFt() + 15ull * 60 * 10000000ull)); saveSetting(L"tgbad", L"0"); }
+        else saveSetting(L"tgbad", std::to_wstring(bad));
+        tgSendWith(c, c.pinHash.empty() ? L"No PIN is set on the PC - commands are off." : L"Wrong PIN.");
+        auditWrite(L"telegram", L"fail(pin)", fromUtf8(cmd));
+        return 0;
+    }
+    saveSetting(L"tgbad", L"0");
+    if (cmd == "/status") { tgSendWith(c, tgStatusText()); auditWrite(L"telegram", L"ok", L"/status"); return 1; }
+    wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring line = L"\"" + std::wstring(exe) + L"\" create auto --tag manual --background --desc \"Telegram\"";
+    std::wstring st = setting(L"telegramstore", L""); if (!st.empty()) line += L" --store \"" + st + L"\"";
+    std::wstring dr = setting(L"telegramdrives", L""); if (!dr.empty()) { line = L"\"" + std::wstring(exe) + L"\" create " + dr + L" --tag manual --background --desc \"Telegram\"" + (st.empty() ? L"" : L" --store \"" + st + L"\""); }
+    tgSendWith(c, L"Snapshot started.");
+    auditWrite(L"telegram", L"ok", L"/snapshot");
+    int rc = runProcess(line);
+    tgSendWith(c, rc == 0 ? L"Snapshot finished OK." : L"Snapshot FAILED (code " + std::to_wstring(rc) + L").");
+    return 1;
+}
+static int tgListen(int forSeconds) {
+    HANDLE mx = CreateMutexW(adminSa(), TRUE, L"Global\\SnapKitTelegram");
+    if (mx && GetLastError() == ERROR_ALREADY_EXISTS) { pr(L"The Telegram listener is already running.\n"); CloseHandle(mx); return 0; }
+    SetPriorityClass(GetCurrentProcess(), IDLE_PRIORITY_CLASS);
+    DWORD start = GetTickCount(); int handled = 0;
+    while (!(forSeconds > 0 && (GetTickCount() - start) / 1000 >= (DWORD)forSeconds)) {
+        TgCfg c; if (!tgLoad(c)) { Sleep(30000); continue; }
+        long long off = _wtoi64(setting(L"tgoffset", L"0").c_str());
+        int to = forSeconds > 0 ? 2 : 25;
+        std::string resp;
+        int code = tgHttp(tgApi() + L"/bot" + fromUtf8(c.token) + L"/getUpdates?timeout=" + std::to_wstring(to) + L"&offset=" + std::to_wstring(off), "", resp);
+        if (code != 200) { Sleep(forSeconds > 0 ? 1000 : 30000); continue; }
+        size_t p = 0; long long uid;
+        while (jsonNum(resp, p, "update_id", uid, &p)) {
+            size_t next = resp.find("\"update_id\"", p);
+            std::string seg = resp.substr(p, next == std::string::npos ? std::string::npos : next - p);
+            long long chat = 0; std::string text;
+            size_t cp = seg.find("\"chat\"");
+            if (cp != std::string::npos && jsonNum(seg, cp, "id", chat) && jsonStr(seg, 0, "text", text)) handled += tgHandle(c, std::to_string(chat), text);
+            saveSetting(L"tgoffset", std::to_wstring(uid + 1));
+            if (next == std::string::npos) break;
+            p = next;
+        }
+        if (forSeconds > 0) Sleep(500);
+    }
+    if (mx) { ReleaseMutex(mx); CloseHandle(mx); }
+    pr(L"Telegram listener: %d command(s) handled.\n", handled);
+    return 0;
+}
+static int cmdTelegram(const std::vector<std::wstring>& a) {
+    std::wstring sub = a.empty() ? L"status" : lower(a[0]);
+    wchar_t sys[MAX_PATH]; GetSystemDirectoryW(sys, MAX_PATH);
+    std::wstring schtasks = L"\"" + std::wstring(sys) + L"\\schtasks.exe\"";
+    if (sub == L"set") {
+        std::wstring tok;
+        if (!envPassword(L"SK_TG_TOKEN", tok) && !(stdinIsConsole() && readHidden(L"Bot token: ", tok))) { epr(L"ERROR: give the bot token in SK_TG_TOKEN (or type it).\n"); return 1; }
+        if (g_opt.chat.empty()) { epr(L"ERROR: --chat <chat id> is needed.\n"); return 1; }
+        std::string t = toUtf8(tok);
+        if (t.find(':') == std::string::npos || t.size() < 20) { epr(L"ERROR: that does not look like a bot token (it is like 123456789:AA...).\n"); return 1; }
+        TgCfg c; c.token = t; c.chat = toUtf8(g_opt.chat);
+        std::wstring pin; if (envPassword(L"SK_TG_PIN", pin) || !g_opt.pin.empty()) {
+            if (pin.empty()) pin = g_opt.pin;
+            if (pin.size() < 4) { epr(L"ERROR: the PIN needs at least 4 characters.\n"); return 1; }
+            uint8_t salt[16]; skc::randomBytes(salt, 16); c.pinSalt = hexOf(salt, 16); c.pinHash = pinHashOf(toUtf8(pin), c.pinSalt);
+        }
+        if (!tgSave(c)) { epr(L"ERROR: cannot save the Telegram settings.\n"); return 1; }
+        pr(L"Telegram set up (token + chat id stored encrypted with Windows DPAPI)%ls.\n", c.pinHash.empty() ? L"; no PIN, so commands are off" : L", PIN set");
+        return 0;
+    }
+    if (sub == L"clear") { DeleteFileW(tgPath().c_str()); pr(L"Telegram settings removed.\n"); return 0; }
+    if (sub == L"api") { saveSetting(L"telegramapi", a.size() >= 2 ? a[1] : L""); pr(L"Telegram API = %ls\n", tgApi().c_str()); return 0; }
+    if (sub == L"test" || sub == L"send") {
+        TgCfg c; if (!tgLoad(c)) { epr(L"ERROR: Telegram is not set up ('snapkit telegram set').\n"); return 1; }
+        std::wstring t = sub == L"test" ? L"SnapKit test message - " + std::wstring(SK_CREDIT) : (a.size() >= 2 ? a[1] : L"");
+        wchar_t pc[64] = {0}; DWORD n = 64; GetComputerNameW(pc, &n);
+        bool ok = tgSendWith(c, L"SnapKit on " + std::wstring(pc) + L": " + t);
+        pr(ok ? L"Message sent.\n" : L"Sending failed (check the token, the chat id and the internet connection).\n");
+        return ok ? 0 : 5;
+    }
+    if (sub == L"listen") return tgListen(a.size() >= 2 ? _wtoi(a[1].c_str()) : 0);
+    if (sub == L"on") {
+        TgCfg c; if (!tgLoad(c)) { epr(L"ERROR: set up Telegram first ('snapkit telegram set').\n"); return 1; }
+        if (int rc = createTask(TG_TASK, L"<BootTrigger><Enabled>true</Enabled></BootTrigger>", L"telegram listen --quiet", true)) return rc;
+        std::string out; runProcess(schtasks + L" /run /tn \"" + std::wstring(TG_TASK) + L"\"", &out);
+        saveSetting(L"telegramcmd", L"on"); pr(L"Telegram commands ON (/status, /snapshot with PIN).\n"); return 0;
+    }
+    if (sub == L"off") { std::string out; runProcess(schtasks + L" /delete /f /tn \"" + std::wstring(TG_TASK) + L"\"", &out); saveSetting(L"telegramcmd", L"off"); pr(L"Telegram commands OFF (alerts still sent while set up).\n"); return 0; }
+    if (sub == L"status") {
+        TgCfg c; bool set = tgLoad(c);
+        std::string masked = set ? c.token.substr(0, c.token.find(':')) + ":***" : "";
+        if (g_opt.tsv) pr(L"%ls\t%ls\t%ls\t%ls\n", set ? L"set" : L"not set", set ? fromUtf8(c.chat).c_str() : L"", set && !c.pinHash.empty() ? L"pin" : L"nopin", setting(L"telegramcmd", L"off").c_str());
+        else pr(L"Telegram: %ls\n%ls%ls%ls", set ? L"SET UP" : L"not set up", set ? (L"Bot: " + fromUtf8(masked) + L"   Chat: " + fromUtf8(c.chat) + L"\n").c_str() : L"",
+                set ? (std::wstring(L"PIN: ") + (c.pinHash.empty() ? L"not set (commands off)" : L"set") + L"\n").c_str() : L"",
+                (L"Commands listener: " + setting(L"telegramcmd", L"off") + L"\n").c_str());
+        return set ? 0 : 1;
+    }
+    epr(L"usage: snapkit telegram set --chat <id> [--pin <PIN>] (token in SK_TG_TOKEN) | test | send \"text\" | on | off | status | clear | listen [s]\n");
+    return 1;
+}
+#else
+static void tgNotify(const std::wstring&) {}
+static int cmdTelegram(const std::vector<std::wstring>&) { return 1; }
+#endif
+
+// ---------------------------------------------------------------- 0.5c feature 10: one-page health report PDF (EN + AR)
+// snapkit report <file.pdf> [--lang en|ar]
+// Disk health (SMART / NVMe), snapshots + stores, restore history and the latest audit log entries with the chain
+// check, and which protections are on - on ONE A4 page. The PDF is written by SnapKit's own writer (sk_pdf.cpp, no
+// library) with Windows' own Arial / Tahoma / Segoe UI embedded, so Arabic is shaped and right-to-left.
+#if SKF_REPORT
+struct RpLabels { const char *title, *pc, *made, *disks, *disk, *model, *health, *temp, *hours, *snaps, *count, *date, *drive, *size, *type, *label,
+                  *stores, *freeTxt, *restores, *noneTxt, *audit, *chainOk, *chainBad, *protect, *on, *off, *watch, *shield, *bootkey, *rescue, *tg, *locked; };
+static const RpLabels RP_EN = { "SnapKit Health Report", "PC", "Made", "Disk health", "Disk", "Model", "Health", "Temp", "Hours", "Snapshots", "snapshot(s), total",
+    "Date", "Drive", "Size", "Type", "Label", "Stores", "free of", "Restore history", "none", "Audit log (latest)", "chain intact", "CHAIN BROKEN - log was changed",
+    "Protection", "on", "off", "Pre-install snapshot", "Ransomware shield", "Boot hotkey", "Boot-fail rescue", "Telegram alerts", "locked" };
+static const RpLabels RP_AR = { "\xd8\xaa\xd9\x82\xd8\xb1\xd9\x8a\xd8\xb1 \xd8\xb5\xd8\xad\xd8\xa9 SnapKit",
+    "\xd8\xa7\xd9\x84\xd8\xac\xd9\x87\xd8\xa7\xd8\xb2",
+    "\xd8\xa3\xd9\x8f\xd9\x86\xd8\xb4\xd8\xa6 \xd9\x81\xd9\x8a",
+    "\xd8\xb5\xd8\xad\xd8\xa9 \xd8\xa7\xd9\x84\xd8\xa3\xd9\x82\xd8\xb1\xd8\xa7\xd8\xb5",
+    "\xd8\xa7\xd9\x84\xd9\x82\xd8\xb1\xd8\xb5",
+    "\xd8\xa7\xd9\x84\xd8\xb7\xd8\xb1\xd8\xa7\xd8\xb2",
+    "\xd8\xa7\xd9\x84\xd8\xad\xd8\xa7\xd9\x84\xd8\xa9",
+    "\xd8\xa7\xd9\x84\xd8\xad\xd8\xb1\xd8\xa7\xd8\xb1\xd8\xa9",
+    "\xd8\xa7\xd9\x84\xd8\xb3\xd8\xa7\xd8\xb9\xd8\xa7\xd8\xaa",
+    "\xd8\xa7\xd9\x84\xd9\x84\xd9\x82\xd8\xb7\xd8\xa7\xd8\xaa",
+    "\xd9\x84\xd9\x82\xd8\xb7\xd8\xa9\xd8\x8c \xd8\xa7\xd9\x84\xd9\x85\xd8\xac\xd9\x85\xd9\x88\xd8\xb9",
+    "\xd8\xa7\xd9\x84\xd8\xaa\xd8\xa7\xd8\xb1\xd9\x8a\xd8\xae",
+    "\xd8\xa7\xd9\x84\xd9\x82\xd8\xb1\xd8\xb5",
+    "\xd8\xa7\xd9\x84\xd8\xad\xd8\xac\xd9\x85",
+    "\xd8\xa7\xd9\x84\xd9\x86\xd9\x88\xd8\xb9",
+    "\xd8\xa7\xd9\x84\xd8\xaa\xd8\xb3\xd9\x85\xd9\x8a\xd8\xa9",
+    "\xd8\xa7\xd9\x84\xd9\x85\xd8\xae\xd8\xa7\xd8\xb2\xd9\x86",
+    "\xd9\x85\xd8\xaa\xd8\xa7\xd8\xad \xd9\x85\xd9\x86",
+    "\xd8\xb3\xd8\xac\xd9\x84 \xd8\xa7\xd9\x84\xd8\xa7\xd8\xb3\xd8\xaa\xd8\xb9\xd8\xa7\xd8\xaf\xd8\xa9",
+    "\xd9\x84\xd8\xa7 \xd9\x8a\xd9\x88\xd8\xac\xd8\xaf",
+    "\xd8\xb3\xd8\xac\xd9\x84 \xd8\xa7\xd9\x84\xd8\xaa\xd8\xaf\xd9\x82\xd9\x8a\xd9\x82 (\xd8\xa7\xd9\x84\xd8\xa3\xd8\xad\xd8\xaf\xd8\xab)",
+    "\xd8\xa7\xd9\x84\xd8\xb3\xd9\x84\xd8\xb3\xd9\x84\xd8\xa9 \xd8\xb3\xd9\x84\xd9\x8a\xd9\x85\xd8\xa9",
+    "\xd8\xa7\xd9\x84\xd8\xb3\xd9\x84\xd8\xb3\xd9\x84\xd8\xa9 \xd9\x85\xd9\x83\xd8\xb3\xd9\x88\xd8\xb1\xd8\xa9 - \xd8\xaa\xd9\x85 \xd8\xaa\xd8\xba\xd9\x8a\xd9\x8a\xd8\xb1 \xd8\xa7\xd9\x84\xd8\xb3\xd8\xac\xd9\x84",
+    "\xd8\xa7\xd9\x84\xd8\xad\xd9\x85\xd8\xa7\xd9\x8a\xd8\xa9",
+    "\xd9\x85\xd9\x81\xd8\xb9\xd9\x91\xd9\x84",
+    "\xd9\x85\xd8\xaa\xd9\x88\xd9\x82\xd9\x81",
+    "\xd9\x84\xd9\x82\xd8\xb7\xd8\xa9 \xd9\x82\xd8\xa8\xd9\x84 \xd8\xa7\xd9\x84\xd8\xaa\xd8\xab\xd8\xa8\xd9\x8a\xd8\xaa",
+    "\xd8\xaf\xd8\xb1\xd8\xb9 \xd8\xa8\xd8\xb1\xd8\xa7\xd9\x85\xd8\xac \xd8\xa7\xd9\x84\xd9\x81\xd8\xaf\xd9\x8a\xd8\xa9",
+    "\xd9\x85\xd9\x81\xd8\xaa\xd8\xa7\xd8\xad \xd8\xa7\xd9\x84\xd8\xa5\xd9\x82\xd9\x84\xd8\xa7\xd8\xb9",
+    "\xd8\xa7\xd9\x84\xd8\xa5\xd9\x86\xd9\x82\xd8\xa7\xd8\xb0 \xd8\xb9\xd9\x86\xd8\xaf \xd9\x81\xd8\xb4\xd9\x84 \xd8\xa7\xd9\x84\xd8\xa5\xd9\x82\xd9\x84\xd8\xa7\xd8\xb9",
+    "\xd8\xaa\xd9\x86\xd8\xa8\xd9\x8a\xd9\x87\xd8\xa7\xd8\xaa \xd8\xaa\xd9\x8a\xd9\x84\xd9\x8a\xd8\xac\xd8\xb1\xd8\xa7\xd9\x85",
+    "\xd9\x85\xd9\x82\xd9\x81\xd9\x84\xd8\xa9" };
+static bool loadReportFont(skpdf::Font& f, std::wstring& which) {
+    wchar_t win[MAX_PATH] = {0}; GetWindowsDirectoryW(win, MAX_PATH);
+    for (const wchar_t* n : {L"arial.ttf", L"tahoma.ttf", L"segoeui.ttf", L"times.ttf"}) {
+        std::vector<uint8_t> b;
+        if (readBytes(std::wstring(win) + L"\\Fonts\\" + n, b, 64u << 20) && f.load(b) && f.glyph(0xFEB3) && f.glyph(0x627)) { which = n; return true; }
+    }
+    return false;
+}
+static std::vector<std::vector<std::wstring>> tsvOf(const std::wstring& args) {
+    wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::string o; runProcess(L"\"" + std::wstring(exe) + L"\" " + args, &o);
+    std::vector<std::vector<std::wstring>> rows; std::wstring w = fromUtf8(o), cur;
+    for (wchar_t c : w + L"\n") {
+        if (c == L'\n') { if (!cur.empty() && cur.back() == L'\r') cur.pop_back(); if (cur.find(L'\t') != std::wstring::npos) { std::vector<std::wstring> f; std::wstring x; for (wchar_t d : cur + L"\t") { if (d == L'\t') { f.push_back(x); x.clear(); } else x += d; } rows.push_back(f); } cur.clear(); }
+        else cur += c;
+    }
+    return rows;
+}
+static int cmdReport(const std::vector<std::wstring>& a) {
+    if (a.empty()) { epr(L"usage: snapkit report <file.pdf> [--lang en|ar]\n"); return 1; }
+    bool ar = lower(g_opt.lang) == L"ar";
+    const RpLabels& L = ar ? RP_AR : RP_EN;
+    skpdf::Font font; std::wstring fontName;
+    bool haveFont = loadReportFont(font, fontName);
+    if (ar && !haveFont) { epr(L"ERROR: no Windows font with Arabic letters found (arial / tahoma / segoeui) - use --lang en.\n"); return 1; }
+    skpdf::Doc d(haveFont ? &font : nullptr);
+    const double X0 = 40, X1 = 555; double y = 800;
+    auto put = [&](double x, double yy, double sz, const std::string& t, bool bold = false) {     // mirrored for Arabic
+        if (ar) d.text(X1 - (x - X0), yy, sz, t, 1, bold); else d.text(x, yy, sz, t, 0, bold);
+    };
+    auto fit = [&](std::string t, double maxW, double sz) { while (t.size() > 3 && d.width(t, sz) > maxW) { t.pop_back(); while (!t.empty() && ((unsigned char)t.back() & 0xC0) == 0x80) t.pop_back(); } return t; };
+    auto u8 = [](const std::wstring& w) { return toUtf8(w); };
+    auto heading = [&](const char* t) { y -= 8; d.box(X0 - 6, y - 4, X1 - X0 + 12, 17, 0.88); put(X0, y, 11.5, t, true); y -= 17; };
+    wchar_t pc[64] = {0}; DWORD n = 64; GetComputerNameW(pc, &n);
+    SYSTEMTIME st; GetLocalTime(&st); wchar_t now[40]; swprintf(now, 40, L"%04u-%02u-%02u %02u:%02u", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+    // header
+    d.box(X0 - 6, y - 8, X1 - X0 + 12, 30, 0.80);
+    put(X0, y, 17, L.title, true);
+    if (ar) d.text(X0, y + 2, 9, "SnapKit " + u8(SK_VER)); else d.text(X1, y + 2, 9, "SnapKit " + u8(SK_VER), 1);
+    y -= 24;
+    put(X0, y, 9, std::string(L.pc) + ": " + u8(pc) + "    " + L.made + ": " + u8(now)); y -= 12;
+    put(X0, y, 9, "Developed by Anis Ansari - anis.ansari1991@gmail.com"); y -= 6;
+    // disk health
+    heading(L.disks);
+    double c1 = X0, c2 = X0 + 40, c3 = X0 + 230, c4 = X0 + 300, c5 = X0 + 350, c6 = X0 + 410;
+    put(c1, y, 8.5, L.disk, true); put(c2, y, 8.5, L.model, true); put(c3, y, 8.5, L.health, true); put(c4, y, 8.5, L.temp, true); put(c5, y, 8.5, L.hours, true); y -= 11;
+    auto hrows = tsvOf(L"health --tsv"); int shown = 0;
+    for (auto& f : hrows) {
+        if (f.size() < 7 || shown >= 4) continue;
+        ++shown;
+        put(c1, y, 8.5, u8(f[0])); put(c2, y, 8.5, fit(u8(f[3]), 180, 8.5)); put(c3, y, 8.5, u8(f[1]));
+        put(c4, y, 8.5, f[4] == L"-1" ? "-" : u8(f[4]) + " C"); put(c5, y, 8.5, f[5] == L"0" ? "-" : u8(f[5])); put(c6, y, 8, fit(u8(f[6]), X1 - c6, 8)); y -= 11;
+    }
+    if (!shown) { put(c1, y, 8.5, L.noneTxt); y -= 11; }
+    // snapshots
+    heading(L.snaps);
+    auto imgs = listImages(allStores()); uint64_t total = 0; for (auto& e : imgs) total += e.h.storedBytes;
+    put(X0, y, 9, std::to_string(imgs.size()) + " " + L.count + " " + u8(gb(total))); y -= 12;
+    double s1 = X0, s2 = X0 + 95, s3 = X0 + 135, s4 = X0 + 200, s5 = X0 + 250;
+    put(s1, y, 8.5, L.date, true); put(s2, y, 8.5, L.drive, true); put(s3, y, 8.5, L.size, true); put(s4, y, 8.5, L.type, true); put(s5, y, 8.5, L.label, true); y -= 11;
+    size_t from = imgs.size() > 8 ? imgs.size() - 8 : 0;
+    for (size_t i = imgs.size(); i-- > from;) {
+        auto& e = imgs[i];
+        std::string lab = u8(e.h.description); if (e.h.attrFlags & HF_LOCKED) lab += std::string(" [") + L.locked + "]";
+        put(s1, y, 8.5, u8(fmtTime(e.h.createdFileTime))); put(s2, y, 8.5, u8(e.h.sourceLetter)); put(s3, y, 8.5, u8(gb(e.h.storedBytes)));
+        put(s4, y, 8.5, u8(kindOf(e.h)) + (e.h.origin ? " / " + u8(originName(e.h.origin)) : std::string(""))); put(s5, y, 8.5, fit(lab, X1 - s5, 8.5)); y -= 11;
+    }
+    if (imgs.empty()) { put(s1, y, 8.5, L.noneTxt); y -= 11; }
+    y -= 2; put(X0, y, 9, std::string(L.stores) + ":", true); y -= 11;
+    int ns = 0;
+    for (auto& s : allStores()) {
+        if (ns++ >= 3) break;
+        ULARGE_INTEGER fr{}, tot{}; GetDiskFreeSpaceExW((s + L"\\").c_str(), &fr, &tot, nullptr);
+        put(X0 + 10, y, 8.5, fit(u8(s), 300, 8.5) + "   " + u8(gb(fr.QuadPart)) + " " + L.freeTxt + " " + u8(gb(tot.QuadPart))); y -= 11;
+    }
+    // restore history + audit
+    std::vector<std::string> alines; bool haveAudit = false;
+#if SKF_AUDIT
+    haveAudit = readAuditRaw(alines);
+#endif
+    heading(L.restores);
+    int nr = 0;
+    for (size_t i = alines.size(); i-- > 0 && nr < 6;) {
+        auto f = splitTabA(alines[i]); if (f.size() != 9) continue;
+        if (f[4] != "restore" && f[4] != "restore-deleted") continue;
+        ++nr; put(X0, y, 8.5, fit(f[1] + "  " + f[4] + "  " + f[5] + "  " + f[2] + "  " + f[6], X1 - X0, 8.5)); y -= 11;
+    }
+    if (!nr) { put(X0, y, 8.5, L.noneTxt); y -= 11; }
+    heading(L.audit);
+#if SKF_AUDIT
+    if (haveAudit) { auto c = auditVerify(alines); put(X0, y, 8.5, std::to_string(alines.size()) + " - " + (c.problem.empty() ? L.chainOk : L.chainBad), true); y -= 11; }
+#endif
+    int na = 0;
+    for (size_t i = alines.size(); i-- > 0 && na < 8;) {
+        auto f = splitTabA(alines[i]); if (f.size() != 9) continue;
+        ++na; put(X0, y, 8, fit(f[1] + "  " + f[4] + "  " + f[5] + "  " + f[6], X1 - X0, 8)); y -= 10;
+    }
+    if (!na) { put(X0, y, 8.5, L.noneTxt); y -= 11; }
+    // protection
+    heading(L.protect);
+    auto onoff = [&](const std::wstring& key) { return lower(setting(key, L"off")) == L"on" ? L.on : L.off; };
+    std::string tgSet = fileExists(pdDir() + L"\\telegram.dat") ? L.on : L.off;
+    put(X0, y, 9, std::string(L.watch) + ": " + onoff(L"watch") + "     " + L.shield + ": " + onoff(L"shield") + "     " + L.tg + ": " + tgSet); y -= 12;
+    put(X0, y, 9, std::string(L.bootkey) + ": " + (setting(L"bootkey_saved", L"") == L"1" ? L.on : L.off) + "     " + L.rescue + ": " + (setting(L"rescue_saved", L"") == L"1" ? L.on : L.off)); y -= 12;
+    // footer
+    d.line(X0 - 6, 40, X1 + 6, 40, 0.5, 0.5);
+    d.text(X0, 28, 8, "SnapKit " + u8(SK_VER) + " - Developed by Anis Ansari - anis.ansari1991@gmail.com");
+    d.text(X1, 28, 8, haveFont ? "Font: " + u8(fontName) : "Font: Helvetica", 1);
+    std::string pdf = d.save(ar ? RP_AR.title : RP_EN.title, "Anis Ansari");
+    if (!writeBytes(a[0], pdf.data(), pdf.size())) { epr(L"ERROR: cannot write %ls\n", a[0].c_str()); return 1; }
+    pr(L"Health report written: %ls (%ls, 1 page, %ls, %llu KB)\n", a[0].c_str(), ar ? L"Arabic" : L"English", haveFont ? fontName.c_str() : L"Helvetica",
+       (unsigned long long)(pdf.size() / 1024));
+    if (y < 50) epr(L"WARNING: the page is full; some lines may overlap the footer.\n");
+    return 0;
+}
+#else
+static int cmdReport(const std::vector<std::wstring>&) { return 1; }
 #endif
 // built-in crypto self test (CI): SHA-256, PBKDF2 (CNG vs own), AES-GCM (NIST vectors + tamper), ECDSA, base32
 static int cmdSelftest() {
@@ -3673,6 +4936,14 @@ L"  snapkit nas-add \\\\server\\share [--user U] [--pass P] [--default] [--for C
 L"  snapkit health [--notify] [--log]  (SMART / NVMe Disk Health Guard)\n"
 L"  snapkit password set|clear|check|status [--password <current>] [--new <new>]\n"
 L"  snapkit reset-request | reset-apply <code> [--new <password>]\n"
+L"  snapkit boot-key on [--key F11|F12] [--menu N] | off | status      (a key at start opens SnapKit Restore)\n"
+L"  snapkit rescue on | off | status | simulate N      (Windows fails to start twice -> SnapKit Restore opens)\n"
+L"  snapkit report <file.pdf> [--lang en|ar]   (one-page health report: disks, snapshots, restores, audit, protection)\n"
+L"  snapkit telegram set --chat <id> [--pin P] (token: SK_TG_TOKEN) | test | on | off | status | clear   (alerts + /status /snapshot)\n"
+L"  snapkit shield on|off|status|threshold N|pause on|off|drives ..|protect-store|resume [pid]   (ransomware shield)\n"
+L"  snapkit watch on|off|status|gap <min>|drives <C: D:|auto>|store <store|default>   (pre-install / Windows Update snapshot)\n"
+L"  snapkit restore-deleted <#> [path] [--preview] [--tsv] [--changed-to <folder>] [--yes]   (only missing files back, no overwrite)\n"
+L"  snapkit diff <#old> <#new|live> [path] [--tsv|--csv] [--out <file>] [--deep]   (files added / changed / deleted)\n"
 L"  snapkit audit [N] [--tsv] | verify | export <file> [--csv]   (who / when / what; tamper-evident hash chain)\n"
 L"  snapkit store-encrypt on|off       snapkit stores | volumes | disks | info <#> | restore-at-boot | selftest | licenses | about\n\n"
 L"Without --store, snapshots are listed from every store on the PC (hidden SNAPSTORE, marked drives, NAS stores).\n"
@@ -3732,6 +5003,18 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--skip-if-unchanged") g_opt.skipUnchanged = true;
         else if (a == L"--quiet") g_opt.quiet = true;
         else if (a == L"--csv") g_opt.csv = true;
+        else if (a == L"--deep") g_opt.deep = true;
+        else if (a == L"--preview") g_opt.preview = true;
+        else if (a == L"--signal" && i + 1 < argc) g_opt.signal = argv[++i];
+        else if (a == L"--entry" && i + 1 < argc) g_opt.entry = argv[++i];
+        else if (a == L"--chat" && i + 1 < argc) g_opt.chat = argv[++i];
+        else if (a == L"--lang" && i + 1 < argc) g_opt.lang = argv[++i];
+        else if (a == L"--pin" && i + 1 < argc) g_opt.pin = argv[++i];
+        else if (a == L"--os" && i + 1 < argc) g_opt.osEntry = argv[++i];
+        else if (a == L"--key" && i + 1 < argc) g_opt.key = argv[++i];
+        else if (a == L"--menu" && i + 1 < argc) g_opt.menuSeconds = _wtoi(argv[++i]);
+        else if (a == L"--changed-to" && i + 1 < argc) g_opt.changedTo = argv[++i];
+        else if (a == L"--out" && i + 1 < argc) g_opt.outFile = argv[++i];
         else if (a == L"--yes") yes = true;
         else if (a == L"--default") isDefault = true;
         else if (a == L"--usb") usb = true;
@@ -3796,6 +5079,14 @@ static int dispatch(const std::wstring& cmd, std::vector<std::wstring>& poss, co
     if (SKF_NAS && cmd == L"nas-list")   return cmdNasList();
     if (SKF_NAS && cmd == L"nas-remove") { if (pos.empty()) { usage(); return 1; } return cmdNasRemove(pos); }
     if (SKF_AUDIT && cmd == L"audit") return cmdAudit(poss);
+    if (SKF_DIFF && cmd == L"diff") return cmdDiff(store, poss);
+    if (SKF_WATCH && cmd == L"watch") return cmdWatch(poss);
+    if (SKF_BOOTKEY && cmd == L"boot-key") return cmdBootKey(poss);
+    if (SKF_RESCUE && cmd == L"rescue") return cmdRescue(poss);
+    if (SKF_SHIELD && cmd == L"shield") return cmdShield(poss);
+    if (SKF_TELEGRAM && cmd == L"telegram") return cmdTelegram(poss);
+    if (SKF_REPORT && cmd == L"report") return cmdReport(poss);
+    if (SKF_RESTDEL && cmd == L"restore-deleted") return cmdRestoreDeleted(store, poss, yes);
     if (SKF_HEALTH && (cmd == L"health" || cmd == L"check")) return cmdHealth();
     if (cmd == L"about" || cmd == L"--version") { pr(L"SnapKit %ls\n%ls\n%ls\n", SK_VER, SK_CREDIT, ZSTD_NOTE); return 0; }
     usage();

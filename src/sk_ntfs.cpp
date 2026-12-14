@@ -147,7 +147,10 @@ bool Volume::parseRecord(uint64_t i, const uint8_t* p) {
         uint32_t type = u32(a), len = u32(a + 4);
         if (type == 0xFFFFFFFF || len < 16 || off + len > used) break;
         bool nonres = a[8] != 0; uint8_t nameLen = a[9];
-        if (type == 0x30 && !nonres) {                          // $FILE_NAME
+        if (type == 0x10 && !nonres && !base) {                 // $STANDARD_INFORMATION: last-write time at +8
+            uint32_t vl = u32(a + 0x10); uint16_t vo = u16(a + 0x14);
+            if (vo + 16u <= len && vl >= 16) recs_[(size_t)i].mtime = u64(a + vo + 8);
+        } else if (type == 0x30 && !nonres) {                          // $FILE_NAME
             uint32_t vl = u32(a + 0x10); uint16_t vo = u16(a + 0x14);
             if (vo + vl <= len && vl >= 0x42) {
                 const uint8_t* v = a + vo;
@@ -175,6 +178,7 @@ bool Volume::info(uint64_t rec, Entry& e) const {
     if (rec >= recs_.size() || !(recs_[(size_t)rec].flags & 1)) return false;
     e.rec = rec; e.dir = (recs_[(size_t)rec].flags & 2) != 0; e.reparse = (recs_[(size_t)rec].flags & 4) != 0;
     e.size = e.dir ? 0 : recs_[(size_t)rec].size;
+    e.mtime = recs_[(size_t)rec].mtime;
     return true;
 }
 

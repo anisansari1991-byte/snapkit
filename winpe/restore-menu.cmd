@@ -25,8 +25,18 @@ if /i "%CH%"=="C" (call :pwgate && (set SK_PASSWORD=& cmd) & goto menu)
 if /i "%CH%"=="D" (snapkit.exe disks & pause & goto menu)
 if /i "%CH%"=="N" (call :pwgate && call rescue.cmd & pause & goto menu)
 if "%CH%"=="" goto menu
+echo.
+echo   Restore mode for snapshot %CH%:
+echo     F  Full restore - whole drive back to the snapshot, FAST (only changed parts are written)  [Enter]
+echo     A  Full restore - write ALL parts of the drive (slower, same result)
+echo     X  back to the menu
+set MODE=
+set /p MODE=Mode: 
+if /i "%MODE%"=="X" goto menu
+set SKX=
+if /i "%MODE%"=="A" set SKX=--full
 call :pwgate || goto menu
-snapkit.exe restore %CH% --target auto
+snapkit.exe restore %CH% --target auto %SKX%
 set SK_PASSWORD=
 echo.
 pause

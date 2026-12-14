@@ -27,6 +27,7 @@ struct Entry {
     bool dir = false;
     bool reparse = false;
     uint64_t size = 0;
+    uint64_t mtime = 0;             // 0.5c: last-write time (FILETIME) from $STANDARD_INFORMATION, 0 = unknown
 };
 
 class Volume {
@@ -46,7 +47,7 @@ public:
     static const uint64_t ROOT = 5;
 private:
     struct Run { uint64_t vcn, len; int64_t lcn; };   // lcn < 0 = sparse
-    struct Rec { uint8_t flags = 0; uint64_t size = 0; };  // flags: 1 in use, 2 dir, 4 reparse, 8 size known
+    struct Rec { uint8_t flags = 0; uint64_t size = 0; uint64_t mtime = 0; };  // flags: 1 in use, 2 dir, 4 reparse, 8 size known
     struct Link { uint64_t parent, rec; std::u16string name; };
     bool readRecord(uint64_t i, std::vector<uint8_t>& buf);
     bool fixup(uint8_t* p) const;

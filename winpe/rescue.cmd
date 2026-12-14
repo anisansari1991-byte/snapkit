@@ -102,7 +102,7 @@ if not exist %WL%:\ (echo New partition not found. & exit /b 4)
 
 rem --- 2. restore ---------------------------------------------------------
 echo [2/4] Restoring %SK_LETTER% onto the new disk ...
-%SK% restore "%SK_FILE%" --target %WL%: --yes || (echo Restore failed. & exit /b 5)
+%SK% restore "%SK_FILE%" --target %WL%: --yes --full || (echo Restore failed. & exit /b 5)
 
 rem --- 3. use the whole disk ---------------------------------------------
 echo [3/4] Growing the drive to the full disk ...
