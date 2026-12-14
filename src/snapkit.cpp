@@ -46,7 +46,7 @@
 #define SKF_INC      1   // incremental snapshots (changed chunks only) + merge on delete
 #define SKF_GFS      1   // smart retention 7 daily / 4 weekly / 12 monthly + prune
 #define SKF_VERIFY   1   // verify-all + log + scheduled tasks (weekly verify)
-#define SKF_BG       0   // background priority, pause on battery
+#define SKF_BG       1   // background priority, pause on battery
 #define SKF_STOREMAP 0   // store per drive (cross-store on 2-disk PCs) + store-plan
 #define SKF_MOVE     0   // store-move + low-space alert
 #define SKF_NAS      0   // network / NAS store
