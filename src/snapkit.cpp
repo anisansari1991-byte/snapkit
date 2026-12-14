@@ -1367,8 +1367,10 @@ static bool onBattery() {
     return GetSystemPowerStatus(&ps) && ps.ACLineStatus == 0;
 }
 static void setBackgroundPriority() {
-    SetPriorityClass(GetCurrentProcess(), IDLE_PRIORITY_CLASS);                  // low CPU priority
-    SetPriorityClass(GetCurrentProcess(), PROCESS_MODE_BACKGROUND_BEGIN);        // + low I/O and memory priority (Vista+)
+    // process background mode would reset the visible priority class to Normal, so: Idle class for the process and
+    // background mode (very low I/O + memory priority, Vista+) for the working thread, which does all reads and writes
+    SetPriorityClass(GetCurrentProcess(), IDLE_PRIORITY_CLASS);
+    SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
 }
 static bool testNow(FILETIME& ft) {                                                // CI hook for GFS tests: SK_TEST_NOW=YYYY-MM-DD HH:MM
     wchar_t b[64] = {0};
