@@ -1,11 +1,13 @@
 // SnapKit - driver-free snapshot / restore tool for Windows 7..11 (x86 + x64) and WinPE.
 // Copyright (c) 2026 Anis Ansari (anis.ansari1991@gmail.com). Developed by Anis Ansari. Written from scratch.
+// The ONLY third-party code is zstd (BSD licence, Copyright (c) Meta Platforms, Inc. and affiliates), vendored
+// unchanged in third_party/zstd and used for compression. LZNT1 (ntdll) is kept only to read 0.4 / 0.5a images.
 //
-// create  : VSS snapshot of an NTFS volume -> compressed image (.ski) on the hidden SNAPSTORE partition
-// restore : writes an image back onto its volume (run from the WinPE restore menu)
-// list / verify / delete / volumes / info
+// create  : VSS snapshot of an NTFS volume -> compressed image (.ski); full or incremental (changed chunks only)
+// restore : writes an image (and its parent chain) back onto its volume (run from the WinPE restore menu)
+// list / verify / delete (merges into children) / prune (GFS) / stores / store-move / NAS / health (SMART) ...
 //
-// No kernel driver. Uses only documented user-mode APIs: VSS, DeviceIoControl, ntdll RtlCompressBuffer (LZNT1).
+// No kernel driver. Uses only documented user-mode APIs: VSS, DeviceIoControl, CNG, DPAPI, Task Scheduler (schtasks).
 
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0601
@@ -13,6 +15,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <winioctl.h>
+#include <winnetwk.h>
+#include <wtsapi32.h>
 #include <objbase.h>
 #include <vss.h>
 #include <vswriter.h>
@@ -22,25 +26,49 @@
 #include <cwchar>
 #include <string>
 #include <vector>
+#include <map>
+#include <set>
+#include <memory>
 #include <algorithm>
 #include <cstdarg>
 #include <functional>
 #include "sk_crypto.h"
 #include "sk_ntfs.h"
+#include "sk_smart.h"
 #include "sk_pubkey.h"
+#include "sk_zstd_license.h"
+#include "../third_party/zstd/lib/zstd.h"
+#include "../third_party/zstd/lib/common/xxhash.h"
+
+// 0.5b is switched on ONE FEATURE AT A TIME; each one gets its CI tests and must be green before the next (rule of 2026-12-14).
+#define SKF_ZSTD     1   // zstd compression, 3 levels, new image format v3 (old LZNT1 images still read)
+#define SKF_EXCLUDE  0   // exclude list: Skip (not saved) and Keep (not rolled back)
+#define SKF_INC      0   // incremental snapshots (changed chunks only) + merge on delete
+#define SKF_GFS      0   // smart retention 7 daily / 4 weekly / 12 monthly + prune
+#define SKF_VERIFY   0   // verify-all + log + scheduled tasks (weekly verify)
+#define SKF_BG       0   // background priority, pause on battery
+#define SKF_STOREMAP 0   // store per drive (cross-store on 2-disk PCs) + store-plan
+#define SKF_MOVE     0   // store-move + low-space alert
+#define SKF_NAS      0   // network / NAS store
+#define SKF_HEALTH   0   // Disk Health Guard (SMART / NVMe)
 
 static const char*    SK_MAGIC   = "SNAPKIT1";
-static const uint32_t SK_VERSION = 1;          // plain image; 2 = encrypted image (0.5a)
-static const uint32_t SK_VERSION_ENC = 2;
+static const uint32_t SK_VERSION = 1;          // plain image (0.4)
+static const uint32_t SK_VERSION_ENC = 2;      // encrypted image (0.5a)
+static const uint32_t SK_VERSION3 = 3;         // 0.5b: zstd + chunk map (+ optional parent = incremental), plain or encrypted
 static const uint32_t CHUNK      = 1u << 20;        // 1 MiB per chunk
 static const wchar_t* STORE_LABEL = L"SNAPSTORE";
 static const wchar_t* STORE_DIR   = L"snapkit";
 static const wchar_t* STORE_MARK  = L"snapkit.store";   // marker file: any volume with <root>\snapkit\snapkit.store is a store
-static const wchar_t* SK_VER      = L"0.5a";
+static const wchar_t* SK_VER      = L"0.5b";
 static const wchar_t* SK_CREDIT   = L"Developed by Anis Ansari  -  anis.ansari1991@gmail.com";
+static const wchar_t* ZSTD_NOTE   = L"Compression: zstd 1.5.7 (BSD licence) - Copyright (c) Meta Platforms, Inc. and affiliates. See 'snapkit licenses'.";
 
-enum : uint32_t { F_COMPRESSED = 1, F_ZERO = 2, F_ENC = 4 };      // record flags
+enum : uint32_t { F_COMPRESSED = 1, F_ZERO = 2, F_ENC = 4, F_ZSTD = 8 };   // record flags (F_COMPRESSED = LZNT1, read only)
 enum : uint32_t { HF_LOCKED = 1, HF_ENCRYPTED = 2 };              // header attrFlags (0.5a)
+enum : uint32_t { MF_PRESENT = 1, MF_ZSTD = 2, MF_ENC = 4 };      // header mapFlags (0.5b)
+enum : uint32_t { ME_USED = 1, ME_ZERO = 2, ME_EXCL = 4 };        // chunk map entry flags (0.5b)
+enum : uint32_t { CA_LZNT1 = 0, CA_ZSTD = 1 };
 
 #pragma pack(push, 1)
 struct SkHeader {                 // 4096 bytes on disk
@@ -72,17 +100,40 @@ struct SkHeader {                 // 4096 bytes on disk
     uint8_t  mkByPw[60];
     uint8_t  rkId[8];             // master key wrapped by the per-PC recovery key (DPAPI-protected on the PC)
     uint8_t  mkByRk[60];
-    uint8_t  pad[4096 - 484 - 228];
+    // ---- 0.5b fields (all zero in 0.4 / 0.5a images)
+    uint32_t compAlg;             // CA_LZNT1 (old) or CA_ZSTD
+    int32_t  compLevel;           // zstd level used
+    uint8_t  snapId[16];          // random id of this snapshot
+    uint8_t  parentId[16];        // all zero = full snapshot; else the snapshot this one is based on (incremental)
+    uint64_t parentTime;          // createdFileTime of the parent (display)
+    uint32_t chainDepth;          // 0 = full, 1 = based on a full, ...
+    uint32_t mapFlags;            // MF_PRESENT | MF_ZSTD | MF_ENC
+    uint64_t mapOffset;           // file offset of the chunk map (after the last record)
+    uint64_t mapStored;           // bytes of the map on disk (incl. the 16-byte GCM tag when encrypted)
+    uint64_t mapRaw;              // decoded size = totalChunks * sizeof(MapEnt)
+    uint64_t usedChunks;          // chunks in use in this snapshot's volume state
+    uint64_t inheritedChunks;     // of those: unchanged since the parent, so read from the parent chain
+    uint64_t excludedChunks;      // chunks zeroed by the exclude list (Skip mode)
+    uint8_t  pad[4096 - 484 - 228 - 104];
 };
 struct SkRecord {
     uint64_t index;
     uint32_t flags;
     uint32_t storedSize;
     uint32_t rawSize;
-    uint32_t crc;                 // CRC32 of raw data
+    uint32_t crc;                 // CRC32 of raw data (0 when encrypted: GCM authenticates instead)
+};
+struct MapEnt {                   // one per chunk of the volume: the content fingerprint used for incremental + verify
+    uint64_t hash;                // XXH64 of the raw chunk
+    uint32_t crc;                 // CRC32 of the raw chunk
+    uint32_t flags;               // ME_USED | ME_ZERO | ME_EXCL
 };
 #pragma pack(pop)
 static_assert(sizeof(SkHeader) == 4096, "header size");
+static_assert(sizeof(MapEnt) == 16, "map entry size");
+static bool knownVersion(uint32_t v) { return v == SK_VERSION || v == SK_VERSION_ENC || v == SK_VERSION3; }
+static bool isZero(const uint8_t* p, size_t n) { for (size_t i = 0; i < n; ++i) if (p[i]) return false; return true; }
+static bool isIncremental(const SkHeader& H) { return H.version == SK_VERSION3 && !isZero(H.parentId, 16); }
 
 // ---------------------------------------------------------------- ntdll helpers
 typedef LONG (NTAPI *PFN_RtlGetCompressionWorkSpaceSize)(USHORT, PULONG, PULONG);
@@ -135,10 +186,16 @@ static void epr(const wchar_t* fmt, ...) {
     buf[8191] = 0; outW(STD_ERROR_HANDLE, buf);
 }
 
-// ---------------------------------------------------------------- global options (0.5a)
+// ---------------------------------------------------------------- global options (0.5a + 0.5b)
 struct Options {
     std::wstring password, newPassword;
     bool havePassword = false, haveNew = false, noRecovery = false, tsv = false, encrypt = false, noEncrypt = false, novss = false;
+    // 0.5b
+    std::wstring level;            // fast | balanced | max (empty = settings)
+    bool full = false, noExclude = false, noKeep = false, background = false, notify = false, logToFile = false;
+    bool dryRun = false, keepOld = false, legacyLznt1 = false, scheduled = false, quiet = false, apply = false, keepMode = false;
+    std::wstring forDrive, user;
+    int threads = -1;
 };
 static Options g_opt;
 static int g_lastErr = 0;          // set to 20 when a snapshot could not be unlocked
@@ -240,13 +297,129 @@ static std::wstring findStoreRoot() {           // returns "\\?\Volume{...}\" of
     return L"";
 }
 static bool fileExists(const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
-// every snapshot store on this PC: the SNAPSTORE partition + every volume (internal HDD, USB HDD, pendrive) marked with store-init
+static std::wstring pdDir();
+static bool readBytes(const std::wstring& path, std::vector<uint8_t>& out, size_t maxLen = 1 << 20);
+static bool writeBytes(const std::wstring& path, const void* p, size_t n);
+
+// ---------------------------------------------------------------- 0.5b: small config files in %ProgramData%\SnapKit (UTF-8)
+static std::wstring trim(std::wstring s) {
+    while (!s.empty() && (s.back() == L' ' || s.back() == L'\t' || s.back() == L'\r' || s.back() == L'\n')) s.pop_back();
+    size_t i = 0; while (i < s.size() && (s[i] == L' ' || s[i] == L'\t')) ++i;
+    return s.substr(i);
+}
+static std::wstring lower(std::wstring s) { for (auto& c : s) c = (wchar_t)towlower(c); return s; }
+static std::vector<std::wstring> readLines(const std::wstring& path) {
+    std::vector<uint8_t> b; std::vector<std::wstring> out;
+    if (!readBytes(path, b, 4u << 20)) return out;
+    std::string s(b.begin(), b.end());
+    if (s.size() >= 3 && (uint8_t)s[0] == 0xEF && (uint8_t)s[1] == 0xBB && (uint8_t)s[2] == 0xBF) s.erase(0, 3);
+    size_t st = 0;
+    while (st < s.size()) {
+        size_t e = s.find('\n', st); if (e == std::string::npos) e = s.size();
+        std::wstring l = trim(fromUtf8(s.substr(st, e - st)));
+        if (!l.empty()) out.push_back(l);
+        st = e + 1;
+    }
+    return out;
+}
+static bool writeLines(const std::wstring& path, const std::vector<std::wstring>& lines) {
+    std::string s;
+    for (auto& l : lines) { s += toUtf8(l); s += "\r\n"; }
+    return writeBytes(path, s.data(), s.size());
+}
+static std::map<std::wstring, std::wstring> loadSettings() {
+    std::map<std::wstring, std::wstring> m;
+    for (auto& l : readLines(pdDir() + L"\\settings.ini")) {
+        if (l[0] == L'#' || l[0] == L';') continue;
+        size_t e = l.find(L'='); if (e == std::wstring::npos) continue;
+        m[lower(trim(l.substr(0, e)))] = trim(l.substr(e + 1));
+    }
+    return m;
+}
+static std::wstring setting(const std::wstring& key, const std::wstring& def) {
+    auto m = loadSettings(); auto it = m.find(key);
+    return it == m.end() || it->second.empty() ? def : it->second;
+}
+static bool saveSetting(const std::wstring& key, const std::wstring& value) {
+    auto m = loadSettings(); m[lower(key)] = value;
+    std::vector<std::wstring> lines{L"# SnapKit settings - Developed by Anis Ansari - anis.ansari1991@gmail.com"};
+    for (auto& kv : m) lines.push_back(kv.first + L"=" + kv.second);
+    CreateDirectoryW(pdDir().c_str(), nullptr);
+    return writeLines(pdDir() + L"\\settings.ini", lines);
+}
+
+// ---------------------------------------------------------------- 0.5b: NAS (SMB share) stores
+// Credentials live only in %ProgramData%\SnapKit\nas.dat, encrypted with DPAPI (local machine scope).
+struct NasEntry { std::wstring unc, user, pass; };
+static bool isUnc(const std::wstring& p) { return p.size() > 2 && p[0] == L'\\' && p[1] == L'\\' && p[2] != L'?' && p[2] != L'.'; }
+static std::wstring shareRoot(const std::wstring& unc) {          // \\server\share\a\b -> \\server\share
+    size_t a = unc.find(L'\\', 2); if (a == std::wstring::npos) return unc;
+    size_t b = unc.find(L'\\', a + 1); return b == std::wstring::npos ? unc : unc.substr(0, b);
+}
+static std::vector<NasEntry> loadNas() {
+    std::vector<NasEntry> out; std::vector<uint8_t> blob, plain;
+    if (!readBytes(pdDir() + L"\\nas.dat", blob) || !skc::dpapiUnprotect(blob, plain)) return out;
+    std::string s(plain.begin(), plain.end()); SecureZeroMemory(plain.data(), plain.size());
+    size_t st = 0;
+    while (st < s.size()) {
+        size_t e = s.find('\n', st); if (e == std::string::npos) e = s.size();
+        std::string l = s.substr(st, e - st); st = e + 1;
+        size_t t1 = l.find('\t'), t2 = t1 == std::string::npos ? t1 : l.find('\t', t1 + 1);
+        if (t2 == std::string::npos) continue;
+        out.push_back({fromUtf8(l.substr(0, t1)), fromUtf8(l.substr(t1 + 1, t2 - t1 - 1)), fromUtf8(l.substr(t2 + 1))});
+    }
+    SecureZeroMemory(&s[0], s.size());
+    return out;
+}
+static bool saveNas(const std::vector<NasEntry>& v) {
+    std::string s;
+    for (auto& e : v) s += toUtf8(e.unc) + "\t" + toUtf8(e.user) + "\t" + toUtf8(e.pass) + "\n";
+    std::vector<uint8_t> plain(s.begin(), s.end()), blob;
+    SecureZeroMemory(&s[0], s.size());
+    bool ok = skc::dpapiProtect(plain, blob);
+    SecureZeroMemory(plain.data(), plain.size());
+    if (!ok) return false;
+    CreateDirectoryW(pdDir().c_str(), nullptr);
+    return writeBytes(pdDir() + L"\\nas.dat", blob.data(), blob.size());
+}
+static DWORD nasConnect(const NasEntry& e) {
+    std::wstring root = shareRoot(e.unc);
+    NETRESOURCEW nr{}; nr.dwType = RESOURCETYPE_DISK; nr.lpRemoteName = &root[0];
+    DWORD rc = WNetAddConnection2W(&nr, e.pass.empty() ? nullptr : e.pass.c_str(), e.user.empty() ? nullptr : e.user.c_str(), CONNECT_TEMPORARY);
+    if (rc == ERROR_SESSION_CREDENTIAL_CONFLICT || rc == ERROR_ALREADY_ASSIGNED) rc = 0;   // already connected in this session
+    return rc;
+}
+static std::map<std::wstring, bool> g_nasState;
+// a UNC path: connect its share once per process with the saved credentials (if any)
+static bool nasReady(const std::wstring& path) {
+    if (!isUnc(path)) return true;
+    std::wstring key = lower(shareRoot(path));
+    auto it = g_nasState.find(key);
+    if (it != g_nasState.end()) return it->second;
+    bool ok = false;
+    for (auto& e : loadNas()) if (lower(shareRoot(e.unc)) == key) { ok = nasConnect(e) == 0; break; }
+    if (!ok) ok = fileExists(shareRoot(path) + L"\\");                // open share / current user's access
+    g_nasState[key] = ok;
+    return ok;
+}
+static std::wstring nasStoreDir(const std::wstring& unc) {
+    std::wstring u = unc; while (!u.empty() && u.back() == L'\\') u.pop_back();
+    if (u.size() >= 8 && _wcsicmp(u.c_str() + u.size() - 8, L"\\snapkit") == 0) return u;
+    return u + L"\\" + STORE_DIR;
+}
+
+// every snapshot store on this PC: the SNAPSTORE partition + every volume (internal HDD, USB HDD, pendrive) marked with
+// store-init + every NAS share added with nas-add that is reachable now
 static std::vector<std::wstring> allStores() {
     std::vector<std::wstring> out;
     for (auto& v : enumVolumes()) {
         if (v.fs.empty()) continue;
         std::wstring d = v.guidPath + STORE_DIR;
         if (_wcsicmp(v.label.c_str(), STORE_LABEL) == 0 || fileExists(d + L"\\" + STORE_MARK)) out.push_back(d);
+    }
+    for (auto& n : loadNas()) {
+        std::wstring d = nasStoreDir(n.unc);
+        if (nasReady(d) && fileExists(d + L"\\" + STORE_MARK)) out.push_back(d);
     }
     return out;
 }
@@ -256,26 +429,50 @@ static std::wstring configPath() {
     return std::wstring(pd) + L"\\SnapKit\\store.txt";
 }
 static std::wstring readDefaultStore() {
-    std::wstring cp = configPath(); if (cp.empty()) return L"";
-    HANDLE h = CreateFileW(cp.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return L"";
-    char buf[1024] = {0}; DWORD n = 0; ReadFile(h, buf, sizeof(buf) - 1, &n, nullptr); CloseHandle(h);
-    std::string a(buf, n); while (!a.empty() && (a.back() == '\r' || a.back() == '\n' || a.back() == ' ')) a.pop_back();
-    std::wstring w(a.begin(), a.end());
-    return w;
+    auto l = readLines(configPath());
+    return l.empty() ? L"" : l[0];
 }
-// store used for writing a new snapshot
-static std::wstring resolveStoreDir(const std::wstring& opt) {
+static bool writeDefaultStore(const std::wstring& dir) {
+    CreateDirectoryW(pdDir().c_str(), nullptr);
+    return writeLines(configPath(), {dir});
+}
+// 0.5b per-drive store map (cross-store on 2-disk PCs): %ProgramData%\SnapKit\stores.map, lines "C:=<store folder>"
+static std::map<std::wstring, std::wstring> loadStoreMap() {
+    std::map<std::wstring, std::wstring> m;
+    for (auto& l : readLines(pdDir() + L"\\stores.map")) {
+        size_t e = l.find(L'='); if (e == std::wstring::npos || e < 1) continue;
+        m[std::wstring(1, (wchar_t)towupper(l[0])) + L":"] = trim(l.substr(e + 1));
+    }
+    return m;
+}
+static bool saveStoreMap(const std::map<std::wstring, std::wstring>& m) {
+    std::vector<std::wstring> lines;
+    for (auto& kv : m) lines.push_back(kv.first + L"=" + kv.second);
+    CreateDirectoryW(pdDir().c_str(), nullptr);
+    if (lines.empty()) { DeleteFileW((pdDir() + L"\\stores.map").c_str()); return true; }
+    return writeLines(pdDir() + L"\\stores.map", lines);
+}
+// store used for writing a new snapshot of drive <letter>
+static std::wstring resolveStoreDir(const std::wstring& opt, const std::wstring& letter = L"") {
     std::wstring root;
     if (opt.empty() || _wcsicmp(opt.c_str(), L"auto") == 0) {
-        std::wstring cfg = readDefaultStore();
-        if (!cfg.empty() && fileExists(cfg)) root = cfg;
-        else {
+        if (!letter.empty()) {
+            auto m = loadStoreMap(); auto it = m.find(normLetter(letter));
+            if (it != m.end() && nasReady(it->second) && fileExists(it->second)) root = it->second;
+        }
+        if (root.empty()) {
+            std::wstring cfg = readDefaultStore();
+            if (!cfg.empty() && nasReady(cfg) && fileExists(cfg)) root = cfg;
+        }
+        if (root.empty()) {
             std::wstring sr = findStoreRoot();
             if (!sr.empty()) root = sr + STORE_DIR;
             else { auto st = allStores(); if (!st.empty()) root = st[0]; }
         }
         if (root.empty()) { epr(L"ERROR: no snapshot store found. Run SnapKitSetup, 'snapkit store-init <X:>', or pass --store <folder>.\n"); ExitProcess(4); }
+    } else if (isUnc(opt)) {
+        root = nasStoreDir(opt);
+        if (!nasReady(root)) { epr(L"ERROR: the network store %ls cannot be reached (add it with 'snapkit nas-add').\n", opt.c_str()); ExitProcess(4); }
     } else {
         root = opt;
         if (root.size() <= 3 && root.size() >= 2 && root[1] == L':') root = normLetter(root) + L"\\" + STORE_DIR;   // "E:" -> E:\snapkit
@@ -295,6 +492,7 @@ static std::vector<std::wstring> readStores(const std::wstring& opt) {
 // volume GUID path ("\\?\Volume{..}\") of any path
 static std::wstring volumeOf(const std::wstring& path) {
     wchar_t vp[MAX_PATH] = {0}, vn[MAX_PATH] = {0};
+    if (isUnc(path)) return L"";
     if (!GetVolumePathNameW(path.c_str(), vp, MAX_PATH)) return L"";
     if (wcsncmp(vp, L"\\\\?\\Volume", 10) == 0) return vp;
     if (!GetVolumeNameForVolumeMountPointW(vp, vn, MAX_PATH)) return L"";
@@ -305,6 +503,8 @@ static std::wstring fsOf(const std::wstring& path) {
     if (v.empty() || !GetVolumeInformationW(v.c_str(), nullptr, 0, nullptr, nullptr, nullptr, fs, 64)) return L"";
     return fs;
 }
+static uint64_t freeBytesOf(const std::wstring& dir) { ULARGE_INTEGER fr{}; return GetDiskFreeSpaceExW(dir.c_str(), &fr, nullptr, nullptr) ? fr.QuadPart : 0ull; }
+static uint64_t totalBytesOf(const std::wstring& dir) { ULARGE_INTEGER fr{}, tot{}; return GetDiskFreeSpaceExW(dir.c_str(), &fr, &tot, nullptr) ? tot.QuadPart : 0ull; }
 
 // ---------------------------------------------------------------- NTFS geometry + bitmap
 static NTFS_VOLUME_DATA_BUFFER ntfsData(HANDLE h) {
@@ -478,13 +678,12 @@ struct SkAuth {
 #pragma pack(pop)
 static_assert(sizeof(SkAuth) == 512, "auth size");
 
-static bool isZero(const uint8_t* p, size_t n) { for (size_t i = 0; i < n; ++i) if (p[i]) return false; return true; }
 static std::wstring pdDir() {
     wchar_t pd[MAX_PATH] = {0};
     if (!GetEnvironmentVariableW(L"ProgramData", pd, MAX_PATH)) return L"";
     return std::wstring(pd) + L"\\SnapKit";
 }
-static bool readBytes(const std::wstring& path, std::vector<uint8_t>& out, size_t maxLen = 1 << 20) {
+static bool readBytes(const std::wstring& path, std::vector<uint8_t>& out, size_t maxLen) {
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
     LARGE_INTEGER sz; GetFileSizeEx(h, &sz);
@@ -698,6 +897,25 @@ static bool unlockImage(const SkHeader& H, uint8_t dk[32], std::wstring& why) {
     if (!ok) why = L"the key block of this snapshot is damaged";
     return ok;
 }
+// ---------------------------------------------------------------- 0.5b compression levels (zstd)
+static int levelValue(const std::wstring& name) {
+    std::wstring n = lower(name);
+    if (n == L"fast") return 1;
+    if (n == L"balanced" || n.empty()) return 7;
+    if (n == L"max") return 19;
+    int v = _wtoi(n.c_str());
+    return (v >= 1 && v <= 22) ? v : 7;
+}
+static std::wstring levelName(int lv) {
+    if (lv <= 1) return L"fast";
+    if (lv >= 19) return L"max";
+    if (lv == 7) return L"balanced";
+    return std::to_wstring(lv);
+}
+static ZSTD_DCtx* g_dctx = nullptr;
+static ZSTD_DCtx* dctx() { if (!g_dctx) g_dctx = ZSTD_createDCtx(); return g_dctx; }
+static uint64_t xxh64(const void* p, size_t n) { return (uint64_t)XXH64(p, n, 0); }
+
 static void chunkNonce(const SkHeader& H, uint64_t idx, uint8_t n[12]) {
     memcpy(n, H.noncePrefix, 4);
     for (int i = 0; i < 8; ++i) n[4 + i] = (uint8_t)(idx >> (8 * i));
@@ -707,6 +925,7 @@ static void chunkAad(const SkRecord& r, uint8_t aad[16]) {
     for (int i = 0; i < 4; ++i) { aad[8 + i] = (uint8_t)(r.flags >> (8 * i)); aad[12 + i] = (uint8_t)(r.rawSize >> (8 * i)); }
 }
 static const uint32_t MAX_STORED_EXTRA = 4096 + 16;
+static const uint64_t MAP_NONCE_INDEX = 0xFFFFFFFFFFFFFFFFull;      // never a chunk index
 // payload = the stored bytes of one record (decrypted in place); raw gets rawSize bytes. nullptr = ok, else the error
 static const wchar_t* decodeChunk(const SkHeader& H, skc::Gcm* gcm, const SkRecord& r, uint8_t* payload, uint8_t* raw) {
     if (r.flags & F_ZERO) { memset(raw, 0, r.rawSize); return nullptr; }
@@ -717,7 +936,10 @@ static const wchar_t* decodeChunk(const SkHeader& H, skc::Gcm* gcm, const SkReco
         uint8_t n[12], aad[16]; chunkNonce(H, r.index, n); chunkAad(r, aad);
         if (!gcm->decrypt(n, aad, 16, payload, len, payload + len)) return L"authentication failed (wrong key or damaged data)";
     }
-    if (r.flags & F_COMPRESSED) {
+    if (r.flags & F_ZSTD) {
+        size_t got = ZSTD_decompressDCtx(dctx(), raw, r.rawSize, payload, len);
+        if (ZSTD_isError(got) || got != r.rawSize) return L"decompress failed (zstd)";
+    } else if (r.flags & F_COMPRESSED) {
         ULONG got = 0;
         if (pDecompress(FMT_LZNT1, raw, r.rawSize, payload, len, &got) < 0 || got != r.rawSize) return L"decompress failed";
     } else {
@@ -728,30 +950,147 @@ static const wchar_t* decodeChunk(const SkHeader& H, skc::Gcm* gcm, const SkReco
     return nullptr;
 }
 
-// random access to the volume inside a snapshot image (for single file / folder restore)
+// ---------------------------------------------------------------- 0.5b image files + parent chains
+struct Img {
+    std::wstring path; SkHeader H{}; HANDLE h = INVALID_HANDLE_VALUE;
+    std::unique_ptr<skc::Gcm> gcm; bool enc = false;
+    std::vector<std::pair<uint64_t, uint64_t>> recs;      // (chunk index, file offset of the record)
+    uint64_t recEnd = sizeof(SkHeader);                    // file offset after the last record
+    void close() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); h = INVALID_HANDLE_VALUE; }
+    ~Img() { close(); }
+};
+static bool openImg(const std::wstring& path, Img& im, std::wstring& err, bool unlock = true, bool scan = true) {
+    im.path = path;
+    im.h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
+    if (im.h == INVALID_HANDLE_VALUE) { err = L"cannot open the snapshot file " + path; return false; }
+    if (!readAll(im.h, &im.H, sizeof(im.H)) || memcmp(im.H.magic, SK_MAGIC, 8) || !knownVersion(im.H.version)) { err = L"not a SnapKit image: " + path; return false; }
+    if (!im.H.complete) { err = L"image is incomplete: " + path; return false; }
+    im.enc = (im.H.attrFlags & HF_ENCRYPTED) != 0;
+    if (im.enc && unlock) {
+        uint8_t dk[32];
+        if (!unlockImage(im.H, dk, err)) { g_lastErr = 20; return false; }
+        im.gcm.reset(new skc::Gcm());
+        bool ok = im.gcm->setKey(dk); SecureZeroMemory(dk, 32);
+        if (!ok) { err = L"AES-GCM key setup failed"; return false; }
+    }
+    if (scan) {
+        uint64_t off = sizeof(SkHeader);
+        LARGE_INTEGER fsz; GetFileSizeEx(im.h, &fsz);
+        im.recs.reserve((size_t)im.H.storedChunks);
+        for (uint64_t i = 0; i < im.H.storedChunks; ++i) {
+            SkRecord r;
+            if (!seekTo(im.h, off) || !readAll(im.h, &r, sizeof(r))) { err = L"truncated image: " + path; return false; }
+            if (r.index >= im.H.totalChunks || r.rawSize > im.H.chunkSize || r.storedSize > im.H.chunkSize + MAX_STORED_EXTRA) { err = L"corrupt record in " + path; return false; }
+            im.recs.push_back({r.index, off});
+            off += sizeof(r) + r.storedSize;
+            if (off > (uint64_t)fsz.QuadPart) { err = L"truncated image: " + path; return false; }
+        }
+        im.recEnd = off;
+    }
+    return true;
+}
+static bool loadMap(Img& im, std::vector<MapEnt>& map, std::wstring& err) {
+    if (!(im.H.mapFlags & MF_PRESENT) || im.H.mapRaw != im.H.totalChunks * sizeof(MapEnt)) { err = L"snapshot has no chunk map"; return false; }
+    std::vector<uint8_t> st((size_t)im.H.mapStored);
+    if (!seekTo(im.h, im.H.mapOffset) || (im.H.mapStored && !readAll(im.h, st.data(), (DWORD)st.size()))) { err = L"cannot read the chunk map"; return false; }
+    if (im.H.mapFlags & MF_ENC) {
+        if (!im.gcm || st.size() < 16) { err = L"chunk map is encrypted but no key"; return false; }
+        uint8_t n[12]; chunkNonce(im.H, MAP_NONCE_INDEX, n);
+        size_t len = st.size() - 16;
+        if (!im.gcm->decrypt(n, im.H.snapId, 16, st.data(), len, st.data() + len)) { err = L"chunk map authentication failed"; return false; }
+        st.resize(len);
+    }
+    map.assign((size_t)im.H.totalChunks, MapEnt{0, 0, 0});
+    if (im.H.mapFlags & MF_ZSTD) {
+        size_t got = ZSTD_decompressDCtx(dctx(), map.data(), (size_t)im.H.mapRaw, st.data(), st.size());
+        if (ZSTD_isError(got) || got != im.H.mapRaw) { err = L"chunk map is damaged"; return false; }
+    } else {
+        if (st.size() != im.H.mapRaw) { err = L"chunk map has a bad size"; return false; }
+        memcpy(map.data(), st.data(), st.size());
+    }
+    return true;
+}
+static bool readRec(Img& im, uint64_t off, SkRecord& r, std::vector<uint8_t>& payload) {
+    if (!seekTo(im.h, off) || !readAll(im.h, &r, sizeof(r))) return false;
+    if (r.storedSize > im.H.chunkSize + MAX_STORED_EXTRA) return false;
+    if (payload.size() < r.storedSize) payload.resize(im.H.chunkSize + MAX_STORED_EXTRA);
+    return (r.flags & F_ZERO) || r.storedSize == 0 || readAll(im.h, payload.data(), r.storedSize);
+}
+static std::wstring dirOf(const std::wstring& p) { size_t i = p.find_last_of(L'\\'); return i == std::wstring::npos ? L"." : p.substr(0, i); }
+static std::wstring nameOf(const std::wstring& p) { size_t i = p.find_last_of(L'\\'); return i == std::wstring::npos ? p : p.substr(i + 1); }
+// find a snapshot by its id: its own store first, then every store
+static std::wstring findImageById(const uint8_t id[16], const std::wstring& preferDir) {
+    std::vector<std::wstring> dirs{preferDir};
+    for (auto& d : allStores()) if (_wcsicmp(d.c_str(), preferDir.c_str()) != 0) dirs.push_back(d);
+    for (auto& d : dirs) for (auto& e : listImages(d))
+        if (e.h.complete && e.h.version == SK_VERSION3 && memcmp(e.h.snapId, id, 16) == 0) return e.path;
+    return L"";
+}
+
+// target image + the parents it needs; for every chunk: which image of the chain holds its data
+struct Chain {
+    std::vector<std::unique_ptr<Img>> imgs;     // [0] = the snapshot, then its parents
+    std::vector<MapEnt> map;                    // chunk map of the snapshot (empty for 0.4 / 0.5a images)
+    std::vector<int16_t> src;                   // per chunk: index into imgs, -1 = not stored (unused chunk)
+    std::vector<uint64_t> off;                  // per chunk: record offset in that image
+    const SkHeader& H() const { return imgs[0]->H; }
+};
+static bool buildChain(const std::wstring& path, Chain& c, std::wstring& err) {
+    c.imgs.clear();
+    c.imgs.emplace_back(new Img());
+    Img& t = *c.imgs[0];
+    if (!openImg(path, t, err)) return false;
+    size_t total = (size_t)t.H.totalChunks;
+    c.src.assign(total, -1); c.off.assign(total, 0);
+    for (auto& r : t.recs) { c.src[(size_t)r.first] = 0; c.off[(size_t)r.first] = r.second; }
+    if (t.H.version != SK_VERSION3) return true;                 // 0.4 / 0.5a image: all its data is in the file
+    if (!loadMap(t, c.map, err)) return false;
+    size_t need = 0;
+    for (size_t i = 0; i < total; ++i) if ((c.map[i].flags & ME_USED) && c.src[i] < 0) ++need;
+    Img* cur = &t;
+    while (need) {
+        if (isZero(cur->H.parentId, 16)) { err = L"the snapshot misses data that should be in it (damaged image)"; return false; }
+        std::wstring pp = findImageById(cur->H.parentId, dirOf(cur->path));
+        if (pp.empty()) {
+            err = L"its parent snapshot (taken " + fmtTime(cur->H.parentTime) + L") is missing - connect the disk that holds it";
+            g_lastErr = 26; return false;
+        }
+        if (c.imgs.size() > 200) { err = L"parent chain is too long or loops"; return false; }
+        c.imgs.emplace_back(new Img());
+        Img& p = *c.imgs.back();
+        if (!openImg(pp, p, err)) return false;
+        if (p.H.chunkSize != t.H.chunkSize || p.H.totalChunks != t.H.totalChunks) { err = L"parent snapshot does not match (different volume size)"; return false; }
+        int16_t k = (int16_t)(c.imgs.size() - 1);
+        for (auto& r : p.recs) {
+            size_t i = (size_t)r.first;
+            if (c.src[i] < 0 && (c.map[i].flags & ME_USED)) { c.src[i] = k; c.off[i] = r.second; --need; }
+        }
+        cur = &p;
+    }
+    return true;
+}
+// decode chunk i of a chain into raw (rawSize bytes); nullptr = ok
+static const wchar_t* chainChunk(Chain& c, size_t i, std::vector<uint8_t>& payload, uint8_t* raw, uint32_t& rawSize) {
+    Img& im = *c.imgs[(size_t)c.src[i]];
+    SkRecord r;
+    if (!readRec(im, c.off[i], r, payload)) return L"cannot read the record";
+    if (r.index != i) return L"record index mismatch";
+    if (const wchar_t* e = decodeChunk(im.H, im.gcm.get(), r, payload.data(), raw)) return e;
+    rawSize = r.rawSize;
+    if (!c.map.empty()) {
+        const MapEnt& m = c.map[i];
+        if (xxh64(raw, r.rawSize) != m.hash || pCrc(0, raw, r.rawSize) != m.crc) return L"content fingerprint mismatch (chain damaged)";
+    }
+    return nullptr;
+}
+
+// random access to the volume inside a snapshot (and its parents) - single file / folder restore
 class ImageReader : public skntfs::Reader {
 public:
-    SkHeader H;
-    ~ImageReader() { if (h_ != INVALID_HANDLE_VALUE) CloseHandle(h_); }
+    SkHeader H{};
     bool open(const std::wstring& path, std::wstring& err) {
-        h_ = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
-        if (h_ == INVALID_HANDLE_VALUE) { err = L"cannot open the snapshot file"; return false; }
-        if (!readAll(h_, &H, sizeof(H)) || memcmp(H.magic, SK_MAGIC, 8) || (H.version != SK_VERSION && H.version != SK_VERSION_ENC)) { err = L"not a SnapKit image"; return false; }
-        if (!H.complete) { err = L"image is incomplete"; return false; }
-        if (H.attrFlags & HF_ENCRYPTED) {
-            uint8_t dk[32];
-            if (!unlockImage(H, dk, err)) { g_lastErr = 20; return false; }
-            gcm_.setKey(dk); SecureZeroMemory(dk, 32); enc_ = true;
-        }
-        pos_.assign((size_t)H.totalChunks, -1);
-        uint64_t off = sizeof(H);
-        for (uint64_t i = 0; i < H.storedChunks; ++i) {
-            SkRecord r;
-            if (!seekTo(h_, off) || !readAll(h_, &r, sizeof(r))) { err = L"truncated image"; return false; }
-            if (r.index >= H.totalChunks || r.rawSize > H.chunkSize || r.storedSize > H.chunkSize + MAX_STORED_EXTRA) { err = L"corrupt record"; return false; }
-            pos_[(size_t)r.index] = (int64_t)off;
-            off += sizeof(r) + r.storedSize;
-        }
+        if (!buildChain(path, c_, err)) return false;
+        H = c_.H();
         payload_.resize(H.chunkSize + MAX_STORED_EXTRA);
         zero_.assign(H.chunkSize, 0);
         return true;
@@ -771,28 +1110,338 @@ public:
 private:
     struct Slot { uint64_t idx = ~0ull, used = 0; std::vector<uint8_t> data; };
     const uint8_t* chunk(uint64_t idx) {
-        if (idx >= pos_.size()) return nullptr;
-        if (pos_[(size_t)idx] < 0) return zero_.data();
+        if (idx >= c_.src.size()) return nullptr;
+        if (c_.src[(size_t)idx] < 0) return zero_.data();
         for (auto& s : cache_) if (s.idx == idx) { s.used = ++tick_; return s.data.data(); }
         Slot* victim = nullptr;
         if (cache_.size() < 16) { cache_.emplace_back(); victim = &cache_.back(); }
         else { victim = &cache_[0]; for (auto& s : cache_) if (s.used < victim->used) victim = &s; }
         victim->data.assign(H.chunkSize, 0);
-        SkRecord r;
-        if (!seekTo(h_, (uint64_t)pos_[(size_t)idx]) || !readAll(h_, &r, sizeof(r))) return nullptr;
-        if (!(r.flags & F_ZERO) && !readAll(h_, payload_.data(), r.storedSize)) return nullptr;
-        if (const wchar_t* e = decodeChunk(H, enc_ ? &gcm_ : nullptr, r, payload_.data(), victim->data.data())) {
+        uint32_t rs = 0;
+        if (const wchar_t* e = chainChunk(c_, (size_t)idx, payload_, victim->data.data(), rs)) {
             epr(L"ERROR: chunk %llu: %ls\n", (unsigned long long)idx, e); victim->idx = ~0ull; return nullptr;
         }
         victim->idx = idx; victim->used = ++tick_;
         return victim->data.data();
     }
-    HANDLE h_ = INVALID_HANDLE_VALUE;
-    skc::Gcm gcm_; bool enc_ = false;
-    std::vector<int64_t> pos_;
+    Chain c_;
     std::vector<Slot> cache_; uint64_t tick_ = 0;
     std::vector<uint8_t> payload_, zero_;
 };
+
+// aligned, cached random access to a raw volume handle (live volume or VSS shadow device) for the NTFS reader
+class VolReader : public skntfs::Reader {
+public:
+    VolReader(HANDLE h, uint32_t sector) : h_(h), sec_(sector ? sector : 512) { buf_.resize(BLK); }
+    bool read(uint64_t off, void* out, size_t len) override {
+        uint8_t* o = (uint8_t*)out;
+        while (len) {
+            uint64_t blk = off / BLK * BLK;
+            if (blk != cur_) {
+                if (!seekTo(h_, blk)) return false;
+                DWORD got = 0, total = 0;
+                while (total < BLK && ReadFile(h_, buf_.data() + total, BLK - total, &got, nullptr) && got) total += got;
+                if (total == 0) return false;
+                if (total < BLK) memset(buf_.data() + total, 0, BLK - total);
+                cur_ = blk;
+            }
+            size_t within = (size_t)(off - blk), take = std::min<size_t>(len, BLK - within);
+            memcpy(o, buf_.data() + within, take);
+            o += take; off += take; len -= take;
+        }
+        return true;
+    }
+private:
+    static const DWORD BLK = 256 * 1024;
+    HANDLE h_; uint32_t sec_; uint64_t cur_ = ~0ull; std::vector<uint8_t> buf_;
+};
+
+// ---------------------------------------------------------------- 0.5b exclude list: Skip and Keep
+// %ProgramData%\SnapKit\exclude.txt (copied into every store for the WinPE restore menu). One rule per line:
+//   skip <path>   the data of these files is not saved (stored as zeros; the files exist but are empty of data after restore)
+//   keep <path>   these files are NOT rolled back on restore: their current version is kept
+// <path> is from the drive root, '*' and '?' work inside a name, an optional "D:" in front limits it to that drive.
+static const wchar_t* DEFAULT_EXCLUDES[] = {
+    L"skip \\pagefile.sys", L"skip \\hiberfil.sys", L"skip \\swapfile.sys",
+    L"skip \\Windows\\Temp", L"skip \\Users\\*\\AppData\\Local\\Temp", L"skip \\$Recycle.Bin",
+    L"skip \\Windows\\SoftwareDistribution\\Download",
+    L"skip \\Users\\*\\AppData\\Local\\Google\\Chrome\\User Data\\*\\Cache",
+    L"skip \\Users\\*\\AppData\\Local\\Google\\Chrome\\User Data\\*\\Code Cache",
+    L"skip \\Users\\*\\AppData\\Local\\Microsoft\\Edge\\User Data\\*\\Cache",
+    L"skip \\Users\\*\\AppData\\Local\\Microsoft\\Edge\\User Data\\*\\Code Cache",
+    L"skip \\Users\\*\\AppData\\Local\\BraveSoftware\\Brave-Browser\\User Data\\*\\Cache",
+    L"skip \\Users\\*\\AppData\\Local\\Opera Software\\*\\Cache",
+    L"skip \\Users\\*\\AppData\\Local\\Mozilla\\Firefox\\Profiles\\*\\cache2",
+    L"skip \\Users\\*\\AppData\\Local\\Microsoft\\Windows\\INetCache",
+    L"skip \\Users\\*\\AppData\\Local\\Microsoft\\Windows\\Temporary Internet Files",
+};
+struct ExclRule { bool keep = false; std::wstring drive, path; std::vector<std::wstring> parts; };
+static std::vector<std::wstring> exclLines(bool* isDefault = nullptr) {
+    if (isDefault) *isDefault = false;
+    std::wstring p = pdDir() + L"\\exclude.txt";
+    if (fileExists(p)) return readLines(p);
+    for (auto& d : allStores()) if (fileExists(d + L"\\exclude.txt")) return readLines(d + L"\\exclude.txt");   // WinPE
+    if (isDefault) *isDefault = true;
+    std::vector<std::wstring> v; for (auto s : DEFAULT_EXCLUDES) v.push_back(s);
+    return v;
+}
+static void saveExclLines(const std::vector<std::wstring>& lines) {
+    std::vector<std::wstring> all{L"# SnapKit exclude list - skip = not saved, keep = not rolled back on restore"};
+    for (auto& l : lines) if (!l.empty() && l[0] != L'#') all.push_back(l);
+    CreateDirectoryW(pdDir().c_str(), nullptr);
+    if (!writeLines(pdDir() + L"\\exclude.txt", all)) die(L"write exclude.txt");
+    for (auto& d : allStores()) writeLines(d + L"\\exclude.txt", all);
+}
+static bool parseRule(const std::wstring& line, ExclRule& r) {
+    std::wstring l = trim(line);
+    if (l.empty() || l[0] == L'#') return false;
+    size_t sp = l.find(L' ');
+    if (sp == std::wstring::npos) return false;
+    std::wstring mode = lower(l.substr(0, sp)), p = trim(l.substr(sp + 1));
+    if (mode != L"skip" && mode != L"keep") return false;
+    if (p.size() >= 2 && p[0] == L'"' && p.back() == L'"') p = p.substr(1, p.size() - 2);
+    r.keep = mode == L"keep";
+    if (p.size() >= 2 && p[1] == L':') { r.drive = normLetter(p); p = p.substr(2); }
+    r.path = p;
+    std::wstring cur;
+    for (wchar_t c : p + L"\\") { if (c == L'\\' || c == L'/') { if (!cur.empty() && cur != L".") r.parts.push_back(cur); cur.clear(); } else cur += c; }
+    return !r.parts.empty();
+}
+static std::vector<ExclRule> exclRules(const std::wstring& letter, bool keep) {
+    std::vector<ExclRule> out;
+    for (auto& l : exclLines()) {
+        ExclRule r;
+        if (parseRule(l, r) && r.keep == keep && (r.drive.empty() || _wcsicmp(r.drive.c_str(), normLetter(letter).c_str()) == 0)) out.push_back(r);
+    }
+    return out;
+}
+// case-insensitive glob with * and ?
+static bool globMatch(const std::u16string& p, const std::u16string& s, size_t i = 0, size_t j = 0) {
+    while (i < p.size()) {
+        if (p[i] == u'*') {
+            while (i < p.size() && p[i] == u'*') ++i;
+            if (i == p.size()) return true;
+            for (size_t k = j; k <= s.size(); ++k) if (globMatch(p, s, i, k)) return true;
+            return false;
+        }
+        if (j >= s.size()) return false;
+        if (p[i] != u'?' && p[i] != s[j]) return false;
+        ++i; ++j;
+    }
+    return j == s.size();
+}
+static bool globMatchW(const std::wstring& p, const std::wstring& s) {
+    return globMatch(skntfs::foldCase(std::u16string(p.begin(), p.end())), skntfs::foldCase(std::u16string(s.begin(), s.end())));
+}
+// Skip rules on a volume (live or snapshot device): every file record they cover
+static void ntfsCollect(skntfs::Volume& v, uint64_t rec, std::set<uint64_t>& files, int depth = 0) {
+    skntfs::Entry e;
+    if (depth > 64 || !v.info(rec, e)) return;
+    if (!e.dir) { files.insert(rec); return; }
+    if (e.reparse) return;                              // never follow junctions
+    for (auto& c : v.children(rec)) ntfsCollect(v, c.rec, files, depth + 1);
+}
+static void ntfsMatch(skntfs::Volume& v, uint64_t rec, const ExclRule& r, size_t k, std::set<uint64_t>& files) {
+    if (k == r.parts.size()) { ntfsCollect(v, rec, files); return; }
+    std::u16string pat = skntfs::foldCase(std::u16string(r.parts[k].begin(), r.parts[k].end()));
+    for (auto& c : v.children(rec)) {
+        if (!globMatch(pat, skntfs::foldCase(c.name))) continue;
+        if (k + 1 == r.parts.size()) ntfsCollect(v, c.rec, files);
+        else if (c.dir && !c.reparse) ntfsMatch(v, c.rec, r, k + 1, files);
+    }
+}
+
+// Keep rules at restore time: copy the current files aside, restore, copy them back
+static bool isDots(const wchar_t* n) { return !wcscmp(n, L".") || !wcscmp(n, L".."); }
+static void liveMatch(const std::wstring& root, const std::wstring& rel, const ExclRule& r, size_t k, std::vector<std::wstring>& out) {
+    WIN32_FIND_DATAW fd;
+    HANDLE f = FindFirstFileW((root + rel + L"\\*").c_str(), &fd);
+    if (f == INVALID_HANDLE_VALUE) return;
+    do {
+        if (isDots(fd.cFileName) || !globMatchW(r.parts[k], fd.cFileName)) continue;
+        std::wstring p = rel + L"\\" + fd.cFileName;
+        if (k + 1 == r.parts.size()) out.push_back(p);
+        else if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) liveMatch(root, p, r, k + 1, out);
+    } while (FindNextFileW(f, &fd));
+    FindClose(f);
+}
+static void treeStat(const std::wstring& p, uint64_t& files, uint64_t& bytes) {
+    DWORD a = GetFileAttributesW(p.c_str());
+    if (a == INVALID_FILE_ATTRIBUTES) return;
+    if (!(a & FILE_ATTRIBUTE_DIRECTORY)) {
+        WIN32_FILE_ATTRIBUTE_DATA d; if (GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &d)) bytes += ((uint64_t)d.nFileSizeHigh << 32) | d.nFileSizeLow;
+        ++files; return;
+    }
+    if (a & FILE_ATTRIBUTE_REPARSE_POINT) return;
+    WIN32_FIND_DATAW fd; HANDLE f = FindFirstFileW((p + L"\\*").c_str(), &fd);
+    if (f == INVALID_HANDLE_VALUE) return;
+    do { if (!isDots(fd.cFileName)) treeStat(p + L"\\" + fd.cFileName, files, bytes); } while (FindNextFileW(f, &fd));
+    FindClose(f);
+}
+static void mkdirs(const std::wstring& path);
+static bool copyTree(const std::wstring& src, const std::wstring& dst, uint64_t& files) {
+    DWORD a = GetFileAttributesW(src.c_str());
+    if (a == INVALID_FILE_ATTRIBUTES) return true;
+    if (!(a & FILE_ATTRIBUTE_DIRECTORY)) {
+        mkdirs(dirOf(dst));
+        DWORD da = GetFileAttributesW(dst.c_str());
+        if (da != INVALID_FILE_ATTRIBUTES && (da & FILE_ATTRIBUTE_READONLY)) SetFileAttributesW(dst.c_str(), da & ~FILE_ATTRIBUTE_READONLY);
+        if (!CopyFileW(src.c_str(), dst.c_str(), FALSE)) { epr(L"WARNING: could not copy %ls (error %lu)\n", src.c_str(), GetLastError()); return false; }
+        ++files; return true;
+    }
+    if (a & FILE_ATTRIBUTE_REPARSE_POINT) return true;
+    mkdirs(dst);
+    bool ok = true;
+    WIN32_FIND_DATAW fd; HANDLE f = FindFirstFileW((src + L"\\*").c_str(), &fd);
+    if (f == INVALID_HANDLE_VALUE) return true;
+    do { if (!isDots(fd.cFileName)) ok = copyTree(src + L"\\" + fd.cFileName, dst + L"\\" + fd.cFileName, files) && ok; } while (FindNextFileW(f, &fd));
+    FindClose(f);
+    return ok;
+}
+static void deleteTree(const std::wstring& p) {
+    DWORD a = GetFileAttributesW(p.c_str());
+    if (a == INVALID_FILE_ATTRIBUTES) return;
+    if (a & FILE_ATTRIBUTE_READONLY) SetFileAttributesW(p.c_str(), a & ~FILE_ATTRIBUTE_READONLY);
+    if (!(a & FILE_ATTRIBUTE_DIRECTORY) || (a & FILE_ATTRIBUTE_REPARSE_POINT)) { if (a & FILE_ATTRIBUTE_DIRECTORY) RemoveDirectoryW(p.c_str()); else DeleteFileW(p.c_str()); return; }
+    WIN32_FIND_DATAW fd; HANDLE f = FindFirstFileW((p + L"\\*").c_str(), &fd);
+    if (f != INVALID_HANDLE_VALUE) { do { if (!isDots(fd.cFileName)) deleteTree(p + L"\\" + fd.cFileName); } while (FindNextFileW(f, &fd)); FindClose(f); }
+    RemoveDirectoryW(p.c_str());
+}
+struct KeepSet { std::wstring tmp; std::vector<std::wstring> rels; uint64_t files = 0, bytes = 0; };
+// root = "T:" style or "\\?\Volume{..}" (no trailing slash). 0 = ok, 28 = not enough space for the Keep files
+static int keepSave(const std::wstring& root, const std::wstring& letter, const std::wstring& storeDir, KeepSet& ks) {
+    if (g_opt.noKeep) return 0;
+    auto rules = exclRules(letter, true);
+    if (rules.empty()) return 0;
+    for (auto& r : rules) liveMatch(root, L"", r, 0, ks.rels);
+    std::sort(ks.rels.begin(), ks.rels.end()); ks.rels.erase(std::unique(ks.rels.begin(), ks.rels.end()), ks.rels.end());
+    if (ks.rels.empty()) { pr(L"Keep list: nothing to keep on this drive.\n"); return 0; }
+    for (auto& r : ks.rels) treeStat(root + r, ks.files, ks.bytes);
+    ks.tmp = storeDir + L"\\keep.tmp";
+    if (isUnc(storeDir) || freeBytesOf(storeDir) < ks.bytes + (64ull << 20)) {
+        wchar_t t[MAX_PATH] = {0}; GetTempPathW(MAX_PATH, t);
+        std::wstring alt = std::wstring(t) + L"snapkit-keep.tmp";
+        if (freeBytesOf(t) >= ks.bytes + (64ull << 20) && towupper(t[0]) != towupper(root[0])) ks.tmp = alt;
+        else if (freeBytesOf(storeDir) < ks.bytes + (64ull << 20)) {
+            epr(L"ERROR: the Keep files (%llu files, %ls) do not fit into the store. Free space, or restore with --no-keep.\n", (unsigned long long)ks.files, gb(ks.bytes).c_str());
+            return 28;
+        }
+    }
+    deleteTree(ks.tmp); mkdirs(ks.tmp);
+    uint64_t n = 0;
+    for (auto& r : ks.rels) copyTree(root + r, ks.tmp + r, n);
+    pr(L"Keep list: %llu file(s) (%ls) saved before the restore.\n", (unsigned long long)n, gb(ks.bytes).c_str());
+    return 0;
+}
+static void keepRestore(const std::wstring& root, KeepSet& ks) {
+    if (ks.tmp.empty() || ks.rels.empty()) return;
+    for (int i = 0; i < 30 && !fileExists(root + L"\\"); ++i) Sleep(500);    // volume remounts after the restore
+    uint64_t n = 0;
+    for (auto& r : ks.rels) {
+        // a kept folder gets exactly its current content back: what the snapshot had there is removed first
+        DWORD a = GetFileAttributesW((ks.tmp + r).c_str());
+        if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) deleteTree(root + r);
+        copyTree(ks.tmp + r, root + r, n);
+    }
+    deleteTree(ks.tmp);
+    pr(L"Keep list: %llu file(s) put back (not rolled back).\n", (unsigned long long)n);
+}
+
+// ---------------------------------------------------------------- 0.5b create helpers
+static int deleteSnapshot(const std::wstring& path, bool verbose);
+static int pruneGfs(const std::wstring& dir, uint64_t serial, int d, int w, int m, bool dryRun);
+static int checkStoreSpace(const std::wstring& dir, bool notify, bool print);
+static void notifyUser(const std::wstring& text, bool popup);
+
+static bool onBattery() {
+    if (fileExists(pdDir() + L"\\test-on-battery")) return true;          // CI hook: simulates a laptop on battery
+    SYSTEM_POWER_STATUS ps;
+    return GetSystemPowerStatus(&ps) && ps.ACLineStatus == 0;
+}
+static void setBackgroundPriority() {
+    SetPriorityClass(GetCurrentProcess(), IDLE_PRIORITY_CLASS);                  // low CPU priority
+    SetPriorityClass(GetCurrentProcess(), PROCESS_MODE_BACKGROUND_BEGIN);        // + low I/O and memory priority (Vista+)
+}
+static bool testNow(FILETIME& ft) {                                                // CI hook for GFS tests: SK_TEST_NOW=YYYY-MM-DD HH:MM
+    wchar_t b[64] = {0};
+    if (!GetEnvironmentVariableW(L"SK_TEST_NOW", b, 64)) return false;
+    SYSTEMTIME lt{}; unsigned y = 0, mo = 0, d = 0, h = 0, mi = 0;
+    if (swscanf(b, L"%u-%u-%u %u:%u", &y, &mo, &d, &h, &mi) < 3) return false;
+    lt.wYear = (WORD)y; lt.wMonth = (WORD)mo; lt.wDay = (WORD)d; lt.wHour = (WORD)h; lt.wMinute = (WORD)mi;
+    SYSTEMTIME ut;
+    if (!TzSpecificLocalTimeToSystemTime(nullptr, &lt, &ut)) return false;
+    return SystemTimeToFileTime(&ut, &ft) != 0;
+}
+static int threadCount() {
+    if (g_opt.background) return 1;
+    int t = g_opt.threads >= 0 ? g_opt.threads : _wtoi(setting(L"threads", L"0").c_str());
+    if (t <= 0) { SYSTEM_INFO si; GetSystemInfo(&si); t = (int)si.dwNumberOfProcessors; }
+#ifdef _WIN64
+    return std::max(1, std::min(t, 8));
+#else
+    return std::max(1, std::min(t, 4));               // 32-bit: address space
+#endif
+}
+static std::vector<std::wstring> autoDrives() {          // drives chosen in setup
+    wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::vector<std::wstring> lines = readLines(dirOf(exe) + L"\\drives.txt");
+    if (lines.empty()) lines = readLines(pdDir() + L"\\drives.txt");
+    std::vector<std::wstring> out;
+    if (!lines.empty()) {
+        std::wstring s = lines[0], cur;
+        for (wchar_t c : s + L",") { if (c == L',' || c == L' ' || c == L';') { if (!cur.empty()) out.push_back(normLetter(cur)); cur.clear(); } else cur += c; }
+    }
+    if (out.empty()) { wchar_t win[MAX_PATH]; GetWindowsDirectoryW(win, MAX_PATH); out.push_back(std::wstring(1, win[0]) + L":"); }
+    return out;
+}
+
+// parallel zstd compression of a batch of chunks (zstd itself single-threaded; own worker threads)
+struct CSlot { uint64_t idx = 0; uint32_t n = 0, crc = 0; bool zero = false; uint8_t* raw = nullptr; uint8_t* cmp = nullptr; size_t clen = 0; };
+struct CBatch { CSlot* slots = nullptr; int count = 0, nthreads = 1, level = 7; ZSTD_CCtx** cctx = nullptr; size_t cap = 0; };
+struct CArg { CBatch* b; int tid; };
+static void compressRange(CBatch* b, int tid) {
+    for (int i = tid; i < b->count; i += b->nthreads) {
+        CSlot& s = b->slots[i];
+        if (s.zero) { s.clen = 0; continue; }
+        size_t r = ZSTD_compressCCtx(b->cctx[tid], s.cmp, b->cap, s.raw, s.n, b->level);
+        s.clen = (ZSTD_isError(r) || r >= s.n) ? 0 : r;
+    }
+}
+static DWORD WINAPI compressThread(LPVOID p) { CArg* a = (CArg*)p; compressRange(a->b, a->tid); return 0; }
+static void runBatch(CBatch& b) {
+    if (b.nthreads <= 1 || b.count <= 1) { int nt = b.nthreads; b.nthreads = 1; compressRange(&b, 0); b.nthreads = nt; return; }
+    std::vector<HANDLE> th; std::vector<CArg> args((size_t)b.nthreads);
+    for (int t = 1; t < b.nthreads; ++t) {
+        args[(size_t)t] = {&b, t};
+        HANDLE h = CreateThread(nullptr, 0, compressThread, &args[(size_t)t], 0, nullptr);
+        if (h) th.push_back(h); else compressRange(&b, t);
+    }
+    compressRange(&b, 0);
+    if (!th.empty()) WaitForMultipleObjects((DWORD)th.size(), th.data(), TRUE, INFINITE);
+    for (HANDLE h : th) CloseHandle(h);
+}
+
+// newest snapshot of this volume in this store that can be the parent of an incremental snapshot
+static bool pickParent(const std::wstring& dir, uint64_t serial, bool enc, const uint8_t* mkId, uint64_t totalChunks,
+                       int maxDepth, Img& parent, std::vector<MapEnt>& pmap, std::wstring& why) {
+    const ImgEntry* best = nullptr;
+    auto imgs = listImages(dir);
+    for (auto& e : imgs) {
+        const SkHeader& h = e.h;
+        if (h.volumeSerial != serial || !h.complete) continue;
+        if (!best || h.createdFileTime > best->h.createdFileTime) best = &e;
+    }
+    if (!best) { why = L"first snapshot of this drive in this store"; return false; }
+    const SkHeader& h = best->h;
+    if (h.version != SK_VERSION3 || !(h.mapFlags & MF_PRESENT)) { why = L"the newest snapshot is from an older SnapKit version"; return false; }
+    if (((h.attrFlags & HF_ENCRYPTED) != 0) != enc) { why = L"encryption setting changed"; return false; }
+    if (enc && memcmp(h.mkId, mkId, 8) != 0) { why = L"encryption key changed"; return false; }
+    if (h.totalChunks != totalChunks || h.chunkSize != CHUNK) { why = L"the drive size changed"; return false; }
+    if ((int)h.chainDepth + 1 > maxDepth) { why = L"a full snapshot is due (chain of " + std::to_wstring(h.chainDepth + 1) + L")"; return false; }
+    std::wstring err;
+    if (!openImg(best->path, parent, err, true, false) || !loadMap(parent, pmap, err)) { why = L"parent not usable: " + err; return false; }
+    return true;
+}
 
 // ---------------------------------------------------------------- create
 static int cmdCreate(const std::wstring& vol, const std::wstring& storeOpt, int keep, const std::wstring& desc) {
@@ -800,7 +1449,7 @@ static int cmdCreate(const std::wstring& vol, const std::wstring& storeOpt, int 
     if (isWow64() && !novss) { epr(L"ERROR: 64-bit Windows detected. Use snapkit64.exe (VSS needs matching bitness).\n"); return 5; }
     std::wstring letter = normLetter(vol);
     if (!fileExists(letter + L"\\")) { epr(L"ERROR: drive %ls not found.\n", letter.c_str()); return 4; }
-    std::wstring dir = resolveStoreDir(storeOpt);
+    std::wstring dir = resolveStoreDir(storeOpt, letter);
     {
         std::wstring fs = fsOf(dir);
         if (_wcsnicmp(fs.c_str(), L"FAT", 3) == 0) {
@@ -813,8 +1462,14 @@ static int cmdCreate(const std::wstring& vol, const std::wstring& storeOpt, int 
             return 4;
         }
     }
+    if (SKF_BG && g_opt.background) { setBackgroundPriority(); pr(L"Priority: background (low CPU + I/O), pauses on battery power.\n"); }
+    const bool legacy = g_opt.legacyLznt1;                  // test hook: write an old-format LZNT1 image (0.4 layout)
+    const int level = levelValue(g_opt.level.empty() ? setting(L"level", L"balanced") : g_opt.level);
+    const bool wantInc = SKF_INC && !g_opt.full && !legacy && lower(setting(L"incremental", L"on")) != L"off";
+    const int maxDepth = std::max(1, _wtoi(setting(L"fullevery", L"30").c_str()));
+
     // encryption: --encrypt, or the store is marked encrypted (snapkit\encrypt.on)
-    const bool enc = g_opt.encrypt || (!g_opt.noEncrypt && fileExists(dir + L"\\encrypt.on"));
+    const bool enc = !legacy && (g_opt.encrypt || (!g_opt.noEncrypt && fileExists(dir + L"\\encrypt.on")));
     SkAuth auth; uint8_t mk[32] = {0};
     if (enc) {
         if (!loadAuth(auth) || !(auth.flags & AF_PASSWORD)) {
@@ -867,53 +1522,114 @@ static int cmdCreate(const std::wstring& vol, const std::wstring& storeOpt, int 
     uint64_t clustersPerChunk = CHUNK / bpc;
     uint64_t dataEnd = totalClusters * bpc;
     std::vector<uint8_t> used((size_t)totalChunks, 0);
+    std::vector<uint32_t> usedClusters((size_t)totalChunks, 0);
     uint64_t usedCount = 0;
     for (uint64_t c = 0; c < totalChunks; ++c) {
-        bool u = (c == 0) || (c * CHUNK + CHUNK > dataEnd);   // boot area + tail (backup boot sector)
+        bool force = (c == 0) || (c * CHUNK + CHUNK > dataEnd);   // boot area + tail (backup boot sector)
         uint64_t first = c * clustersPerChunk, last = std::min(first + clustersPerChunk, totalClusters);
-        for (uint64_t k = first; !u && k < last; k += 8) {
-            if ((k & 7) == 0 && k + 8 <= last) { if (bits[(size_t)(k >> 3)]) u = true; }
-            else for (uint64_t j = k; j < std::min(k + 8, last); ++j) if (bits[(size_t)(j >> 3)] & (1 << (j & 7))) { u = true; break; }
+        uint32_t n = 0;
+        for (uint64_t k = first; k < last; ) {
+            if ((k & 7) == 0 && k + 8 <= last) { uint8_t b = bits[(size_t)(k >> 3)]; while (b) { n += b & 1; b >>= 1; } k += 8; }
+            else { if (bits[(size_t)(k >> 3)] & (1 << (k & 7))) ++n; ++k; }
         }
-        used[(size_t)c] = u; usedCount += u;
+        usedClusters[(size_t)c] = n;
+        used[(size_t)c] = force || n > 0; usedCount += used[(size_t)c];
     }
     pr(L"Volume %ls: %ls, used ~%ls in %llu chunks\n", letter.c_str(), gb(volBytes).c_str(),
             gb(usedCount * CHUNK).c_str(), (unsigned long long)usedCount);
 
-    // retention + space: delete oldest images of this volume until it fits
-    uint64_t need = usedCount * CHUNK * 7 / 10;
-    auto imgs = listImages(dir);
-    std::vector<ImgEntry> mine;
-    size_t lockedCount = 0;
-    for (auto& e : imgs) if (e.h.volumeSerial == (uint64_t)nd.VolumeSerialNumber.QuadPart) {
-        if (e.h.attrFlags & HF_LOCKED) { ++lockedCount; continue; }     // locked snapshots are never rotated away
-        mine.push_back(e);
+    // exclude list (Skip): chunks whose used clusters all belong to skipped files are stored as zeros
+    std::vector<uint8_t> excluded((size_t)totalChunks, 0);
+    uint64_t exclChunks = 0;
+    if (SKF_EXCLUDE && !g_opt.noExclude && !legacy) {
+        auto rules = exclRules(letter, false);
+        if (!rules.empty()) {
+            VolReader vr(hv, (uint32_t)bps); skntfs::Volume nv; std::string e8;
+            if (nv.open(&vr, e8)) {
+                std::set<uint64_t> files;
+                for (auto& r : rules) ntfsMatch(nv, skntfs::Volume::ROOT, r, 0, files);
+                std::vector<uint32_t> exclCnt((size_t)totalChunks, 0);
+                uint64_t exclBytes = 0;
+                for (uint64_t rec : files) {
+                    std::vector<std::pair<uint64_t, uint64_t>> ext; std::string err;
+                    if (!nv.extents(rec, ext, err)) continue;
+                    for (auto& x : ext) {
+                        uint64_t lcn = x.first, cnt = x.second;
+                        if (lcn >= totalClusters) continue;
+                        if (lcn + cnt > totalClusters) cnt = totalClusters - lcn;
+                        exclBytes += cnt * bpc;
+                        while (cnt) {
+                            uint64_t ch = lcn / clustersPerChunk, within = lcn % clustersPerChunk;
+                            uint64_t take = std::min(cnt, clustersPerChunk - within);
+                            if (ch < totalChunks) exclCnt[(size_t)ch] += (uint32_t)take;
+                            lcn += take; cnt -= take;
+                        }
+                    }
+                }
+                for (uint64_t c = 1; c < totalChunks; ++c) {
+                    if (!used[(size_t)c] || c * CHUNK + CHUNK > dataEnd) continue;
+                    if (usedClusters[(size_t)c] && exclCnt[(size_t)c] >= usedClusters[(size_t)c]) { excluded[(size_t)c] = 1; ++exclChunks; }
+                }
+                pr(L"Exclude list: %zu file(s), %ls skipped (%llu whole chunks not saved).\n", files.size(), gb(exclBytes).c_str(), (unsigned long long)exclChunks);
+            } else epr(L"WARNING: exclude list not applied (%ls)\n", fromUtf8(e8).c_str());
+        }
     }
-    if (lockedCount) pr(L"%zu locked snapshot(s) of this drive are kept.\n", lockedCount);
-    auto freeOnStore = [&]() { ULARGE_INTEGER fr; return GetDiskFreeSpaceExW(dir.c_str(), &fr, nullptr, nullptr) ? fr.QuadPart : 0ull; };
-    size_t delIdx = 0;
-    while (delIdx < mine.size() && ((keep > 0 && (int)(mine.size() - delIdx) >= keep) || freeOnStore() < need)) {
-        pr(L"Removing old snapshot %ls\n", mine[delIdx].path.c_str());
-        if (!DeleteFileW(mine[delIdx].path.c_str())) epr(L"WARNING: could not remove %ls\n", mine[delIdx].path.c_str());
-        ++delIdx;
-    }
-    if (freeOnStore() < need) epr(L"WARNING: store may be too small (%ls free, ~%ls needed).\n", gb(freeOnStore()).c_str(), gb(need).c_str());
 
-    SYSTEMTIME st; GetLocalTime(&st);
+    // retention by count (--keep N) and space: oldest first, merged into their children; locked snapshots stay
+    uint64_t needFull = usedCount * CHUNK * 7 / 10;
+    {
+        auto imgs = listImages(dir);
+        std::vector<ImgEntry> mine;
+        size_t lockedCount = 0; bool haveV3 = false;
+        for (auto& e : imgs) if (e.h.volumeSerial == (uint64_t)nd.VolumeSerialNumber.QuadPart) {
+            if (e.h.version == SK_VERSION3) haveV3 = true;
+            if (e.h.attrFlags & HF_LOCKED) { ++lockedCount; continue; }     // locked snapshots are never rotated away
+            mine.push_back(e);
+        }
+        if (lockedCount) pr(L"%zu locked snapshot(s) of this drive are kept.\n", lockedCount);
+        uint64_t need = (wantInc && haveV3) ? std::max<uint64_t>(1ull << 30, needFull / 10) : needFull;
+        size_t delIdx = 0;
+        while (delIdx < mine.size() && ((keep > 0 && (int)(mine.size() - delIdx) >= keep) || freeBytesOf(dir) < need)) {
+            pr(L"Removing old snapshot %ls\n", mine[delIdx].path.c_str());
+            if (deleteSnapshot(mine[delIdx].path, true) != 0) { epr(L"WARNING: could not remove %ls\n", mine[delIdx].path.c_str()); break; }
+            ++delIdx;
+        }
+        if (freeBytesOf(dir) < need) epr(L"WARNING: store may be too small (%ls free, ~%ls needed).\n", gb(freeBytesOf(dir)).c_str(), gb(need).c_str());
+    }
+
+    // parent for an incremental snapshot
+    Img parent; std::vector<MapEnt> pmap; bool inc = false;
+    if (wantInc) {
+        std::wstring why;
+        inc = pickParent(dir, (uint64_t)nd.VolumeSerialNumber.QuadPart, enc, auth.mkId, totalChunks, maxDepth, parent, pmap, why);
+        pr(inc ? L"Incremental: only chunks changed since %ls are stored.\n" : L"Full snapshot (%ls).\n",
+           inc ? fmtTime(parent.H.createdFileTime).c_str() : why.c_str());
+    }
+
+    SYSTEMTIME st; FILETIME ft;
+    if (testNow(ft)) { FILETIME lf; FileTimeToLocalFileTime(&ft, &lf); FileTimeToSystemTime(&lf, &st); }
+    else { GetSystemTimeAsFileTime(&ft); GetLocalTime(&st); }
     wchar_t fname[96];
-    swprintf(fname, 96, L"%lc_%04u%02u%02u_%02u%02u%02u.ski", letter[0], st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-    std::wstring outPath = dir + L"\\" + fname, tmpPath = outPath + L".part";
+    swprintf(fname, 96, L"%lc_%04u%02u%02u_%02u%02u%02u", letter[0], st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    std::wstring outPath = dir + L"\\" + fname + L".ski";
+    for (int k = 2; fileExists(outPath); ++k) outPath = dir + L"\\" + fname + L"_" + std::to_wstring(k) + L".ski";
+    std::wstring tmpPath = outPath + L".part";
     HANDLE ho = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (ho == INVALID_HANDLE_VALUE) die(L"create image file");
 
     SkHeader H; memset(&H, 0, sizeof(H));
-    memcpy(H.magic, SK_MAGIC, 8); H.version = enc ? SK_VERSION_ENC : SK_VERSION; H.headerSize = sizeof(H);
+    memcpy(H.magic, SK_MAGIC, 8); H.version = legacy ? SK_VERSION : SK_VERSION3; H.headerSize = sizeof(H);
     H.volumeBytes = volBytes; H.bytesPerSector = (uint32_t)bps; H.bytesPerCluster = (uint32_t)bpc;
     H.chunkSize = CHUNK; H.totalChunks = totalChunks; H.volumeSerial = (uint64_t)nd.VolumeSerialNumber.QuadPart;
-    FILETIME ft; GetSystemTimeAsFileTime(&ft); H.createdFileTime = ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    H.createdFileTime = ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
     wcsncpy(H.sourceLetter, letter.c_str(), 7);
     { wchar_t lab[64] = {0}; GetVolumeInformationW((letter + L"\\").c_str(), lab, 64, nullptr, nullptr, nullptr, nullptr, 0); wcsncpy(H.sourceLabel, lab, 63); }
     wcsncpy(H.description, desc.c_str(), 127);
+    if (!legacy) {
+        H.compAlg = CA_ZSTD; H.compLevel = level;
+        skc::randomBytes(H.snapId, 16);
+        if (inc) { memcpy(H.parentId, parent.H.snapId, 16); H.parentTime = parent.H.createdFileTime; H.chainDepth = parent.H.chainDepth + 1; }
+    }
     skc::Gcm gcm;
     if (enc) {
         uint8_t dk[32];
@@ -927,20 +1643,64 @@ static int cmdCreate(const std::wstring& vol, const std::wstring& storeOpt, int 
     }
     if (!writeAll(ho, &H, sizeof(H))) die(L"write header");
 
-    ULONG wsBuf = 0, wsFrag = 0;
-    pWs(FMT_LZNT1, &wsBuf, &wsFrag);
-    void* ws = bigAlloc(wsBuf ? wsBuf : 4096);
-    uint8_t* raw = (uint8_t*)bigAlloc(CHUNK);
-    uint8_t* cmp = (uint8_t*)bigAlloc(CHUNK + 4096);
-    uint8_t* encBuf = (uint8_t*)bigAlloc(CHUNK + MAX_STORED_EXTRA);
-    uint64_t stored = 0, bytesOut = sizeof(H), done = 0;
+    // buffers: a batch of chunks is read + fingerprinted here, compressed by worker threads, then written in order
+    const int nthreads = legacy ? 1 : threadCount();
+    const int batchMax = nthreads * 4;
+    const size_t cap = std::max<size_t>(ZSTD_compressBound(CHUNK), CHUNK + 4096);
+    std::vector<CSlot> slots((size_t)batchMax);
+    for (auto& sl : slots) { sl.raw = (uint8_t*)bigAlloc(CHUNK); sl.cmp = (uint8_t*)bigAlloc(cap); }
+    std::vector<ZSTD_CCtx*> cctx((size_t)nthreads, nullptr);
+    for (auto& c : cctx) { c = ZSTD_createCCtx(); if (!c) die(L"zstd context"); }
+    CBatch batch; batch.slots = slots.data(); batch.nthreads = nthreads; batch.level = level; batch.cctx = cctx.data(); batch.cap = cap;
+    ULONG wsBuf = 0, wsFrag = 0; void* ws = nullptr;
+    if (legacy) { pWs(FMT_LZNT1, &wsBuf, &wsFrag); ws = bigAlloc(wsBuf ? wsBuf : 4096); }
+    uint8_t* encBuf = (uint8_t*)bigAlloc(cap + MAX_STORED_EXTRA);
+    std::vector<MapEnt> map(legacy ? 0 : (size_t)totalChunks, MapEnt{0, 0, 0});
+    uint64_t stored = 0, bytesOut = sizeof(H), done = 0, inherited = 0;
     DWORD t0 = GetTickCount();
+    if (nthreads > 1) pr(L"Compression: zstd level %d (%ls), %d threads\n", level, levelName(level).c_str(), nthreads);
+    else if (!legacy) pr(L"Compression: zstd level %d (%ls)\n", level, levelName(level).c_str());
+
+    auto writeBatch = [&]() {
+        runBatch(batch);
+        for (int i = 0; i < batch.count; ++i) {
+            CSlot& sl = slots[(size_t)i];
+            SkRecord r; r.index = sl.idx; r.rawSize = sl.n; r.crc = sl.crc; r.flags = 0;
+            const uint8_t* payload = sl.raw;
+            if (sl.zero) { r.flags = F_ZERO; r.storedSize = 0; payload = nullptr; }
+            else if (sl.clen) { r.flags = F_ZSTD; r.storedSize = (uint32_t)sl.clen; payload = sl.cmp; }
+            else r.storedSize = sl.n;
+            if (enc && !(r.flags & F_ZERO)) {      // AES-256-GCM over the stored bytes; record header is authenticated data
+                memcpy(encBuf, payload, r.storedSize);
+                r.flags |= F_ENC; r.crc = 0;
+                uint8_t nonce[12], aad[16]; chunkNonce(H, sl.idx, nonce); chunkAad(r, aad);
+                if (!gcm.encrypt(nonce, aad, 16, encBuf, r.storedSize, encBuf + r.storedSize)) die(L"encrypt chunk");
+                r.storedSize += 16; payload = encBuf;
+            }
+            if (!writeAll(ho, &r, sizeof(r))) die(L"write record");
+            if (r.storedSize && !writeAll(ho, payload, r.storedSize)) die(L"write data (store full?)");
+            bytesOut += sizeof(r) + r.storedSize; ++stored;
+        }
+        batch.count = 0;
+    };
+    bool paused = false;
     for (uint64_t c = 0; c < totalChunks; ++c) {
         if (!used[(size_t)c]) continue;
+        if (g_opt.background && (c & 15) == 0) {
+            while (onBattery()) {
+                if (!paused) { pr(L"\n  Paused: the PC is running on battery power. Waiting for the charger...\n"); paused = true; }
+                Sleep(2000);
+            }
+            if (paused) { pr(L"  Resumed: power connected.\n"); paused = false; }
+        }
         uint64_t off = c * CHUNK;
         DWORD n = (DWORD)std::min<uint64_t>(CHUNK, volBytes - off);
-        if (!seekTo(hv, off)) die(L"seek snapshot");
-        {   // read in a loop; the last bytes of a shadow device can come back short at the volume end
+        CSlot& sl = slots[(size_t)batch.count];
+        uint8_t* raw = sl.raw;
+        if (excluded[(size_t)c]) memset(raw, 0, n);
+        else {
+            if (!seekTo(hv, off)) die(L"seek snapshot");
+            // read in a loop; the last bytes of a shadow device can come back short at the volume end
             DWORD got = 0, total = 0;
             while (total < n && ReadFile(hv, raw + total, n - total, &got, nullptr) && got) total += got;
             if (total < n) {
@@ -949,31 +1709,49 @@ static int cmdCreate(const std::wstring& vol, const std::wstring& storeOpt, int 
                 epr(L"\n  note: last %lu bytes of the volume were not readable, stored as zeros\n", (unsigned long)(n - total));
             }
         }
-        SkRecord r; r.index = c; r.rawSize = n; r.crc = pCrc(0, raw, n); r.flags = 0;
-        ULONG outLen = 0;
-        LONG stc = pCompress(FMT_LZNT1, raw, n, cmp, CHUNK + 4096, 4096, &outLen, ws);
-        const void* payload = raw;
-        if (stc == STATUS_BUFFER_ALL_ZEROS_ || (stc >= 0 && outLen == 0)) {
-            bool allZero = true; for (DWORD i = 0; i < n; ++i) if (raw[i]) { allZero = false; break; }
-            if (allZero) { r.flags = F_ZERO; r.storedSize = 0; payload = nullptr; }
+        ++done;
+        uint32_t crc = pCrc(0, raw, n);
+        bool zero = excluded[(size_t)c] || isZero(raw, n);
+        if (legacy) {   // 0.4 layout: LZNT1, no map (test hook only, proves old images still read)
+            SkRecord r; r.index = c; r.rawSize = n; r.crc = crc; r.flags = 0;
+            ULONG outLen = 0; const void* payload = raw;
+            LONG stc = zero ? STATUS_BUFFER_ALL_ZEROS_ : pCompress(FMT_LZNT1, raw, n, sl.cmp, (ULONG)cap, 4096, &outLen, ws);
+            if (zero) { r.flags = F_ZERO; r.storedSize = 0; payload = nullptr; }
+            else if (stc >= 0 && outLen && outLen < n) { r.flags = F_COMPRESSED; r.storedSize = outLen; payload = sl.cmp; }
             else r.storedSize = n;
-        } else if (stc >= 0 && outLen < n) { r.flags = F_COMPRESSED; r.storedSize = outLen; payload = cmp; }
-        else r.storedSize = n;
-        if (enc && !(r.flags & F_ZERO)) {      // AES-256-GCM over the stored bytes; record header is authenticated data
-            memcpy(encBuf, payload, r.storedSize);
-            r.flags |= F_ENC; r.crc = 0;
-            uint8_t nonce[12], aad[16]; chunkNonce(H, c, nonce); chunkAad(r, aad);
-            if (!gcm.encrypt(nonce, aad, 16, encBuf, r.storedSize, encBuf + r.storedSize)) die(L"encrypt chunk");
-            r.storedSize += 16; payload = encBuf;
+            if (!writeAll(ho, &r, sizeof(r)) || (r.storedSize && !writeAll(ho, payload, r.storedSize))) die(L"write data (store full?)");
+            bytesOut += sizeof(r) + r.storedSize; ++stored;
+        } else {
+            MapEnt& m = map[(size_t)c];
+            m.hash = xxh64(raw, n); m.crc = crc; m.flags = ME_USED | (zero ? ME_ZERO : 0) | (excluded[(size_t)c] ? ME_EXCL : 0);
+            if (inc && (pmap[(size_t)c].flags & ME_USED) && pmap[(size_t)c].hash == m.hash && pmap[(size_t)c].crc == m.crc) { ++inherited; }
+            else {
+                sl.idx = c; sl.n = n; sl.crc = crc; sl.zero = zero; sl.clen = 0;
+                if (++batch.count == batchMax) writeBatch();
+            }
         }
-        if (!writeAll(ho, &r, sizeof(r))) die(L"write record");
-        if (r.storedSize && !writeAll(ho, payload, r.storedSize)) die(L"write data (store full?)");
-        bytesOut += sizeof(r) + r.storedSize; ++stored; ++done;
         if ((done & 255) == 0) {
             double sec = (GetTickCount() - t0) / 1000.0;
-            pr(L"\r  %3llu%%  %ls written  (%.0f MB/s)   ", (unsigned long long)(done * 100 / usedCount),
+            pr(L"\r  %3llu%%  %ls written  (%.0f MB/s)   ", (unsigned long long)(done * 100 / (usedCount ? usedCount : 1)),
                     gb(bytesOut).c_str(), sec > 0 ? done / sec : 0.0);
         }
+    }
+    if (batch.count) writeBatch();
+    if (!legacy) {   // chunk map: zstd-compressed, encrypted with the snapshot's key when the snapshot is encrypted
+        size_t raw = map.size() * sizeof(MapEnt);
+        std::vector<uint8_t> mb(ZSTD_compressBound(raw) + 16);
+        size_t ml = ZSTD_compress(mb.data(), mb.size() - 16, map.data(), raw, 3);
+        if (ZSTD_isError(ml)) die(L"compress chunk map");
+        H.mapFlags = MF_PRESENT | MF_ZSTD;
+        if (enc) {
+            uint8_t n[12]; chunkNonce(H, MAP_NONCE_INDEX, n);
+            if (!gcm.encrypt(n, H.snapId, 16, mb.data(), ml, mb.data() + ml)) die(L"encrypt chunk map");
+            ml += 16; H.mapFlags |= MF_ENC;
+        }
+        H.mapOffset = bytesOut; H.mapStored = ml; H.mapRaw = raw;
+        if (!writeAll(ho, mb.data(), (DWORD)ml)) die(L"write chunk map (store full?)");
+        bytesOut += ml;
+        H.usedChunks = usedCount; H.inheritedChunks = inherited; H.excludedChunks = exclChunks;
     }
     H.storedChunks = stored; H.storedBytes = bytesOut; H.complete = 1;
     if (!seekTo(ho, 0) || !writeAll(ho, &H, sizeof(H))) die(L"finalize header");
@@ -982,10 +1760,31 @@ static int cmdCreate(const std::wstring& vol, const std::wstring& storeOpt, int 
     if (novss) { DWORD bl = 0; DeviceIoControl(hv, FSCTL_UNLOCK_VOLUME, nullptr, 0, nullptr, 0, &bl, nullptr); }
     CloseHandle(hv);
     if (!novss) vssFinish(s);
-    VirtualFree(ws, 0, MEM_RELEASE); VirtualFree(raw, 0, MEM_RELEASE); VirtualFree(cmp, 0, MEM_RELEASE); VirtualFree(encBuf, 0, MEM_RELEASE);
+    for (auto& sl : slots) { VirtualFree(sl.raw, 0, MEM_RELEASE); VirtualFree(sl.cmp, 0, MEM_RELEASE); }
+    for (auto c : cctx) ZSTD_freeCCtx(c);
+    if (ws) VirtualFree(ws, 0, MEM_RELEASE);
+    VirtualFree(encBuf, 0, MEM_RELEASE);
+    parent.close();     // close the parent before any rotation touches it
     if (!MoveFileExW(tmpPath.c_str(), outPath.c_str(), MOVEFILE_REPLACE_EXISTING)) die(L"rename image");
-    pr(L"\nDone: %ls  (%ls, %.1f%% of used data)\n", outPath.c_str(), gb(bytesOut).c_str(),
-            usedCount ? bytesOut * 100.0 / (usedCount * (double)CHUNK) : 0.0);
+    double sec = (GetTickCount() - t0) / 1000.0;
+    pr(L"\nDone: %ls  (%ls, %.1f%% of used data, %.0f s)%ls\n", outPath.c_str(), gb(bytesOut).c_str(),
+            usedCount ? bytesOut * 100.0 / (usedCount * (double)CHUNK) : 0.0, sec, inc ? L"  [incremental]" : L"");
+    if (inc) pr(L"  %llu of %llu chunks unchanged since the parent (not stored again).\n", (unsigned long long)inherited, (unsigned long long)usedCount);
+
+    // retention policy when no --keep was given: GFS (7 daily / 4 weekly / 12 monthly by default)
+    if (SKF_GFS && keep < 0 && lower(setting(L"retention", L"gfs")) == L"gfs") {
+        int d = 7, w = 4, m = 12;
+        swscanf(setting(L"gfs", L"7,4,12").c_str(), L"%d,%d,%d", &d, &w, &m);
+        pruneGfs(dir, H.volumeSerial, d, w, m, false);
+    } else if (keep < 0) {
+        int k = _wtoi(setting(L"keep", L"0").c_str());
+        if (k > 0) {
+            std::vector<ImgEntry> mine;
+            for (auto& e : listImages(dir)) if (e.h.volumeSerial == H.volumeSerial && !(e.h.attrFlags & HF_LOCKED)) mine.push_back(e);
+            for (size_t i = 0; i + (size_t)k < mine.size(); ++i) deleteSnapshot(mine[i].path, true);
+        }
+    }
+    if (SKF_MOVE) checkStoreSpace(dir, g_opt.notify || lower(setting(L"notify", L"on")) == L"on", false);
     return 0;
 }
 
@@ -997,40 +1796,32 @@ static std::wstring pickImage(const std::vector<std::wstring>& dirs, const std::
     if (n < 1 || n > (int)imgs.size()) { epr(L"ERROR: no snapshot number %ls (see 'snapkit list').\n", sel.c_str()); ExitProcess(6); }
     return imgs[n - 1].path;
 }
-// iterate records; if hTarget != INVALID, write them
+// verify (hTarget == INVALID) or restore a snapshot together with the parents it is based on.
+// Every chunk is decoded and checked (CRC / GCM tag, and for 0.5b images the XXH64 + CRC fingerprint of the chunk map).
 static bool processImage(const std::wstring& path, HANDLE hTarget, SkHeader* outH) {
-    HANDLE hi = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (hi == INVALID_HANDLE_VALUE) die(L"open image");
-    SkHeader H;
-    if (!readAll(hi, &H, sizeof(H)) || memcmp(H.magic, SK_MAGIC, 8) || (H.version != SK_VERSION && H.version != SK_VERSION_ENC)) { epr(L"ERROR: not a SnapKit image\n"); CloseHandle(hi); return false; }
-    if (!H.complete) { epr(L"ERROR: image is incomplete\n"); CloseHandle(hi); return false; }
-    if (outH) *outH = H;
-    skc::Gcm gcm; bool enc = (H.attrFlags & HF_ENCRYPTED) != 0;
-    if (enc) {
-        uint8_t dk[32]; std::wstring why;
-        if (!unlockImage(H, dk, why)) { epr(L"ERROR: %ls\n", why.c_str()); g_lastErr = 20; CloseHandle(hi); return false; }
-        if (!gcm.setKey(dk)) die(L"AES-GCM key");
-        SecureZeroMemory(dk, 32);
-    }
+    Chain c; std::wstring err;
+    if (!buildChain(path, c, err)) { epr(L"ERROR: %ls\n", err.c_str()); return false; }
+    if (outH) *outH = c.H();
+    if (c.imgs.size() > 1) pr(L"  incremental: uses %zu older snapshot(s) of the chain\n", c.imgs.size() - 1);
+    const SkHeader& H = c.H();
+    std::vector<uint8_t> payload(H.chunkSize + MAX_STORED_EXTRA);
     uint8_t* raw = (uint8_t*)bigAlloc(H.chunkSize);
-    uint8_t* cmp = (uint8_t*)bigAlloc(H.chunkSize + MAX_STORED_EXTRA);
+    uint64_t total = 0, done = 0;
+    for (auto s : c.src) if (s >= 0) ++total;
     bool ok = true;
-    for (uint64_t i = 0; i < H.storedChunks && ok; ++i) {
-        SkRecord r;
-        if (!readAll(hi, &r, sizeof(r))) { epr(L"ERROR: truncated image at record %llu\n", (unsigned long long)i); ok = false; break; }
-        if (r.rawSize > H.chunkSize || r.storedSize > H.chunkSize + MAX_STORED_EXTRA || r.index >= H.totalChunks) { epr(L"ERROR: corrupt record\n"); ok = false; break; }
-        if (!(r.flags & F_ZERO) && !readAll(hi, cmp, r.storedSize)) { epr(L"ERROR: truncated data\n"); ok = false; break; }
-        if (const wchar_t* e = decodeChunk(H, enc ? &gcm : nullptr, r, cmp, raw)) {
-            epr(L"ERROR: %ls at chunk %llu\n", e, (unsigned long long)r.index); ok = false; break;
+    for (size_t i = 0; i < c.src.size() && ok; ++i) {
+        if (c.src[i] < 0) continue;
+        uint32_t rs = 0;
+        if (const wchar_t* e = chainChunk(c, i, payload, raw, rs)) {
+            epr(L"ERROR: %ls at chunk %llu (%ls)\n", e, (unsigned long long)i, nameOf(c.imgs[(size_t)c.src[i]]->path).c_str()); ok = false; break;
         }
         if (hTarget != INVALID_HANDLE_VALUE) {
-            if (!seekTo(hTarget, r.index * H.chunkSize) || !writeAll(hTarget, raw, r.rawSize)) die(L"write to target volume");
+            if (!seekTo(hTarget, (uint64_t)i * H.chunkSize) || !writeAll(hTarget, raw, rs)) die(L"write to target volume");
         }
-        if ((i & 255) == 0) pr(L"\r  %3llu%%   ", (unsigned long long)(i * 100 / (H.storedChunks ? H.storedChunks : 1)));
+        if ((++done & 255) == 0) pr(L"\r  %3llu%%   ", (unsigned long long)(done * 100 / (total ? total : 1)));
     }
     if (ok) pr(L"\r  100%%   \n");
-    VirtualFree(raw, 0, MEM_RELEASE); VirtualFree(cmp, 0, MEM_RELEASE);
-    CloseHandle(hi);
+    VirtualFree(raw, 0, MEM_RELEASE);
     return ok;
 }
 
@@ -1058,13 +1849,21 @@ static int cmdRestore(const std::wstring& storeOpt, const std::wstring& sel, con
     } else target = targetOpt;
 
     std::wstring raw = rawVolumePath(target);
-    pr(L"Snapshot : %ls  (%ls, taken %ls)\nTarget   : %ls\n", img.c_str(), H.sourceLetter, fmtTime(H.createdFileTime).c_str(), raw.c_str());
+    pr(L"Snapshot : %ls  (%ls, taken %ls%ls)\nTarget   : %ls\n", img.c_str(), H.sourceLetter, fmtTime(H.createdFileTime).c_str(),
+       isIncremental(H) ? L", incremental" : L"", raw.c_str());
     if (!yes) {
         pr(L"ALL DATA ON THE TARGET WILL BE REPLACED. Type YES to continue: ");
         wchar_t ans[16] = {0}; fgetws(ans, 16, stdin);
         if (wcsncmp(ans, L"YES", 3) != 0) { pr(L"Cancelled.\n"); return 1; }
     }
     if (!processImage(img, INVALID_HANDLE_VALUE, nullptr)) { epr(L"Image check failed, nothing was written.\n"); return g_lastErr ? g_lastErr : 8; }
+
+    // Keep list: current files that must survive the restore
+    std::wstring root = target;
+    if (root.rfind(L"\\\\?\\Volume", 0) == 0) { if (root.back() == L'\\') root.pop_back(); }
+    else root = normLetter(target);
+    KeepSet ks;
+    if (SKF_EXCLUDE) { if (int rc = keepSave(root, H.sourceLetter, dirOf(img), ks)) return rc; }
 
     HANDLE ht = CreateFileW(raw.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
                             FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH, nullptr);
@@ -1082,29 +1881,43 @@ static int cmdRestore(const std::wstring& storeOpt, const std::wstring& sel, con
     FlushFileBuffers(ht);
     DeviceIoControl(ht, FSCTL_UNLOCK_VOLUME, nullptr, 0, nullptr, 0, &br, nullptr);
     CloseHandle(ht);
+    if (ok && SKF_EXCLUDE) keepRestore(root, ks);
     pr(ok ? L"Restore finished. Reboot now.\n" : L"RESTORE FAILED - volume may be inconsistent; try again or pick another snapshot.\n");
     return ok ? 0 : 10;
 }
 
-// ---------------------------------------------------------------- other commands
+// ---------------------------------------------------------------- list / verify / delete (merge) / prune
+static std::wstring kindOf(const SkHeader& h) {
+    if (h.version != SK_VERSION3) return L"full*";      // 0.4 / 0.5a image (LZNT1)
+    return isIncremental(h) ? L"inc" : L"full";
+}
 static int cmdList(const std::wstring& storeOpt) {
     auto dirs = readStores(storeOpt);
     auto imgs = listImages(dirs);
-    if (g_opt.tsv) {      // machine readable (GUI): # date drive storedBytes label locked encrypted complete path
+    std::map<std::string, size_t> byId;
+    for (size_t i = 0; i < imgs.size(); ++i) if (imgs[i].h.version == SK_VERSION3) byId[std::string((const char*)imgs[i].h.snapId, 16)] = i + 1;
+    auto parentNo = [&](const SkHeader& h) -> size_t {
+        if (!isIncremental(h)) return 0;
+        auto it = byId.find(std::string((const char*)h.parentId, 16)); return it == byId.end() ? 0 : it->second;
+    };
+    if (g_opt.tsv) {      // machine readable (GUI): # date drive storedBytes label locked encrypted complete path kind parent# compression depth
         for (size_t i = 0; i < imgs.size(); ++i) {
             auto& h = imgs[i].h;
-            pr(L"%zu\t%ls\t%ls\t%llu\t%ls\t%d\t%d\t%d\t%ls\n", i + 1, fmtTime(h.createdFileTime).c_str(), h.sourceLetter,
+            std::wstring comp = h.version == SK_VERSION3 ? L"zstd-" + std::to_wstring(h.compLevel) : L"lznt1";
+            pr(L"%zu\t%ls\t%ls\t%llu\t%ls\t%d\t%d\t%d\t%ls\t%ls\t%zu\t%ls\t%u\n", i + 1, fmtTime(h.createdFileTime).c_str(), h.sourceLetter,
                (unsigned long long)h.storedBytes, h.description, (h.attrFlags & HF_LOCKED) ? 1 : 0, (h.attrFlags & HF_ENCRYPTED) ? 1 : 0,
-               h.complete ? 1 : 0, imgs[i].path.c_str());
+               h.complete ? 1 : 0, imgs[i].path.c_str(), kindOf(h).c_str(), parentNo(h), comp.c_str(), h.chainDepth);
         }
         return 0;
     }
     if (imgs.empty()) { pr(L"No snapshots found (%zu store(s) checked).\n", dirs.size()); return 0; }
-    pr(L" #  Date              Drive  Size        Label\n");
+    pr(L" #  Date              Drive  Size        Type      Label\n");
     for (size_t i = 0; i < imgs.size(); ++i) {
         auto& h = imgs[i].h;
-        pr(L"%2zu  %ls  %-5ls  %-10ls  %ls%ls%ls%ls\n", i + 1, fmtTime(h.createdFileTime).c_str(), h.sourceLetter,
-                gb(h.storedBytes).c_str(), h.description, (h.attrFlags & HF_LOCKED) ? L"  [LOCKED]" : L"",
+        std::wstring type = kindOf(h);
+        if (isIncremental(h)) { size_t p = parentNo(h); type = p ? L"inc<" + std::to_wstring(p) : L"inc<?"; }
+        pr(L"%2zu  %ls  %-5ls  %-10ls  %-8ls  %ls%ls%ls%ls\n", i + 1, fmtTime(h.createdFileTime).c_str(), h.sourceLetter,
+                gb(h.storedBytes).c_str(), type.c_str(), h.description, (h.attrFlags & HF_LOCKED) ? L"  [LOCKED]" : L"",
                 (h.attrFlags & HF_ENCRYPTED) ? L"  [ENCRYPTED]" : L"", h.complete ? L"" : L"  [INCOMPLETE]");
     }
     return 0;
@@ -1123,6 +1936,116 @@ static bool imageHeader(const std::wstring& img, SkHeader& H) {
     CloseHandle(hi);
     return ok;
 }
+static bool copyBytes(HANDLE from, uint64_t off, uint64_t n, HANDLE to, std::vector<uint8_t>& buf) {
+    if (!seekTo(from, off)) return false;
+    if (buf.size() < (1u << 20)) buf.resize(1u << 20);
+    while (n) { DWORD t = (DWORD)std::min<uint64_t>(n, buf.size()); if (!readAll(from, buf.data(), t) || !writeAll(to, buf.data(), t)) return false; n -= t; }
+    return true;
+}
+// Deleting a parent: the chunks its child still needs are copied into the child (re-encrypted with the child's key when
+// needed), and the child then points to the parent's own parent. So children never break. 0 ok, 25 blocked.
+static int mergeIntoChild(const std::wstring& parentPath, const std::wstring& childPath, bool verbose) {
+    Img P, C; std::wstring err;
+    if (!openImg(parentPath, P, err) || !openImg(childPath, C, err)) { epr(L"ERROR: cannot merge: %ls\n", err.c_str()); return 25; }
+    std::vector<MapEnt> cmap;
+    if (!loadMap(C, cmap, err)) { epr(L"ERROR: cannot merge: %ls\n", err.c_str()); return 25; }
+    std::vector<uint8_t> inC((size_t)C.H.totalChunks, 0);
+    for (auto& r : C.recs) inC[(size_t)r.first] = 1;
+    std::vector<std::pair<uint64_t, uint64_t>> need;     // parent records the child needs
+    std::map<uint64_t, uint64_t> last;
+    for (auto& r : P.recs) if (r.first < C.H.totalChunks && !inC[(size_t)r.first] && (cmap[(size_t)r.first].flags & ME_USED)) last[r.first] = r.second;
+    uint64_t extra = 0;
+    std::vector<uint8_t> payload(P.H.chunkSize + MAX_STORED_EXTRA), raw(P.H.chunkSize), cmp(ZSTD_compressBound(P.H.chunkSize) + 64);
+    for (auto& kv : last) {
+        SkRecord r; if (!seekTo(P.h, kv.second) || !readAll(P.h, &r, sizeof(r))) { epr(L"ERROR: cannot merge: parent unreadable\n"); return 25; }
+        need.push_back(kv); extra += sizeof(r) + r.storedSize + 16;
+    }
+    LARGE_INTEGER csz; GetFileSizeEx(C.h, &csz);
+    uint64_t want = (uint64_t)csz.QuadPart + extra + (16ull << 20);
+    if (freeBytesOf(dirOf(childPath)) < want) {
+        epr(L"BLOCKED: deleting %ls needs %ls free to merge it into the newer snapshot %ls (only %ls free). Move the store or delete newer snapshots first.\n",
+            nameOf(parentPath).c_str(), gb(want).c_str(), nameOf(childPath).c_str(), gb(freeBytesOf(dirOf(childPath))).c_str());
+        return 25;
+    }
+    std::wstring tmp = childPath + L".merge";
+    HANDLE ho = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (ho == INVALID_HANDLE_VALUE) { epr(L"ERROR: cannot create %ls\n", tmp.c_str()); return 25; }
+    SkHeader H = C.H; H.complete = 0;
+    bool ok = writeAll(ho, &H, sizeof(H));
+    uint64_t pos = sizeof(H); std::vector<uint8_t> buf;
+    for (auto& r : C.recs) {                      // the child's own records, unchanged
+        SkRecord rr; if (!seekTo(C.h, r.second) || !readAll(C.h, &rr, sizeof(rr))) { ok = false; break; }
+        ok = ok && copyBytes(C.h, r.second, sizeof(rr) + rr.storedSize, ho, buf);
+        pos += sizeof(rr) + rr.storedSize;
+        if (!ok) break;
+    }
+    for (auto& kv : need) {
+        if (!ok) break;
+        SkRecord r;
+        if (!readRec(P, kv.second, r, payload)) { ok = false; break; }
+        if (!(r.flags & F_ZERO) && (P.enc || C.enc)) {
+            if (P.enc && C.enc) {                  // decrypt with the parent's key, encrypt with the child's key
+                uint32_t len = r.storedSize - 16; uint8_t n[12], aad[16];
+                chunkNonce(P.H, r.index, n); chunkAad(r, aad);
+                if (!P.gcm->decrypt(n, aad, 16, payload.data(), len, payload.data() + len)) { ok = false; break; }
+                chunkNonce(C.H, r.index, n);
+                if (!C.gcm->encrypt(n, aad, 16, payload.data(), len, payload.data() + len)) { ok = false; break; }
+            } else {                               // encryption differs: decode and encode again
+                if (decodeChunk(P.H, P.gcm.get(), r, payload.data(), raw.data())) { ok = false; break; }
+                SkRecord nr; nr.index = r.index; nr.rawSize = r.rawSize; nr.crc = pCrc(0, raw.data(), r.rawSize); nr.flags = 0;
+                size_t cl = ZSTD_compress(cmp.data(), cmp.size(), raw.data(), r.rawSize, C.H.compLevel ? C.H.compLevel : 3);
+                if (!ZSTD_isError(cl) && cl < r.rawSize) { nr.flags = F_ZSTD; memcpy(payload.data(), cmp.data(), cl); nr.storedSize = (uint32_t)cl; }
+                else { memcpy(payload.data(), raw.data(), r.rawSize); nr.storedSize = r.rawSize; }
+                if (C.enc) {
+                    nr.flags |= F_ENC; nr.crc = 0; uint8_t n[12], aad[16]; chunkNonce(C.H, nr.index, n); chunkAad(nr, aad);
+                    if (!C.gcm->encrypt(n, aad, 16, payload.data(), nr.storedSize, payload.data() + nr.storedSize)) { ok = false; break; }
+                    nr.storedSize += 16;
+                }
+                r = nr;
+            }
+        }
+        ok = writeAll(ho, &r, sizeof(r)) && (!r.storedSize || (r.flags & F_ZERO) || writeAll(ho, payload.data(), r.storedSize));
+        pos += sizeof(r) + ((r.flags & F_ZERO) ? 0 : r.storedSize);
+    }
+    if (ok) {                                     // the child's chunk map, unchanged
+        H.mapOffset = pos;
+        ok = copyBytes(C.h, C.H.mapOffset, C.H.mapStored, ho, buf);
+        pos += C.H.mapStored;
+    }
+    if (ok) {
+        H.storedChunks = C.recs.size() + need.size(); H.storedBytes = pos;
+        memcpy(H.parentId, P.H.parentId, 16); H.parentTime = P.H.parentTime; H.chainDepth = P.H.chainDepth;
+        H.inheritedChunks = H.inheritedChunks > need.size() ? H.inheritedChunks - need.size() : 0;
+        if (isZero(H.parentId, 16)) H.inheritedChunks = 0;
+        H.complete = 1;
+        ok = seekTo(ho, 0) && writeAll(ho, &H, sizeof(H)) && FlushFileBuffers(ho);
+    }
+    CloseHandle(ho);
+    P.close(); C.close();
+    if (!ok) { DeleteFileW(tmp.c_str()); epr(L"ERROR: merge into %ls failed (disk full or damaged parent) - nothing deleted.\n", nameOf(childPath).c_str()); return 25; }
+    DWORD ca = GetFileAttributesW(childPath.c_str());
+    if (ca != INVALID_FILE_ATTRIBUTES && (ca & FILE_ATTRIBUTE_READONLY)) SetFileAttributesW(childPath.c_str(), ca & ~FILE_ATTRIBUTE_READONLY);
+    if (!MoveFileExW(tmp.c_str(), childPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        if (ca != INVALID_FILE_ATTRIBUTES) SetFileAttributesW(childPath.c_str(), ca);
+        DeleteFileW(tmp.c_str()); epr(L"ERROR: cannot replace %ls\n", childPath.c_str()); return 25;
+    }
+    if (ca != INVALID_FILE_ATTRIBUTES && (ca & FILE_ATTRIBUTE_READONLY)) SetFileAttributesW(childPath.c_str(), ca);
+    if (verbose) pr(L"Merged %zu chunk(s) of %ls into %ls (it no longer needs the deleted snapshot).\n", need.size(), nameOf(parentPath).c_str(), nameOf(childPath).c_str());
+    return 0;
+}
+static int deleteSnapshot(const std::wstring& path, bool verbose) {
+    SkHeader H;
+    if (!imageHeader(path, H)) { epr(L"ERROR: cannot read %ls\n", path.c_str()); return 2; }
+    if (H.attrFlags & HF_LOCKED) { epr(L"ERROR: %ls is locked.\n", path.c_str()); return 21; }
+    if (H.version == SK_VERSION3) {
+        std::vector<std::wstring> kids;
+        for (auto& d : allStores()) for (auto& e : listImages(d))
+            if (e.h.version == SK_VERSION3 && memcmp(e.h.parentId, H.snapId, 16) == 0 && _wcsicmp(e.path.c_str(), path.c_str()) != 0) kids.push_back(e.path);
+        for (auto& k : kids) if (int rc = mergeIntoChild(path, k, verbose)) return rc;
+    }
+    if (!DeleteFileW(path.c_str())) { epr(L"ERROR: cannot delete %ls (error %lu)\n", path.c_str(), GetLastError()); return 2; }
+    return 0;
+}
 static int cmdDelete(const std::wstring& storeOpt, const std::wstring& sel) {
     std::wstring img = pickImage(readStores(storeOpt), sel);
     SkHeader H;
@@ -1130,10 +2053,105 @@ static int cmdDelete(const std::wstring& storeOpt, const std::wstring& sel) {
         epr(L"ERROR: snapshot %ls is locked. Run 'snapkit unlock %ls' first.\n", sel.c_str(), sel.c_str()); return 21;
     }
     if (int rc = requirePassword(L"delete")) return rc;
-    if (!DeleteFileW(img.c_str())) die(L"delete");
-    pr(L"Deleted %ls\n", img.c_str());
+    int rc = deleteSnapshot(img, true);
+    if (rc == 0) pr(L"Deleted %ls\n", img.c_str());
+    return rc;
+}
+
+// ---- GFS retention: newest per day for D days, per ISO week for W weeks, per month for M months (+ newest + locked)
+static uint64_t localFt(uint64_t ft) { FILETIME a, b; a.dwLowDateTime = (DWORD)ft; a.dwHighDateTime = (DWORD)(ft >> 32); FileTimeToLocalFileTime(&a, &b); return ((uint64_t)b.dwHighDateTime << 32) | b.dwLowDateTime; }
+static const uint64_t FT_DAY = 864000000000ull;
+static void ymd(uint64_t ft, int& y, int& m, int& d, int& dow) {     // dow: 1 = Monday .. 7 = Sunday
+    FILETIME f; f.dwLowDateTime = (DWORD)ft; f.dwHighDateTime = (DWORD)(ft >> 32); SYSTEMTIME s; FileTimeToSystemTime(&f, &s);
+    y = s.wYear; m = s.wMonth; d = s.wDay; dow = s.wDayOfWeek == 0 ? 7 : s.wDayOfWeek;
+}
+static int isoWeekKey(uint64_t ft) {
+    int y, m, d, dow; ymd(ft, y, m, d, dow);
+    uint64_t thu = ft - (uint64_t)(dow - 1) * FT_DAY + 3 * FT_DAY;      // Thursday of the same ISO week
+    int ty, tm, td, tdow; ymd(thu, ty, tm, td, tdow);
+    static const int cum[] = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
+    int yday = cum[tm - 1] + td + ((tm > 2 && ((ty % 4 == 0 && ty % 100 != 0) || ty % 400 == 0)) ? 1 : 0);
+    return ty * 100 + (yday - 1) / 7 + 1;
+}
+// times = local FILETIMEs sorted newest first. true = keep
+static std::vector<bool> gfsSelect(const std::vector<uint64_t>& times, const std::vector<bool>& locked, int D, int W, int M) {
+    std::vector<bool> keep(times.size(), false);
+    if (!times.empty()) keep[0] = true;
+    for (size_t i = 0; i < times.size(); ++i) if (locked[i]) keep[i] = true;
+    auto pass = [&](int limit, const std::function<int(uint64_t)>& key) {
+        int n = 0, lastK = -1;
+        for (size_t i = 0; i < times.size() && n < limit; ++i) {
+            int k = key(times[i]);
+            if (k != lastK) { keep[i] = true; ++n; lastK = k; }
+        }
+    };
+    pass(D, [](uint64_t t) { int y, m, d, w; ymd(t, y, m, d, w); return y * 10000 + m * 100 + d; });
+    pass(W, isoWeekKey);
+    pass(M, [](uint64_t t) { int y, m, d, w; ymd(t, y, m, d, w); return y * 100 + m; });
+    return keep;
+}
+static int pruneGfs(const std::wstring& dir, uint64_t serial, int D, int W, int M, bool dryRun) {
+    std::vector<ImgEntry> v;
+    for (auto& e : listImages(dir)) if (e.h.volumeSerial == serial && e.h.complete) v.push_back(e);
+    std::sort(v.begin(), v.end(), [](const ImgEntry& a, const ImgEntry& b) { return a.h.createdFileTime > b.h.createdFileTime; });
+    std::vector<uint64_t> t; std::vector<bool> lk;
+    for (auto& e : v) { t.push_back(localFt(e.h.createdFileTime)); lk.push_back((e.h.attrFlags & HF_LOCKED) != 0); }
+    auto keep = gfsSelect(t, lk, D, W, M);
+    int removed = 0, failed = 0;
+    for (size_t i = 0; i < v.size(); ++i) {          // newest first: middle snapshots merge cheaply into their newer child
+        if (keep[i]) continue;
+        pr(L"GFS: %ls %ls  (%ls)\n", dryRun ? L"would remove" : L"removing", fmtTime(v[i].h.createdFileTime).c_str(), nameOf(v[i].path).c_str());
+        if (!dryRun) { if (deleteSnapshot(v[i].path, false) == 0) ++removed; else ++failed; }
+        else ++removed;
+    }
+    if (removed || failed || dryRun) pr(L"GFS retention (%d daily / %d weekly / %d monthly): %zu kept, %d %ls%ls\n", D, W, M,
+        v.size() - removed - failed, removed, dryRun ? L"would be removed" : L"removed", failed ? L" (some could not be removed)" : L"");
+    return failed ? 25 : 0;
+}
+
+// ---- alerts: %ProgramData%\SnapKit\alerts.log + a message box on the user's desktop (also from the SYSTEM task)
+static void notifyUser(const std::wstring& text, bool popup) {
+    SYSTEMTIME st; GetLocalTime(&st); wchar_t ts[40];
+    swprintf(ts, 40, L"%04u-%02u-%02u %02u:%02u  ", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+    std::wstring pd = pdDir();
+    if (!pd.empty()) {
+        CreateDirectoryW(pd.c_str(), nullptr);
+        HANDLE h = CreateFileW((pd + L"\\alerts.log").c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, 0, nullptr);
+        if (h != INVALID_HANDLE_VALUE) { std::string u = toUtf8(ts + text + L"\r\n"); DWORD w; WriteFile(h, u.data(), (DWORD)u.size(), &w, nullptr); CloseHandle(h); }
+    }
+    epr(L"ALERT: %ls\n", text.c_str());
+    if (popup) {
+        std::wstring title = L"SnapKit - Developed by Anis Ansari";
+        DWORD resp = 0;
+        WTSSendMessageW(WTS_CURRENT_SERVER_HANDLE, WTSGetActiveConsoleSessionId(), &title[0], (DWORD)(title.size() * 2),
+                        (LPWSTR)text.c_str(), (DWORD)(text.size() * 2), MB_OK | MB_ICONWARNING, 0, &resp, FALSE);
+    }
+}
+// 0 = enough space, 31 = low
+static int checkStoreSpace(const std::wstring& dir, bool notify, bool print) {
+    uint64_t total = totalBytesOf(dir), fr = freeBytesOf(dir);
+    auto imgs = listImages(dir);
+    uint64_t sum = 0, incSum = 0, incN = 0, lastFull = 0;
+    for (auto it = imgs.rbegin(); it != imgs.rend(); ++it) {
+        sum += it->h.storedBytes;
+        if (isIncremental(it->h)) { if (incN < 3) { incSum += it->h.storedBytes; ++incN; } }
+        else if (!lastFull) lastFull = it->h.storedBytes;
+    }
+    uint64_t need = incN ? std::max<uint64_t>(1ull << 30, 3 * incSum / incN) : std::max<uint64_t>(1ull << 30, lastFull * 7 / 10);
+    bool low = total && (fr < need || fr < total / 10);
+    if (g_opt.tsv && print) pr(L"%ls\t%llu\t%llu\t%llu\t%llu\t%zu\t%ls\n", dir.c_str(), (unsigned long long)total, (unsigned long long)fr,
+                               (unsigned long long)need, (unsigned long long)sum, imgs.size(), low ? L"LOW" : L"OK");
+    else if (print) pr(L"%ls  %ls  free %ls of %ls, %zu snapshot(s) %ls, next snapshot needs ~%ls\n", low ? L"LOW " : L"OK  ", dir.c_str(),
+                       gb(fr).c_str(), gb(total).c_str(), imgs.size(), gb(sum).c_str(), gb(need).c_str());
+    if (low) {
+        notifyUser(L"Low space on the snapshot store " + dir + L": " + gb(fr) + L" free of " + gb(total) + L", the next snapshot needs about " + gb(need) +
+                   L". Advice: 1) move the store to a bigger disk (snapkit store-move, or Stores > Move store in the app); "
+                   L"2) delete old snapshots or turn on GFS retention (snapkit retention gfs); 3) use Max compression (snapkit config level max).", notify);
+        return 31;
+    }
     return 0;
 }
+
 static int cmdVolumes() {
     if (g_opt.tsv) {
         for (auto& v : enumVolumes())
@@ -1148,6 +2166,15 @@ static int cmdVolumes() {
 }
 
 // ---------------------------------------------------------------- stores, disks, rescue helpers
+static void copyStoreSideFiles(const std::wstring& dir) {          // what WinPE needs next to the snapshots
+    SkAuth au; if (loadAuth(au)) writeBytes(dir + L"\\auth.dat", &au, sizeof(au));
+    if (fileExists(pdDir() + L"\\exclude.txt")) writeLines(dir + L"\\exclude.txt", readLines(pdDir() + L"\\exclude.txt"));
+}
+static bool writeMarker(const std::wstring& dir) {
+    CreateDirectoryW(dir.c_str(), nullptr);
+    const char txt[] = "SnapKit snapshot store. Do not delete this folder.\r\n";
+    return writeBytes(dir + L"\\" + STORE_MARK, txt, sizeof(txt) - 1);
+}
 static int cmdStoreInit(const std::wstring& vol, bool makeDefault) {
     std::wstring letter = normLetter(vol), root = letter + L"\\";
     if (!fileExists(root)) { epr(L"ERROR: drive %ls not found.\n", letter.c_str()); return 4; }
@@ -1159,38 +2186,39 @@ static int cmdStoreInit(const std::wstring& vol, bool makeDefault) {
     wchar_t win[MAX_PATH]; GetWindowsDirectoryW(win, MAX_PATH);
     if (towupper(win[0]) == letter[0]) { epr(L"ERROR: %ls is the Windows drive. Use another drive for snapshots.\n", letter.c_str()); return 4; }
     std::wstring dir = root + STORE_DIR;
-    CreateDirectoryW(dir.c_str(), nullptr);
-    HANDLE h = CreateFileW((dir + L"\\" + STORE_MARK).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
-    if (h == INVALID_HANDLE_VALUE) die(L"write store marker");
-    const char txt[] = "SnapKit snapshot store. Do not delete this folder.\r\n";
-    DWORD w; WriteFile(h, txt, sizeof(txt) - 1, &w, nullptr); CloseHandle(h);
+    if (!writeMarker(dir)) die(L"write store marker");
     if (g_opt.encrypt) {
         const char t[] = "New snapshots in this store are encrypted (AES-256-GCM).\r\n";
         writeBytes(dir + L"\\encrypt.on", t, sizeof(t) - 1);
         pr(L"Encryption ON for new snapshots in this store.\n");
     } else if (g_opt.noEncrypt) DeleteFileW((dir + L"\\encrypt.on").c_str());
-    { SkAuth au; if (loadAuth(au)) writeBytes(dir + L"\\auth.dat", &au, sizeof(au)); }   // WinPE needs the password check there too
+    copyStoreSideFiles(dir);
+    std::wstring vg = volumeOf(root);                       // store by volume GUID: survives a letter change (and a hidden partition)
+    std::wstring target = (vg.empty() ? root : vg) + STORE_DIR;
     if (makeDefault) {
-        std::wstring cp = configPath();
-        std::wstring vg = volumeOf(root);                       // store by volume GUID: survives a letter change
-        std::wstring target = (vg.empty() ? root : vg) + STORE_DIR;
-        CreateDirectoryW(cp.substr(0, cp.find_last_of(L'\\')).c_str(), nullptr);
-        HANDLE c = CreateFileW(cp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
-        if (c == INVALID_HANDLE_VALUE) die(L"write config");
-        std::string a(target.begin(), target.end()); a += "\r\n";
-        WriteFile(c, a.data(), (DWORD)a.size(), &w, nullptr); CloseHandle(c);
+        if (!writeDefaultStore(target)) die(L"write config");
         pr(L"Default store for new snapshots: %ls\n", target.c_str());
     }
-    ULARGE_INTEGER fr{}; GetDiskFreeSpaceExW(root.c_str(), &fr, nullptr, nullptr);
-    pr(L"Store ready on %ls (%ls, %ls free).\n", letter.c_str(), fs.c_str(), gb(fr.QuadPart).c_str());
+    if (!g_opt.forDrive.empty()) {                          // 0.5b: this store holds the snapshots of these drives (cross-store)
+        auto m = loadStoreMap();
+        std::wstring cur;
+        for (wchar_t c : g_opt.forDrive + L",") { if (c == L',' || c == L' ') { if (!cur.empty()) { m[normLetter(cur)] = target; pr(L"Snapshots of %ls go to %ls\n", normLetter(cur).c_str(), target.c_str()); } cur.clear(); } else cur += c; }
+        saveStoreMap(m);
+    }
+    pr(L"Store ready on %ls (%ls, %ls free).\n", letter.c_str(), fs.c_str(), gb(freeBytesOf(root)).c_str());
     return 0;
 }
 static int cmdStores() {
     std::wstring def = readDefaultStore();
+    auto m = loadStoreMap();
     for (auto& d : allStores()) {
-        ULARGE_INTEGER fr{}; GetDiskFreeSpaceExW(d.c_str(), &fr, nullptr, nullptr);
-        pr(L"%ls  free %ls  %zu snapshot(s)%ls\n", d.c_str(), gb(fr.QuadPart).c_str(), listImages(d).size(),
-                _wcsicmp(def.c_str(), d.c_str()) == 0 ? L"  [default]" : L"");
+        std::wstring forDrives;
+        for (auto& kv : m) if (_wcsicmp(kv.second.c_str(), d.c_str()) == 0) forDrives += L" " + kv.first;
+        if (g_opt.tsv) { pr(L"%ls\t%llu\t%llu\t%zu\t%d\t%ls\t%ls\n", d.c_str(), (unsigned long long)freeBytesOf(d), (unsigned long long)totalBytesOf(d),
+                            listImages(d).size(), _wcsicmp(def.c_str(), d.c_str()) == 0 ? 1 : 0, isUnc(d) ? L"NAS" : L"disk", trim(forDrives).c_str()); continue; }
+        pr(L"%ls  free %ls  %zu snapshot(s)%ls%ls%ls%ls\n", d.c_str(), gb(freeBytesOf(d)).c_str(), listImages(d).size(),
+                _wcsicmp(def.c_str(), d.c_str()) == 0 ? L"  [default]" : L"", isUnc(d) ? L"  [NAS]" : L"",
+                forDrives.empty() ? L"" : L"  [for", forDrives.empty() ? L"" : (forDrives + L"]").c_str());
     }
     return 0;
 }
@@ -1203,6 +2231,13 @@ static int cmdInfo(const std::wstring& storeOpt, const std::wstring& sel) {
     // machine readable, for rescue.cmd:  for /f "tokens=1,* delims==" %a in ('snapkit info 3') do set SK_%a=%b
     pr(L"FILE=%ls\nLETTER=%ls\nSIZE_MB=%llu\nLABEL=%ls\nDATE=%ls\n", img.c_str(), H.sourceLetter,
             (unsigned long long)((H.volumeBytes + 1048575) / 1048576), H.sourceLabel, fmtTime(H.createdFileTime).c_str());
+    std::wstring parent;
+    if (isIncremental(H)) { parent = findImageById(H.parentId, dirOf(img)); if (parent.empty()) parent = L"MISSING (taken " + fmtTime(H.parentTime) + L")"; }
+    pr(L"FORMAT=%u\nKIND=%ls\nPARENT=%ls\nDEPTH=%u\nCOMPRESSION=%ls\nLEVEL=%d\nSTORED_MB=%llu\nUSED_CHUNKS=%llu\nINHERITED_CHUNKS=%llu\nEXCLUDED_CHUNKS=%llu\nENCRYPTED=%d\nLOCKED=%d\n",
+       H.version, H.version != SK_VERSION3 ? L"full" : (isIncremental(H) ? L"incremental" : L"full"), parent.c_str(), H.chainDepth,
+       H.version == SK_VERSION3 ? L"zstd" : L"lznt1", H.compLevel, (unsigned long long)(H.storedBytes >> 20),
+       (unsigned long long)H.usedChunks, (unsigned long long)H.inheritedChunks, (unsigned long long)H.excludedChunks,
+       (H.attrFlags & HF_ENCRYPTED) ? 1 : 0, (H.attrFlags & HF_LOCKED) ? 1 : 0);
     return 0;
 }
 static int diskNumberOf(const std::wstring& volPathOrLetter) {
@@ -1558,6 +2593,463 @@ static int cmdStoreEncrypt(const std::wstring& storeOpt, const std::wstring& ono
 }
 
 // built-in crypto self test (CI): SHA-256, PBKDF2 (CNG vs own), AES-GCM (NIST vectors + tamper), ECDSA, base32
+// ---------------------------------------------------------------- 0.5b commands: store map / plan / move, space, NAS
+static int diskOfPath(const std::wstring& p) {
+    if (isUnc(p)) return -1;
+    std::wstring v = volumeOf(p);
+    return v.empty() ? -1 : diskNumberOf(v);
+}
+// canonical form of a store folder: "\\?\volume{guid}\rel" (lower case) or the UNC path
+static std::wstring canonDir(const std::wstring& d) {
+    if (isUnc(d)) return lower(nasStoreDir(d));
+    wchar_t vp[MAX_PATH] = {0};
+    std::wstring v = volumeOf(d);
+    if (v.empty() || !GetVolumePathNameW(d.c_str(), vp, MAX_PATH)) return lower(d);
+    std::wstring rel = d.substr(std::min(d.size(), wcslen(vp)));
+    return lower(v + rel);
+}
+static std::wstring storeArg(const std::wstring& a) {          // "E:" / "E:\x" / UNC / volume path / "default"
+    if (_wcsicmp(a.c_str(), L"default") == 0 || _wcsicmp(a.c_str(), L"auto") == 0) return resolveStoreDir(L"auto");
+    if (isUnc(a)) return nasStoreDir(a);
+    if (a.size() <= 3 && a.size() >= 2 && a[1] == L':') return normLetter(a) + L"\\" + STORE_DIR;
+    std::wstring r = a; while (r.size() > 3 && r.back() == L'\\') r.pop_back();
+    if (r.rfind(L"\\\\?\\Volume", 0) == 0 && r.find(L'\\', 4) == r.size() - 1) r += STORE_DIR;
+    return r;
+}
+static int cmdStoreMap(const std::vector<std::wstring>& a) {
+    auto m = loadStoreMap();
+    if (a.size() >= 2) {
+        std::wstring d = normLetter(a[0]);
+        if (_wcsicmp(a[1].c_str(), L"auto") == 0 || _wcsicmp(a[1].c_str(), L"clear") == 0) { m.erase(d); pr(L"%ls: default store again.\n", d.c_str()); }
+        else {
+            std::wstring dir = storeArg(a[1]);
+            if (!nasReady(dir) || !fileExists(dir + L"\\" + STORE_MARK)) { epr(L"ERROR: %ls is not a SnapKit store (run store-init / nas-add first).\n", dir.c_str()); return 4; }
+            std::wstring v = volumeOf(dir);
+            m[d] = isUnc(dir) || v.empty() ? dir : canonDir(dir);
+            pr(L"Snapshots of %ls go to %ls\n", d.c_str(), m[d].c_str());
+        }
+        saveStoreMap(m);
+        return 0;
+    }
+    if (m.empty()) pr(L"No per-drive stores: every drive uses the default store.\n");
+    for (auto& kv : m) pr(g_opt.tsv ? L"%ls\t%ls\n" : L"%ls -> %ls\n", kv.first.c_str(), kv.second.c_str());
+    return 0;
+}
+// 2-disk PC: C: snapshots on disk 2, D: snapshots on disk 1, so one dead disk never takes its own snapshots
+static int cmdStorePlan(std::vector<std::wstring> drives) {
+    if (drives.empty()) drives = autoDrives();
+    std::vector<std::pair<std::wstring, int>> stores;
+    for (auto& s : allStores()) if (!isUnc(s)) stores.push_back({s, diskOfPath(s)});
+    std::set<int> protDisks;
+    for (auto& d : drives) protDisks.insert(diskNumberOf(normLetter(d)));
+    auto m = loadStoreMap();
+    int missing = 0;
+    pr(g_opt.tsv ? L"" : L"Drive  Disk  ->  Store disk  Store\n");
+    for (auto& dr : drives) {
+        std::wstring d = normLetter(dr); int disk = diskNumberOf(d);
+        const std::pair<std::wstring, int>* pick = nullptr; std::wstring mode = L"same-disk";
+        for (auto& s : stores) if (s.second != disk && s.second >= 0 && protDisks.count(s.second)) { pick = &s; mode = L"cross"; break; }
+        if (!pick) for (auto& s : stores) if (s.second != disk && s.second >= 0) { pick = &s; mode = L"other-disk"; break; }
+        if (!pick) for (auto& s : stores) if (s.second == disk) { pick = &s; mode = L"same-disk"; break; }
+        if (g_opt.tsv) pr(L"%ls\t%d\t%d\t%ls\t%ls\n", d.c_str(), disk, pick ? pick->second : -1, pick ? pick->first.c_str() : L"", pick ? mode.c_str() : L"none");
+        else if (pick) pr(L"%-5ls  %-4d  ->  %-10d  %ls  (%ls)\n", d.c_str(), disk, pick->second, pick->first.c_str(), mode.c_str());
+        else { pr(L"%-5ls  %-4d  ->  no store yet: SnapKitSetup creates a hidden store partition on another disk\n", d.c_str(), disk); ++missing; }
+        if (g_opt.apply && pick) m[d] = canonDir(pick->first);
+    }
+    if (protDisks.size() >= 2 && !g_opt.tsv) pr(L"Two or more disks: cross-store is the default (each drive's snapshots live on another disk).\n");
+    if (g_opt.apply) { saveStoreMap(m); pr(L"Store plan applied.\n"); }
+    return missing ? 4 : 0;
+}
+static bool verifyOwn(const std::wstring& path, std::wstring& err) {
+    Img im;
+    if (!openImg(path, im, err)) return false;
+    std::vector<MapEnt> map;
+    if (im.H.version == SK_VERSION3 && !loadMap(im, map, err)) return false;
+    std::vector<uint8_t> payload(im.H.chunkSize + MAX_STORED_EXTRA), raw(im.H.chunkSize);
+    for (auto& r : im.recs) {
+        SkRecord rec;
+        if (!readRec(im, r.second, rec, payload)) { err = L"cannot read a record"; return false; }
+        if (const wchar_t* e = decodeChunk(im.H, im.gcm.get(), rec, payload.data(), raw.data())) { err = e; return false; }
+        if (!map.empty() && (xxh64(raw.data(), rec.rawSize) != map[(size_t)rec.index].hash || pCrc(0, raw.data(), rec.rawSize) != map[(size_t)rec.index].crc)) { err = L"fingerprint mismatch"; return false; }
+    }
+    return true;
+}
+// copy + verify every snapshot to another disk, switch the default, then free the old store
+static int cmdStoreMove(const std::wstring& srcArg, const std::wstring& dstArg) {
+    std::wstring src = storeArg(srcArg), dst = storeArg(dstArg);
+    if (!nasReady(src) || !fileExists(src)) { epr(L"ERROR: source store %ls not found.\n", src.c_str()); return 4; }
+    if (canonDir(src) == canonDir(dst)) { epr(L"ERROR: source and destination are the same store.\n"); return 4; }
+    if (!isUnc(dst)) {
+        std::wstring root = dst.substr(0, 3);
+        if (dst.size() >= 2 && dst[1] == L':') {
+            if (!fileExists(root)) { epr(L"ERROR: drive %ls not found.\n", root.c_str()); return 4; }
+            wchar_t win[MAX_PATH]; GetWindowsDirectoryW(win, MAX_PATH);
+            if (towupper(win[0]) == towupper(dst[0])) { epr(L"ERROR: %lc: is the Windows drive. Move the store to another disk.\n", dst[0]); return 4; }
+            std::wstring fs = fsOf(root);
+            if (_wcsnicmp(fs.c_str(), L"FAT", 3) == 0 || fs.empty()) { epr(L"ERROR: %ls is %ls - format it as NTFS first.\n", root.c_str(), fs.empty() ? L"unformatted" : fs.c_str()); return 4; }
+        }
+    } else if (!nasReady(dst)) { epr(L"ERROR: cannot reach %ls (add it with nas-add first).\n", dst.c_str()); return 4; }
+    if (!writeMarker(dst)) { epr(L"ERROR: cannot write to %ls\n", dst.c_str()); return 4; }
+    auto imgs = listImages(src);
+    uint64_t total = 0;
+    for (auto& e : imgs) { WIN32_FILE_ATTRIBUTE_DATA d; if (GetFileAttributesExW(e.path.c_str(), GetFileExInfoStandard, &d)) total += ((uint64_t)d.nFileSizeHigh << 32) | d.nFileSizeLow; }
+    if (freeBytesOf(dst) < total + (64ull << 20)) { epr(L"ERROR: %ls has %ls free, the snapshots need %ls.\n", dst.c_str(), gb(freeBytesOf(dst)).c_str(), gb(total).c_str()); return 27; }
+    pr(L"Moving %zu snapshot(s) (%ls) from %ls to %ls\n", imgs.size(), gb(total).c_str(), src.c_str(), dst.c_str());
+    std::vector<std::wstring> moved;
+    for (auto& e : imgs) {
+        std::wstring name = nameOf(e.path), part = dst + L"\\" + name + L".part", fin = dst + L"\\" + name;
+        pr(L"  copy %ls ... ", name.c_str());
+        if (!CopyFileW(e.path.c_str(), part.c_str(), FALSE)) { pr(L"\n"); epr(L"ERROR: copy failed (error %lu). The old store is unchanged.\n", GetLastError()); return 27; }
+        std::wstring err;
+        if (!verifyOwn(part, err)) { pr(L"\n"); epr(L"ERROR: the copy of %ls does not verify (%ls). The old store is unchanged.\n", name.c_str(), err.c_str()); DeleteFileW(part.c_str()); return 8; }
+        if (!MoveFileExW(part.c_str(), fin.c_str(), MOVEFILE_REPLACE_EXISTING)) { epr(L"ERROR: rename failed.\n"); return 27; }
+        pr(L"verified\n");
+        moved.push_back(e.path);
+    }
+    for (auto f : {L"auth.dat", L"exclude.txt", L"encrypt.on"}) if (fileExists(src + L"\\" + f)) CopyFileW((src + L"\\" + f).c_str(), (dst + L"\\" + f).c_str(), FALSE);
+    // switch: default store and per-drive map entries that pointed to the old store
+    std::wstring cs = canonDir(src), cdst = isUnc(dst) ? dst : canonDir(dst);
+    std::wstring eff = readDefaultStore();
+    bool wasDefault = (!eff.empty() && canonDir(eff) == cs) || (eff.empty() && canonDir(resolveStoreDir(L"auto")) == cs);
+    if (wasDefault) { writeDefaultStore(cdst); pr(L"Default store is now %ls\n", cdst.c_str()); }
+    auto m = loadStoreMap(); bool mc = false;
+    for (auto& kv : m) if (canonDir(kv.second) == cs) { kv.second = cdst; mc = true; pr(L"Snapshots of %ls now go to %ls\n", kv.first.c_str(), cdst.c_str()); }
+    if (mc) saveStoreMap(m);
+    if (g_opt.keepOld) { pr(L"Done. The old copies were kept (--keep-old).\n"); return 0; }
+    uint64_t freed = 0;
+    for (auto& p : moved) {
+        WIN32_FILE_ATTRIBUTE_DATA d;
+        if (GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &d)) {
+            if (d.dwFileAttributes & FILE_ATTRIBUTE_READONLY) SetFileAttributesW(p.c_str(), d.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY);
+            if (DeleteFileW(p.c_str())) freed += ((uint64_t)d.nFileSizeHigh << 32) | d.nFileSizeLow;
+        }
+    }
+    bool hiddenStore = false;
+    for (auto& v : enumVolumes()) if (_wcsicmp(v.label.c_str(), STORE_LABEL) == 0 && canonDir(v.guidPath + STORE_DIR) == cs) hiddenStore = true;
+    if (!hiddenStore) { DeleteFileW((src + L"\\" + STORE_MARK).c_str()); for (auto f : {L"auth.dat", L"exclude.txt", L"encrypt.on"}) DeleteFileW((src + L"\\" + f).c_str()); RemoveDirectoryW(src.c_str()); }
+    pr(L"Done: %zu snapshot(s) moved and verified, %ls freed on the old store.\n", moved.size(), gb(freed).c_str());
+    return 0;
+}
+static int cmdSpace(const std::wstring& storeOpt) {
+    int rc = 0;
+    for (auto& d : readStores(storeOpt)) if (checkStoreSpace(d, g_opt.notify, true)) rc = 31;
+    return rc;
+}
+static std::wstring nasPasswordInput() {
+    std::wstring p;
+    if (envPassword(L"SK_NAS_PASSWORD", p)) return p;
+    if (stdinIsConsole() && readHidden(L"Password for the network share: ", p)) return p;
+    return L"";
+}
+static int cmdNasAdd(const std::wstring& uncIn, bool makeDefault, const std::wstring& passArg, bool havePass) {
+    std::wstring unc = uncIn; while (unc.size() > 2 && unc.back() == L'\\') unc.pop_back();
+    if (!isUnc(unc) || unc.find(L'\\', 2) == std::wstring::npos) { epr(L"ERROR: give the share as \\\\server\\share or \\\\server\\share\\folder\n"); return 1; }
+    NasEntry e{unc, g_opt.user, havePass ? passArg : (g_opt.user.empty() ? L"" : nasPasswordInput())};
+    DWORD rc = nasConnect(e);
+    if (rc) { epr(L"ERROR: cannot connect to %ls (Windows error %lu - check the user name, password and that the share exists).\n", shareRoot(unc).c_str(), rc); return 4; }
+    std::wstring dir = nasStoreDir(unc);
+    CreateDirectoryW(unc.c_str(), nullptr);
+    if (!writeMarker(dir)) { epr(L"ERROR: cannot write to %ls (error %lu) - the user needs write access.\n", dir.c_str(), GetLastError()); return 4; }
+    auto all = loadNas();
+    all.erase(std::remove_if(all.begin(), all.end(), [&](const NasEntry& x) { return _wcsicmp(x.unc.c_str(), unc.c_str()) == 0; }), all.end());
+    all.push_back(e);
+    if (!saveNas(all)) { epr(L"ERROR: could not save the credentials (DPAPI).\n"); return 4; }
+    SecureZeroMemory(&e.pass[0], e.pass.size() * sizeof(wchar_t));
+    copyStoreSideFiles(dir);
+    if (makeDefault) { writeDefaultStore(dir); pr(L"Default store for new snapshots: %ls\n", dir.c_str()); }
+    if (!g_opt.forDrive.empty()) { auto m = loadStoreMap(); m[normLetter(g_opt.forDrive)] = dir; saveStoreMap(m); pr(L"Snapshots of %ls go to %ls\n", normLetter(g_opt.forDrive).c_str(), dir.c_str()); }
+    pr(L"NAS store ready: %ls (%ls free). Credentials saved encrypted (DPAPI, this PC only).\n", dir.c_str(), gb(freeBytesOf(dir)).c_str());
+    return 0;
+}
+static int cmdNasList() {
+    auto all = loadNas();
+    if (all.empty() && !g_opt.tsv) pr(L"No network stores.\n");
+    for (auto& e : all) {
+        bool ok = nasReady(nasStoreDir(e.unc));
+        pr(g_opt.tsv ? L"%ls\t%ls\t%ls\n" : L"%ls  user %ls  %ls\n", e.unc.c_str(), e.user.empty() ? L"(current)" : e.user.c_str(), ok ? L"reachable" : L"NOT reachable");
+    }
+    return 0;
+}
+static int cmdNasRemove(const std::wstring& uncIn) {
+    std::wstring unc = uncIn; while (unc.size() > 2 && unc.back() == L'\\') unc.pop_back();
+    auto all = loadNas(); size_t n = all.size();
+    all.erase(std::remove_if(all.begin(), all.end(), [&](const NasEntry& x) { return _wcsicmp(x.unc.c_str(), unc.c_str()) == 0; }), all.end());
+    if (all.size() == n) { epr(L"ERROR: %ls is not a saved network store.\n", unc.c_str()); return 1; }
+    saveNas(all);
+    WNetCancelConnection2W(shareRoot(unc).c_str(), 0, TRUE);
+    pr(L"Network store removed (the snapshots on the share were not deleted).\n");
+    return 0;
+}
+
+// ---------------------------------------------------------------- 0.5b Disk Health Guard (SMART)
+static int cmdHealth() {
+    int worst = sksmart::OK, disks = 0;
+    std::wstring logText;
+    for (int i = 0; i < 64; ++i) {
+        sksmart::DiskHealth d;
+        if (!sksmart::readDisk(i, d)) continue;
+        ++disks;
+        std::wstring findings;
+        for (auto& f : d.findings) { if (!findings.empty()) findings += L"; "; findings += fromUtf8(f.text); }
+        std::wstring stName = fromUtf8(sksmart::statusName(d.status)), src = fromUtf8(d.source), note = fromUtf8(d.note);
+        if (g_opt.tsv) pr(L"%d\t%ls\t%ls\t%ls\t%d\t%llu\t%ls\n", i, stName.c_str(), src.c_str(), d.model.c_str(), d.tempC,
+                          (unsigned long long)d.powerOnHours, d.status == sksmart::UNKNOWN ? note.c_str() : findings.c_str());
+        else {
+            pr(L"Disk %d  %-28ls %-5ls %-10ls  %-8ls", i, d.model.c_str(), busName(d.bus), gb(d.sizeBytes).c_str(), stName.c_str());
+            if (d.status == sksmart::UNKNOWN) pr(L"  %ls\n", note.c_str());
+            else {
+                if (d.tempC >= 0) pr(L"  temp %d C", d.tempC);
+                if (d.powerOnHours) pr(L"  power-on %llu h", (unsigned long long)d.powerOnHours);
+                pr(L"  (%ls)\n", src.c_str());
+                for (auto& f : d.findings) pr(L"    %ls: %ls\n", f.level >= 2 ? L"FAILING" : L"WARNING", fromUtf8(f.text).c_str());
+            }
+        }
+        if (d.status > worst) worst = d.status;
+        logText += L"disk " + std::to_wstring(i) + L" " + fromUtf8(sksmart::statusName(d.status)) + (findings.empty() ? L"" : L" (" + findings + L")") + L"; ";
+        if (d.status >= sksmart::WARNING && (g_opt.notify || g_opt.logToFile))
+            notifyUser(L"Disk Health Guard: disk " + std::to_wstring(i) + L" (" + d.model + L") is " + fromUtf8(sksmart::statusName(d.status)) + L": " + findings +
+                       L". Copy important files now, keep a snapshot on ANOTHER disk (snapkit store-move / store-plan) and replace this disk.", g_opt.notify);
+    }
+    if (!g_opt.tsv) pr(disks ? L"%d disk(s) checked. SMART is read with Windows' own IOCTLs (no driver).\n" : L"No disks found (run as Administrator).\n", disks);
+    if (g_opt.logToFile) {
+        SYSTEMTIME st; GetLocalTime(&st); wchar_t ts[40]; swprintf(ts, 40, L"%04u-%02u-%02u %02u:%02u  ", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+        HANDLE h = CreateFileW((pdDir() + L"\\health.log").c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, 0, nullptr);
+        if (h != INVALID_HANDLE_VALUE) { std::string u = toUtf8(ts + logText + L"\r\n"); DWORD w; WriteFile(h, u.data(), (DWORD)u.size(), &w, nullptr); CloseHandle(h); }
+    }
+    return worst == sksmart::FAILING ? 33 : worst == sksmart::WARNING ? 32 : 0;
+}
+
+// ---------------------------------------------------------------- 0.5b scheduled tasks (Task Scheduler XML via schtasks; no service)
+static std::wstring xmlEsc(const std::wstring& s) {
+    std::wstring r;
+    for (wchar_t c : s) { if (c == L'&') r += L"&amp;"; else if (c == L'<') r += L"&lt;"; else if (c == L'>') r += L"&gt;"; else if (c == L'"') r += L"&quot;"; else r += c; }
+    return r;
+}
+static const wchar_t* TASK_NAMES[][2] = { {L"snapshot", L"SnapKit Daily Snapshot"}, {L"verify", L"SnapKit Weekly Verify"}, {L"health", L"SnapKit Health Check"} };
+static std::wstring taskName(const std::wstring& kind) { for (auto& t : TASK_NAMES) if (kind == t[0]) return t[1]; return L""; }
+static int createTask(const std::wstring& name, const std::wstring& trigger, const std::wstring& args) {
+    wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring x =
+        L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n"
+        L"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n"
+        L"  <RegistrationInfo><Author>Anis Ansari</Author><Description>SnapKit - Developed by Anis Ansari - anis.ansari1991@gmail.com</Description></RegistrationInfo>\r\n"
+        L"  <Triggers>" + trigger + L"</Triggers>\r\n"
+        L"  <Principals><Principal id=\"Author\"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>\r\n"
+        L"  <Settings>\r\n"
+        L"    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n"
+        L"    <DisallowStartIfOnBatteries>true</DisallowStartIfOnBatteries>\r\n"
+        L"    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n"
+        L"    <AllowHardTerminate>true</AllowHardTerminate>\r\n"
+        L"    <StartWhenAvailable>true</StartWhenAvailable>\r\n"
+        L"    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n"
+        L"    <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>\r\n"
+        L"    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n"
+        L"    <Enabled>true</Enabled>\r\n"
+        L"    <Hidden>false</Hidden>\r\n"
+        L"    <RunOnlyIfIdle>false</RunOnlyIfIdle>\r\n"
+        L"    <WakeToRun>false</WakeToRun>\r\n"
+        L"    <ExecutionTimeLimit>PT12H</ExecutionTimeLimit>\r\n"
+        L"    <Priority>7</Priority>\r\n"
+        L"  </Settings>\r\n"
+        L"  <Actions Context=\"Author\"><Exec><Command>" + xmlEsc(exe) + L"</Command><Arguments>" + xmlEsc(args) + L"</Arguments></Exec></Actions>\r\n"
+        L"</Task>\r\n";
+    wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp);
+    std::wstring f = std::wstring(tmp) + L"snapkit-task.xml";
+    std::vector<uint8_t> b{0xFF, 0xFE};
+    for (wchar_t c : x) { b.push_back((uint8_t)(c & 0xFF)); b.push_back((uint8_t)(c >> 8)); }
+    if (!writeBytes(f, b.data(), b.size())) { epr(L"ERROR: cannot write %ls\n", f.c_str()); return 4; }
+    wchar_t sys[MAX_PATH]; GetSystemDirectoryW(sys, MAX_PATH);
+    std::string out;
+    int rc = runProcess(L"\"" + std::wstring(sys) + L"\\schtasks.exe\" /create /f /tn \"" + name + L"\" /xml \"" + f + L"\"", &out);
+    DeleteFileW(f.c_str());
+    if (rc) { epr(L"ERROR: schtasks failed (%d): %ls\n", rc, fromUtf8(out).c_str()); return 4; }
+    return 0;
+}
+static bool parseHHMM(const std::wstring& s, int& h, int& m) { return swscanf(s.c_str(), L"%d:%d", &h, &m) == 2 && h >= 0 && h < 24 && m >= 0 && m < 60; }
+static int cmdSchedule(const std::vector<std::wstring>& a) {
+    std::wstring sub = a.empty() ? L"list" : lower(a[0]);
+    wchar_t sys[MAX_PATH]; GetSystemDirectoryW(sys, MAX_PATH);
+    std::wstring schtasks = L"\"" + std::wstring(sys) + L"\\schtasks.exe\"";
+    if (sub == L"list") {
+        for (auto& t : TASK_NAMES) {
+            std::string out;
+            int rc = runProcess(schtasks + L" /query /tn \"" + t[1] + L"\" /fo LIST", &out);
+            std::wstring next;
+            if (rc == 0) { size_t p = out.find("Next Run Time:"); if (p != std::string::npos) { size_t e = out.find('\n', p); next = trim(fromUtf8(out.substr(p + 14, e - p - 14))); } }
+            pr(g_opt.tsv ? L"%ls\t%ls\t%ls\n" : L"%-9ls %-24ls %ls\n", t[0], t[1], rc == 0 ? (L"on, next run " + next).c_str() : L"off");
+        }
+        return 0;
+    }
+    if (sub == L"remove") {
+        std::wstring k = a.size() > 1 ? lower(a[1]) : L"all"; int rc = 0;
+        for (auto& t : TASK_NAMES) if (k == L"all" || k == t[0]) { std::string o; if (runProcess(schtasks + L" /delete /f /tn \"" + t[1] + L"\"", &o) == 0) pr(L"Removed: %ls\n", t[1]); else if (k != L"all") rc = 1; }
+        return rc;
+    }
+    std::wstring name = taskName(sub);
+    if (name.empty() || a.size() < 3) {
+        epr(L"usage: snapkit schedule snapshot daily HH:MM | verify weekly MON..SUN HH:MM | health daily HH:MM | list | remove <snapshot|verify|health|all>\n");
+        return 1;
+    }
+    std::wstring how = lower(a[1]), trig;
+    int h = 0, m = 0;
+    if (how == L"daily") {
+        if (!parseHHMM(a[2], h, m)) { epr(L"ERROR: time must be HH:MM\n"); return 1; }
+        wchar_t b[64]; swprintf(b, 64, L"2020-01-01T%02d:%02d:00", h, m);
+        trig = L"<CalendarTrigger><StartBoundary>" + std::wstring(b) + L"</StartBoundary><Enabled>true</Enabled><ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger>";
+    } else if (how == L"weekly" && a.size() >= 4) {
+        static const wchar_t* days[][2] = { {L"mon", L"Monday"}, {L"tue", L"Tuesday"}, {L"wed", L"Wednesday"}, {L"thu", L"Thursday"}, {L"fri", L"Friday"}, {L"sat", L"Saturday"}, {L"sun", L"Sunday"} };
+        std::wstring day;
+        for (auto& d : days) if (lower(a[2]).rfind(d[0], 0) == 0) day = d[1];
+        if (day.empty() || !parseHHMM(a[3], h, m)) { epr(L"ERROR: use weekly MON..SUN HH:MM\n"); return 1; }
+        wchar_t b[64]; swprintf(b, 64, L"2020-01-05T%02d:%02d:00", h, m);
+        trig = L"<CalendarTrigger><StartBoundary>" + std::wstring(b) + L"</StartBoundary><Enabled>true</Enabled><ScheduleByWeek><DaysOfWeek><" + day +
+               L" /></DaysOfWeek><WeeksInterval>1</WeeksInterval></ScheduleByWeek></CalendarTrigger>";
+    } else { epr(L"ERROR: use daily HH:MM or weekly DAY HH:MM\n"); return 1; }
+    std::wstring args = sub == L"snapshot" ? L"create auto --background --scheduled --desc \"Daily auto\""
+                      : sub == L"verify"   ? L"verify-all --log --background --notify"
+                                           : L"check --notify --log";
+    if (int rc = createTask(name, trig, args)) return rc;
+    pr(L"Scheduled: %ls (%ls %ls%ls%ls). Runs as SYSTEM at low priority, not on battery.\n", name.c_str(), how.c_str(), a[2].c_str(), a.size() > 3 ? L" " : L"", a.size() > 3 ? a[3].c_str() : L"");
+    return 0;
+}
+
+// ---------------------------------------------------------------- 0.5b verify-all (weekly auto-verify) + log
+static void appendLog(const std::wstring& file, const std::wstring& line) {
+    CreateDirectoryW(pdDir().c_str(), nullptr);
+    HANDLE h = CreateFileW((pdDir() + L"\\" + file).c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    std::string u = toUtf8(line + L"\r\n"); DWORD w; WriteFile(h, u.data(), (DWORD)u.size(), &w, nullptr); CloseHandle(h);
+}
+static std::wstring nowText() { SYSTEMTIME st; GetLocalTime(&st); wchar_t b[40]; swprintf(b, 40, L"%04u-%02u-%02u %02u:%02u", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute); return b; }
+static int cmdVerifyAll(const std::wstring& storeOpt) {
+    if (g_opt.background) setBackgroundPriority();
+    auto imgs = listImages(readStores(storeOpt));
+    int ok = 0, bad = 0; std::wstring badList;
+    for (size_t i = 0; i < imgs.size(); ++i) {
+        auto& e = imgs[i];
+        pr(L"[%zu/%zu] %ls\n", i + 1, imgs.size(), e.path.c_str());
+        g_lastErr = 0;
+        bool good = e.h.complete && processImage(e.path, INVALID_HANDLE_VALUE, nullptr);
+        if (good) ++ok; else { ++bad; badList += L" " + nameOf(e.path); }
+        if (g_opt.logToFile) appendLog(L"verify.log", nowText() + (good ? L"  OK    " : L"  FAIL  ") + nameOf(e.path) + L"  " + e.h.sourceLetter + L"  " + e.h.description);
+    }
+    std::wstring sum = L"verify-all: " + std::to_wstring(ok) + L" ok, " + std::to_wstring(bad) + L" failed (" + std::to_wstring(imgs.size()) + L" snapshots)";
+    if (g_opt.logToFile) appendLog(L"verify.log", nowText() + L"  " + sum);
+    pr(L"%ls\n", sum.c_str());
+    if (bad) notifyUser(L"Weekly verify found " + std::to_wstring(bad) + L" damaged snapshot(s):" + badList + L". Take a new snapshot and check the store disk (snapkit health).", g_opt.notify);
+    return bad ? 8 : 0;
+}
+static int cmdVerifyLog(int n) {
+    auto l = readLines(pdDir() + L"\\verify.log");
+    if (l.empty()) { pr(L"No verify has been logged yet.\n"); return 1; }
+    for (size_t i = l.size() > (size_t)n ? l.size() - n : 0; i < l.size(); ++i) pr(L"%ls\n", l[i].c_str());
+    return 0;
+}
+
+// ---------------------------------------------------------------- 0.5b exclude / config / retention / prune / licenses
+static int cmdExclude(const std::vector<std::wstring>& a) {
+    std::wstring sub = a.empty() ? L"list" : lower(a[0]);
+    bool isDef = false; auto lines = exclLines(&isDef);
+    if (sub == L"list") {
+        for (auto& l : lines) { ExclRule r; if (!parseRule(l, r)) continue;
+            pr(g_opt.tsv ? L"%ls\t%ls%ls\n" : L"  %-5ls %ls%ls\n", r.keep ? L"keep" : L"skip", r.drive.c_str(), r.path.c_str()); }
+        if (!g_opt.tsv) pr(isDef ? L"(default list)\n" : L"(%zu rule(s); 'snapkit exclude defaults' restores the default list)\n", lines.size());
+        return 0;
+    }
+    if (sub == L"defaults") { std::vector<std::wstring> v; for (auto s : DEFAULT_EXCLUDES) v.push_back(s); saveExclLines(v); pr(L"Default exclude list restored.\n"); return 0; }
+    if (sub == L"clear") { saveExclLines({}); pr(L"Exclude list cleared: everything is saved and restored.\n"); return 0; }
+    if ((sub == L"add" || sub == L"remove") && a.size() >= 2) {
+        std::wstring p = a[1]; ExclRule test;
+        std::wstring line = (g_opt.keepMode ? L"keep " : L"skip ") + p;
+        if (!parseRule(line, test)) { epr(L"ERROR: bad path %ls\n", p.c_str()); return 1; }
+        std::vector<std::wstring> out; bool found = false;
+        for (auto& l : lines) {
+            ExclRule r;
+            if (parseRule(l, r) && _wcsicmp(r.path.c_str(), test.path.c_str()) == 0 && _wcsicmp(r.drive.c_str(), test.drive.c_str()) == 0) { found = true; continue; }
+            out.push_back(l);
+        }
+        if (sub == L"add") { out.push_back(line); pr(L"Added: %ls\n", line.c_str()); }
+        else if (!found) { epr(L"ERROR: %ls is not in the exclude list.\n", p.c_str()); return 1; }
+        else pr(L"Removed: %ls\n", p.c_str());
+        saveExclLines(out);
+        return 0;
+    }
+    epr(L"usage: snapkit exclude list | add <path> [--keep] | remove <path> | defaults | clear\n");
+    return 1;
+}
+static const wchar_t* CONFIG_KEYS[][3] = {
+    {L"level", L"balanced", L"fast | balanced | max (zstd 1 / 7 / 19)"},
+    {L"incremental", L"on", L"on | off"},
+    {L"fullevery", L"30", L"a full snapshot after this many incrementals"},
+    {L"retention", L"gfs", L"gfs | keep"},
+    {L"gfs", L"7,4,12", L"daily,weekly,monthly"},
+    {L"keep", L"0", L"snapshots per drive when retention=keep (0 = no limit)"},
+    {L"notify", L"on", L"on | off (pop-up alerts)"},
+    {L"threads", L"0", L"compression threads (0 = automatic)"},
+};
+static int cmdConfig(const std::vector<std::wstring>& a) {
+    if (a.empty()) {
+        for (auto& k : CONFIG_KEYS) pr(g_opt.tsv ? L"%ls\t%ls\t%ls\n" : L"  %-12ls = %-10ls  %ls\n", k[0], setting(k[0], k[1]).c_str(), k[2]);
+        return 0;
+    }
+    std::wstring key = lower(a[0]);
+    const wchar_t* const* def = nullptr;
+    for (auto& k : CONFIG_KEYS) if (key == k[0]) def = k;
+    if (!def) { epr(L"ERROR: unknown setting %ls\n", key.c_str()); return 1; }
+    if (a.size() < 2) { pr(L"%ls\n", setting(key, def[1]).c_str()); return 0; }
+    std::wstring v = lower(a[1]);
+    bool ok = true;
+    if (key == L"level") ok = v == L"fast" || v == L"balanced" || v == L"max" || (_wtoi(v.c_str()) >= 1 && _wtoi(v.c_str()) <= 22);
+    else if (key == L"incremental" || key == L"notify") ok = v == L"on" || v == L"off";
+    else if (key == L"retention") ok = v == L"gfs" || v == L"keep";
+    else if (key == L"gfs") { int d, w, m; ok = swscanf(v.c_str(), L"%d,%d,%d", &d, &w, &m) == 3 && d >= 0 && w >= 0 && m >= 0; }
+    else ok = !v.empty() && iswdigit(v[0]);
+    if (!ok) { epr(L"ERROR: bad value for %ls (%ls)\n", key.c_str(), def[2]); return 1; }
+    if (!saveSetting(key, v)) die(L"write settings.ini");
+    pr(L"%ls = %ls\n", key.c_str(), v.c_str());
+    return 0;
+}
+static int cmdRetention(const std::vector<std::wstring>& a) {
+    if (a.empty()) { pr(L"retention = %ls, gfs = %ls, keep = %ls\n", setting(L"retention", L"gfs").c_str(), setting(L"gfs", L"7,4,12").c_str(), setting(L"keep", L"0").c_str()); return 0; }
+    std::wstring m = lower(a[0]);
+    if (m == L"gfs") {
+        std::wstring v = a.size() >= 4 ? a[1] + L"," + a[2] + L"," + a[3] : L"7,4,12";
+        if (cmdConfig({L"gfs", v})) return 1;
+        return cmdConfig({L"retention", L"gfs"});
+    }
+    if (m == L"keep" && a.size() >= 2) { if (cmdConfig({L"keep", a[1]})) return 1; return cmdConfig({L"retention", L"keep"}); }
+    epr(L"usage: snapkit retention gfs [daily weekly monthly] | keep N\n");
+    return 1;
+}
+static int cmdPrune(const std::wstring& storeOpt) {
+    int rc = 0;
+    bool gfs = lower(setting(L"retention", L"gfs")) == L"gfs";
+    int d = 7, w = 4, m = 12; swscanf(setting(L"gfs", L"7,4,12").c_str(), L"%d,%d,%d", &d, &w, &m);
+    int k = _wtoi(setting(L"keep", L"0").c_str());
+    for (auto& dir : readStores(storeOpt)) {
+        std::set<uint64_t> serials;
+        for (auto& e : listImages(dir)) serials.insert(e.h.volumeSerial);
+        for (uint64_t s : serials) {
+            if (gfs) { if (pruneGfs(dir, s, d, w, m, g_opt.dryRun)) rc = 25; }
+            else if (k > 0) {
+                std::vector<ImgEntry> mine;
+                for (auto& e : listImages(dir)) if (e.h.volumeSerial == s && !(e.h.attrFlags & HF_LOCKED)) mine.push_back(e);
+                for (size_t i = 0; i + (size_t)k < mine.size(); ++i) {
+                    pr(L"%ls %ls\n", g_opt.dryRun ? L"would remove" : L"removing", nameOf(mine[i].path).c_str());
+                    if (!g_opt.dryRun && deleteSnapshot(mine[i].path, false)) rc = 25;
+                }
+            }
+        }
+    }
+    return rc;
+}
+static int cmdLicenses() {
+    pr(L"SnapKit %ls\n%ls\n\nSnapKit is written from scratch by Anis Ansari, except:\n\n%ls\n\n", SK_VER, SK_CREDIT, ZSTD_NOTE);
+    pr(L"%ls\n", fromUtf8(ZSTD_LICENSE_TEXT).c_str());
+    return 0;
+}
+
+// built-in crypto self test (CI): SHA-256, PBKDF2 (CNG vs own), AES-GCM (NIST vectors + tamper), ECDSA, base32
 static int cmdSelftest() {
     int fails = 0;
     auto check = [&](const wchar_t* name, bool ok) { pr(L"%ls  %ls\n", ok ? L"PASS" : L"FAIL", name); if (!ok) ++fails; };
@@ -1592,6 +3084,55 @@ static int cmdSelftest() {
     std::vector<uint8_t> d; std::string b32 = skc::base32Enc(priv, 19);
     check(L"base32 round trip", skc::base32Dec(skc::group(b32), d) && d.size() == 19 && memcmp(d.data(), priv, 19) == 0);
     check(L"random", skc::randomBytes(key, 32) && !isZero(key, 32));
+    // ---- 0.5b
+    {   // zstd round trip at the three levels + LZNT1 still decodes (old images)
+        std::vector<uint8_t> src(1 << 20), cmp(ZSTD_compressBound(1 << 20)), back(1 << 20);
+        for (size_t i = 0; i < src.size(); ++i) src[i] = (uint8_t)((i * 7) ^ (i >> 9));
+        bool okz = true;
+        for (int lv : {1, 7, 19}) {
+            size_t c = ZSTD_compress(cmp.data(), cmp.size(), src.data(), src.size(), lv);
+            size_t d2 = ZSTD_isError(c) ? 0 : ZSTD_decompress(back.data(), back.size(), cmp.data(), c);
+            okz = okz && !ZSTD_isError(c) && c < src.size() && d2 == src.size() && back == src;
+        }
+        check(L"zstd 1.5.7 round trip (fast / balanced / max)", okz && ZSTD_versionNumber() == 10507);
+        ULONG wsb = 0, wsf = 0; pWs(FMT_LZNT1, &wsb, &wsf);
+        std::vector<uint8_t> ws(wsb ? wsb : 4096); ULONG ol = 0, got = 0;
+        LONG s1 = pCompress(FMT_LZNT1, src.data(), 65536, cmp.data(), (ULONG)cmp.size(), 4096, &ol, ws.data());
+        LONG s2 = s1 >= 0 ? pDecompress(FMT_LZNT1, back.data(), 65536, cmp.data(), ol, &got) : -1;
+        check(L"LZNT1 still decodes (0.4 / 0.5a images)", s1 >= 0 && s2 >= 0 && got == 65536 && memcmp(back.data(), src.data(), 65536) == 0);
+        check(L"XXH64 test vector (chunk fingerprint)", xxh64("", 0) == 0xEF46DB3751D8E999ull && xxh64("abc", 3) == 0x44BC2CF5AD770999ull);
+        check(L"level names", levelValue(L"fast") == 1 && levelValue(L"balanced") == 7 && levelValue(L"max") == 19 && levelName(19) == L"max");
+    }
+    if (SKF_EXCLUDE) check(L"exclude glob (* and ?, case-insensitive)", globMatchW(L"*.TMP", L"a.tmp") && globMatchW(L"Cache?", L"cache2") && !globMatchW(L"*.tmp", L"a.tmpx") && globMatchW(L"*", L""));
+    if (SKF_EXCLUDE) {   ExclRule r; check(L"exclude rule parse", parseRule(L"keep D:\\Users\\*\\Documents", r) && r.keep && r.drive == L"D:" && r.parts.size() == 3); }
+    if (SKF_GFS) {   // GFS: 60 daily snapshots, newest first -> 7 daily + 4 weekly + 12 monthly (overlapping), locked always kept
+        std::vector<uint64_t> t; std::vector<bool> lk;
+        uint64_t base = 133800000000000000ull;               // a fixed FILETIME
+        for (int i = 0; i < 60; ++i) { t.push_back(base - (uint64_t)i * FT_DAY); lk.push_back(i == 45); }
+        auto k = gfsSelect(t, lk, 7, 4, 12);
+        int kept = 0; for (bool b : k) kept += b;
+        bool firstWeek = true; for (int i = 0; i < 7; ++i) firstWeek = firstWeek && k[(size_t)i];
+        check(L"GFS retention selection (7 daily / 4 weekly / 12 monthly, locked kept)", firstWeek && k[45] && kept >= 10 && kept <= 16);
+    }
+    if (SKF_HEALTH) {   // SMART judge: healthy, reallocated sectors, failing
+        uint8_t d[512] = {0}, th[512] = {0};
+        auto put = [&](int slot, uint8_t id, uint8_t val, uint8_t thr, uint64_t raw) {
+            uint8_t* p = d + 2 + slot * 12; p[0] = id; p[1] = 1; p[3] = val; p[4] = val; for (int i = 0; i < 6; ++i) p[5 + i] = (uint8_t)(raw >> (8 * i));
+            uint8_t* q = th + 2 + slot * 12; q[0] = id; q[1] = thr; };
+        put(0, 5, 100, 10, 0); put(1, 9, 99, 0, 1234); put(2, 194, 60, 0, 38);
+        std::vector<sksmart::Finding> f; int tc = -1; uint64_t poh = 0;
+        int s0 = sksmart::judgeAta(sksmart::parseAta(d, th), false, f, &tc, &poh);
+        put(0, 5, 100, 10, 24); f.clear();
+        int s1 = sksmart::judgeAta(sksmart::parseAta(d, th), false, f, nullptr, nullptr);
+        put(0, 5, 5, 10, 900); f.clear();
+        int s2 = sksmart::judgeAta(sksmart::parseAta(d, th), false, f, nullptr, nullptr);
+        check(L"SMART judge: healthy / reallocated = warning / below threshold = failing", s0 == sksmart::OK && tc == 38 && poh == 1234 && s1 == sksmart::WARNING && s2 == sksmart::FAILING);
+        uint8_t lg[512] = {0}; lg[1] = (uint8_t)(313 & 0xFF); lg[2] = (uint8_t)(313 >> 8); lg[3] = 100; lg[4] = 10; lg[5] = 3;
+        sksmart::NvmeHealth nh; f.clear();
+        bool pn = sksmart::parseNvme(lg, nh); int sn = sksmart::judgeNvme(nh, f);
+        lg[0] = 0x04; f.clear(); sksmart::parseNvme(lg, nh); int sn2 = sksmart::judgeNvme(nh, f);
+        check(L"NVMe health log judge: healthy / critical warning = failing", pn && nh.tempC == 40 && sn == sksmart::OK && sn2 == sksmart::FAILING);
+    }
     pr(L"%d failure(s)\n", fails);
     return fails ? 1 : 0;
 }
@@ -1600,59 +3141,90 @@ static void usage() {
     pr(
 L"SnapKit %ls - driver-free snapshot & restore\n"
 L"%ls\n\n"
-L"  snapkit create  <C:> [D: ...] [--keep N] [--desc \"label\"] [--store auto|<folder>|<X:>] [--encrypt] [--novss]\n"
-L"  snapkit list    [--store ...] [--tsv]\n"
-L"  snapkit verify  <#|file> [--store ...]\n"
-L"  snapkit restore <#|file> [--target auto|<letter>] [--yes] [--store ...]\n"
-L"  snapkit delete  <#|file> [--store ...]\n"
+L"  snapkit create  <C:> [D: ...] | auto   [--keep N] [--desc \"label\"] [--store auto|<folder>|<X:>|\\\\nas\\share]\n"
+L"                  [--level fast|balanced|max] [--full] [--no-exclude] [--background] [--encrypt] [--novss]\n"
+L"  snapkit list    [--store ...] [--tsv]          (Type: full / inc<parent#>; full* = older LZNT1 image)\n"
+L"  snapkit verify  <#|file>        snapkit verify-all [--log] [--notify]      snapkit verify-log [N]\n"
+L"  snapkit restore <#|file> [--target auto|<letter>] [--yes] [--no-keep] [--store ...]\n"
+L"  snapkit delete  <#|file>        (an incremental's parent is merged into it, nothing is lost)\n"
 L"  snapkit label   <#> \"text\"        snapkit lock <#>        snapkit unlock <#>\n"
-L"  snapkit files   <#> [path]         list a folder inside a snapshot\n"
-L"  snapkit extract <#> <path> <dest>  restore one file or folder without a full restore\n"
+L"  snapkit files   <#> [path]         snapkit extract <#> <path> <dest>\n"
+L"  snapkit exclude list | add <path> [--keep] | remove <path> | defaults | clear\n"
+L"  snapkit retention gfs [D W M] | keep N        snapkit prune [--dry-run]\n"
+L"  snapkit config [key [value]]       (level, incremental, fullevery, retention, gfs, keep, notify, threads)\n"
+L"  snapkit schedule snapshot daily HH:MM | verify weekly DAY HH:MM | health daily HH:MM | list | remove <kind|all>\n"
+L"  snapkit store-init <X:> [--default] [--encrypt] [--for C:,D:]     snapkit store-map [<C:> <store>|auto]\n"
+L"  snapkit store-plan [C: D:] [--apply]   snapkit store-move <from> <to> [--keep-old]   snapkit space [--notify]\n"
+L"  snapkit nas-add \\\\server\\share [--user U] [--pass P] [--default] [--for C:]   nas-list | nas-remove <unc>\n"
+L"  snapkit health [--notify] [--log]  (SMART / NVMe Disk Health Guard)\n"
 L"  snapkit password set|clear|check|status [--password <current>] [--new <new>]\n"
-L"  snapkit reset-request              forgotten password: get a request code for Anis Ansari\n"
-L"  snapkit reset-apply <code> [--new <password>]\n"
-L"  snapkit store-init <X:> [--default] [--encrypt]   use a second HDD / USB HDD / pendrive (NTFS) as a store\n"
-L"  snapkit store-encrypt on|off [--store ...]\n"
-L"  snapkit stores | volumes | disks | info <#> | restore-at-boot | selftest | about\n\n"
-L"Without --store, snapshots are listed from every store on the PC (hidden SNAPSTORE + marked drives).\n"
+L"  snapkit reset-request | reset-apply <code> [--new <password>]\n"
+L"  snapkit store-encrypt on|off       snapkit stores | volumes | disks | info <#> | restore-at-boot | selftest | licenses | about\n\n"
+L"Without --store, snapshots are listed from every store on the PC (hidden SNAPSTORE, marked drives, NAS stores).\n"
 L"A restore password (if set) is needed for restore and delete: --password, SK_PASSWORD, or typed.\n"
 L"Run as Administrator. Restore of the Windows drive is done from the boot menu or the Rescue USB.\n", SK_VER, SK_CREDIT);
+}
+
+static std::vector<std::wstring> splitDrives(const std::wstring& a) {   // "C: D:" or "C:,D:"
+    std::vector<std::wstring> v; size_t st = 0;
+    while (st <= a.size()) { size_t e = a.find(L',', st); if (e == std::wstring::npos) e = a.size(); if (e > st) v.push_back(a.substr(st, e - st)); st = e + 1; }
+    return v;
 }
 
 int wmain(int argc, wchar_t** argv) {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);   // no "insert a disk" popups for empty card readers
     if (!loadNtdll()) { epr(L"ERROR: ntdll functions missing\n"); return 1; }
     if (argc < 2) { usage(); return 1; }
-    std::wstring cmd = argv[1], pos, store, target, desc;
+    std::wstring cmd = argv[1], pos, store, target, desc, passArg;
     std::vector<std::wstring> poss;
-    int keep = 0; bool yes = false, isDefault = false, usb = false, fixedOk = false; uint64_t need = 0;
+    int keep = -1;                 // -1 = not given: the retention setting decides (GFS by default)
+    bool yes = false, isDefault = false, usb = false, fixedOk = false, havePass = false; uint64_t need = 0;
     for (int i = 2; i < argc; ++i) {
         std::wstring a = argv[i];
         if (a == L"--store" && i + 1 < argc) store = argv[++i];
         else if (a == L"--target" && i + 1 < argc) target = argv[++i];
         else if (a == L"--desc" && i + 1 < argc) desc = argv[++i];
+        else if (a == L"--keep" && cmd == L"exclude") g_opt.keepMode = true;
         else if (a == L"--keep" && i + 1 < argc) keep = _wtoi(argv[++i]);
         else if (a == L"--need" && i + 1 < argc) need = (uint64_t)_wtoi64(argv[++i]);
         else if (a == L"--password" && i + 1 < argc) { g_opt.password = decodePwText(argv[++i]); g_opt.havePassword = true; }
         else if (a == L"--new" && i + 1 < argc) { g_opt.newPassword = decodePwText(argv[++i]); g_opt.haveNew = true; }
+        else if (a == L"--level" && i + 1 < argc) g_opt.level = argv[++i];
+        else if (a == L"--threads" && i + 1 < argc) g_opt.threads = _wtoi(argv[++i]);
+        else if (a == L"--for" && i + 1 < argc) g_opt.forDrive = argv[++i];
+        else if (a == L"--user" && i + 1 < argc) g_opt.user = argv[++i];
+        else if (a == L"--pass" && i + 1 < argc) { passArg = decodePwText(argv[++i]); havePass = true; }
         else if (a == L"--no-recovery") g_opt.noRecovery = true;
         else if (a == L"--tsv") g_opt.tsv = true;
         else if (a == L"--encrypt") g_opt.encrypt = true;
         else if (a == L"--no-encrypt") g_opt.noEncrypt = true;
         else if (a == L"--novss") g_opt.novss = true;
+        else if (a == L"--full") g_opt.full = true;
+        else if (a == L"--no-exclude") g_opt.noExclude = true;
+        else if (a == L"--no-keep") g_opt.noKeep = true;
+        else if (a == L"--background") g_opt.background = true;
+        else if (a == L"--notify") g_opt.notify = true;
+        else if (a == L"--log") g_opt.logToFile = true;
+        else if (a == L"--dry-run") g_opt.dryRun = true;
+        else if (a == L"--keep-old") g_opt.keepOld = true;
+        else if (a == L"--legacy-lznt1") g_opt.legacyLznt1 = true;
+        else if (a == L"--apply") g_opt.apply = true;
+        else if (a == L"--scheduled") g_opt.scheduled = true;
+        else if (a == L"--quiet") g_opt.quiet = true;
         else if (a == L"--yes") yes = true;
         else if (a == L"--default") isDefault = true;
         else if (a == L"--usb") usb = true;
         else if (a == L"--fixed-ok") fixedOk = true;
-        else if (cmd == L"create") {   // "C: D:" or "C:,D:"
-            size_t st = 0;
-            while (st <= a.size()) { size_t e = a.find(L',', st); if (e == std::wstring::npos) e = a.size(); if (e > st) poss.push_back(a.substr(st, e - st)); st = e + 1; }
-        } else poss.push_back(a);
+        else if (cmd == L"create" || cmd == L"store-plan") { for (auto& d : splitDrives(a)) poss.push_back(d); }
+        else poss.push_back(a);
     }
+    if (!SKF_BG) g_opt.background = false;
+    if (!SKF_STOREMAP) g_opt.forDrive.clear();
     if (!poss.empty()) pos = poss[0];
     auto arg = [&](size_t i) { return i < poss.size() ? poss[i] : std::wstring(); };
     if (cmd == L"create")  {
         if (poss.empty()) { usage(); return 1; }
+        if (poss.size() == 1 && _wcsicmp(poss[0].c_str(), L"auto") == 0) poss = autoDrives();   // drives chosen in setup (daily task)
         int worst = 0, fails = 0;
         for (auto& v : poss) { int rc = cmdCreate(v, store, keep, desc); if (rc) { ++fails; worst = rc; } }
         if (poss.size() > 1) pr(L"\n%zu drive(s): %zu ok, %d failed.\n", poss.size(), poss.size() - fails, fails);
@@ -1680,7 +3252,23 @@ int wmain(int argc, wchar_t** argv) {
     if (cmd == L"diskof")  { if (pos.empty()) { usage(); return 1; } int n = diskNumberOf(pos); pr(L"%d\n", n); return n < 0 ? 13 : 0; }
     if (cmd == L"checkdisk") { if (pos.empty()) { usage(); return 1; } return cmdCheckDisk(_wtoi(pos.c_str()), need, usb, fixedOk); }
     if (cmd == L"copy-boot") { if (pos.empty()) { usage(); return 1; } return cmdCopyBoot(pos); }
-    if (cmd == L"about" || cmd == L"--version") { pr(L"SnapKit %ls\n%ls\n", SK_VER, SK_CREDIT); return 0; }
+    if (cmd == L"licenses" || cmd == L"license") return cmdLicenses();
+    if (cmd == L"config")  return cmdConfig(poss);
+    if (SKF_EXCLUDE && cmd == L"exclude") return cmdExclude(poss);
+    if (SKF_GFS && cmd == L"retention") return cmdRetention(poss);
+    if (SKF_GFS && cmd == L"prune")     return cmdPrune(store);
+    if (SKF_VERIFY && cmd == L"verify-all") return cmdVerifyAll(store);
+    if (SKF_VERIFY && cmd == L"verify-log") return cmdVerifyLog(pos.empty() ? 20 : _wtoi(pos.c_str()));
+    if (SKF_VERIFY && cmd == L"schedule")   return cmdSchedule(poss);
+    if (SKF_STOREMAP && cmd == L"store-map")  return cmdStoreMap(poss);
+    if (SKF_STOREMAP && cmd == L"store-plan") return cmdStorePlan(poss);
+    if (SKF_MOVE && cmd == L"store-move") { if (poss.size() < 2) { usage(); return 1; } return cmdStoreMove(pos, arg(1)); }
+    if (SKF_MOVE && cmd == L"space")      return cmdSpace(store);
+    if (SKF_NAS && cmd == L"nas-add")    { if (pos.empty()) { usage(); return 1; } return cmdNasAdd(pos, isDefault, passArg, havePass); }
+    if (SKF_NAS && cmd == L"nas-list")   return cmdNasList();
+    if (SKF_NAS && cmd == L"nas-remove") { if (pos.empty()) { usage(); return 1; } return cmdNasRemove(pos); }
+    if (SKF_HEALTH && (cmd == L"health" || cmd == L"check")) return cmdHealth();
+    if (cmd == L"about" || cmd == L"--version") { pr(L"SnapKit %ls\n%ls\n%ls\n", SK_VER, SK_CREDIT, ZSTD_NOTE); return 0; }
     usage();
     return 1;
 }

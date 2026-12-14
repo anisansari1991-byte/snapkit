@@ -276,4 +276,30 @@ bool Volume::readFile(uint64_t rec, const std::function<bool(const uint8_t*, siz
     return true;
 }
 
+bool Volume::extents(uint64_t rec, std::vector<std::pair<uint64_t, uint64_t>>& out, std::string& err) {
+    out.clear();
+    if (rec >= recs_.size() || !(recs_[(size_t)rec].flags & 1)) { err = "no such file"; return false; }
+    std::vector<uint64_t> recsToRead{rec};
+    auto it = ext_.find(rec);
+    if (it != ext_.end()) recsToRead.insert(recsToRead.end(), it->second.begin(), it->second.end());
+    std::vector<uint8_t> buf;
+    for (uint64_t r : recsToRead) {
+        if (!readRecord(r, buf)) { err = "cannot read MFT record"; return false; }
+        const uint8_t* p = buf.data();
+        uint16_t ao = u16(p + 0x14); uint32_t used = std::min<uint32_t>(u32(p + 0x18), recSize_);
+        for (uint32_t off = ao; off + 16 <= used;) {
+            const uint8_t* a = p + off;
+            uint32_t type = u32(a), len = u32(a + 4);
+            if (type == 0xFFFFFFFF || len < 16 || off + len > used) break;
+            if (type == 0x80 && a[9] == 0 && a[8]) {
+                std::vector<std::pair<uint64_t, std::pair<uint64_t, int64_t>>> rr;
+                if (!decodeRuns(a + u16(a + 0x20), a + len, u64(a + 0x10), rr)) { err = "corrupt data runs"; return false; }
+                for (auto& x : rr) if (x.second.second >= 0 && x.second.first) out.push_back({(uint64_t)x.second.second, x.second.first});
+            }
+            off += len;
+        }
+    }
+    return true;
+}
+
 } // namespace skntfs

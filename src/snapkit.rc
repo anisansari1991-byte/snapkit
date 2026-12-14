@@ -8,9 +8,9 @@ BEGIN
   BEGIN
    VALUE "CompanyName", "Anis Ansari"
    VALUE "FileDescription", "SnapKit snapshot and restore engine"
-   VALUE "FileVersion", "0.5a"
+   VALUE "FileVersion", "0.5b"
    VALUE "ProductName", "SnapKit"
-   VALUE "ProductVersion", "0.5a"
+   VALUE "ProductVersion", "0.5b"
    VALUE "LegalCopyright", "Copyright (C) 2026 Anis Ansari"
    VALUE "Comments", "Developed by Anis Ansari - anis.ansari1991@gmail.com"
   END

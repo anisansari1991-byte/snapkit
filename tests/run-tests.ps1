@@ -173,7 +173,7 @@ function CodeOf($out, $label) { if ($out -match ($label + ':\s*([A-Za-z2-7\-]+)'
 
 $r = Run $sk @('selftest');   Result 'engine selftest 64-bit (SHA-256, PBKDF2 CNG + own, AES-GCM NIST, ECDSA P-256)' ($r.code -eq 0)
 $r = Run $sk32 @('selftest'); Result 'engine selftest 32-bit (WoW64)' ($r.code -eq 0)
-$r = Run $sk @('about');      Result 'engine version 0.5a' ($r.out -match '0\.5a')
+$r = Run $sk @('about');      Result 'engine version 0.5b' ($r.out -match '0\.5b')
 
 # --- label / lock / rotation
 New-Item -ItemType Directory -Force 'T:\cmp' | Out-Null
@@ -235,7 +235,7 @@ Result 'encrypted snapshot created' ($r.code -eq 0 -and $r.out -match 'encrypted
 $r = Run $sk @('list'); $nE = SnapNum $r.out 'encsnap'
 Result 'list marks it [ENCRYPTED]' ($r.out -match 'encsnap.*\[ENCRYPTED\]')
 $encFile = ((Run $sk @('list','--tsv')).out -split "`n" | Where-Object { $_ -match "`tencsnap`t" } | ForEach-Object { ($_ -split "`t")[8].Trim() })
-if ($encFile) { $hb = [byte[]]::new(16); $fs = [IO.File]::OpenRead($encFile); [void]$fs.Read($hb, 0, 16); $fs.Close(); Result 'encrypted image header version 2' ($hb[8] -eq 2) } else { Result 'encrypted image found' $false }
+if ($encFile) { $hb = [byte[]]::new(16); $fs = [IO.File]::OpenRead($encFile); [void]$fs.Read($hb, 0, 16); $fs.Close(); Result 'encrypted image header version 3 (0.5b: zstd + AES-GCM; v2 still read)' ($hb[8] -eq 3) } else { Result 'encrypted image found' $false }
 $r = Run $sk @('verify',"$nE"); Result 'verify encrypted (recovery key of this PC)' ($r.code -eq 0)
 $r = Run $sk @('verify',"$nE",'--no-recovery','--password','Secret-1!'); Result 'verify encrypted with the password only' ($r.code -eq 0)
 $r = Run $sk @('verify',"$nE",'--no-recovery','--password','bad-pass') "`r`n"; Result 'wrong password cannot decrypt' ($r.code -eq 20)
@@ -284,6 +284,9 @@ $r = Run $sk @('list'); $nL = SnapNum $r.out 'Important base'
 Run $sk @('unlock',"$nL") | Out-Null
 $r = Run $sk @('delete',"$nL"); Result 'unlock, then delete works' ($r.code -eq 0)
 foreach ($lbl in 'encsnap','x86novss','rot2') { $r = Run $sk @('list'); $n = SnapNum $r.out $lbl; if ($n) { Run $sk @('delete',"$n") | Out-Null } }
+
+# ---------------------------------------------------------------- 6d. 0.5b features (one file per feature)
+foreach ($t in 'zstd') { $f = Join-Path $PSScriptRoot "t05b_$t.ps1"; if (Test-Path $f) { . $f } else { Result "0.5b test file t05b_$t.ps1" $false } }
 
 # --- GUI
 $gui = Join-Path $bin 'SnapKit.exe'

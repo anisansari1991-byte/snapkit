@@ -10,16 +10,21 @@ OUT=${OUT:-out}; mkdir -p "$OUT"
 CXXFLAGS="-std=c++17 -O2 -municode -static -s -Wall -D_WIN32_WINNT=0x0601"
 KEYDEF=""
 [ -n "$SK_RESET_PUBKEY" ] && KEYDEF="-DSK_RESET_PUBKEY_HEX=\"$SK_RESET_PUBKEY\""
+# zstd 1.5.7 (BSD, vendored unchanged in third_party/zstd): built per arch, single-threaded, no assembler (Win7 + mingw)
+ZSRC="third_party/zstd/lib/common/*.c third_party/zstd/lib/compress/*.c third_party/zstd/lib/decompress/*.c"
 for t in x86_64:64 i686:32; do
   a=${t%%:*}; b=${t##*:}
+  zd=zstd_obj$b; rm -rf $zd; mkdir -p $zd
+  for c in $ZSRC; do $a-w64-mingw32-gcc -O2 -DZSTD_DISABLE_ASM -DXXH_NAMESPACE=ZSTD_ -D_WIN32_WINNT=0x0601 -c "$c" -o "$zd/$(basename "$c" .c).o" & done; wait
+  $a-w64-mingw32-ar rcs libzstd$b.a $zd/*.o; rm -rf $zd
   (cd src && $a-w64-mingw32-windres snapkit.rc -O coff -o ../sk_res$b.o && $a-w64-mingw32-windres gui.rc -O coff -o ../gui_res$b.o)
-  # engine (CLI): VSS + volume bitmap + LZNT1 + AES-GCM/ECDSA/PBKDF2 (CNG) + NTFS reader
-  $a-w64-mingw32-g++ $CXXFLAGS $KEYDEF src/snapkit.cpp src/sk_crypto.cpp src/sk_ntfs.cpp sk_res$b.o -o "$OUT/snapkit$b.exe" \
-     -lole32 -loleaut32 -luuid -lbcrypt -lcrypt32
+  # engine (CLI): VSS + volume bitmap + zstd (LZNT1 read-only) + AES-GCM/ECDSA/PBKDF2 (CNG) + NTFS reader
+  $a-w64-mingw32-g++ $CXXFLAGS $KEYDEF -DXXH_NAMESPACE=ZSTD_ src/snapkit.cpp src/sk_crypto.cpp src/sk_ntfs.cpp src/sk_smart.cpp sk_res$b.o libzstd$b.a -o "$OUT/snapkit$b.exe" \
+     -lole32 -loleaut32 -luuid -lbcrypt -lcrypt32 -lmpr -lwtsapi32
   # GUI (Win32): SnapKit.exe = 64-bit, SnapKit-x86.exe = 32-bit (not "SnapKit32": Windows names ignore case and snapkit32.exe is the engine)
   g=SnapKit; [ "$b" = 32 ] && g=SnapKit-x86
   $a-w64-mingw32-g++ $CXXFLAGS -mwindows src/gui.cpp gui_res$b.o -o "$OUT/$g.exe" -lcomctl32 -lshell32 -lole32 -luuid
-  rm -f sk_res$b.o gui_res$b.o
+  rm -f sk_res$b.o gui_res$b.o libzstd$b.a
 done
 # vendor-only reset signing tool (never shipped to customers)
 x86_64-w64-mingw32-g++ $CXXFLAGS tools/skreset/skreset.cpp src/sk_crypto.cpp -o "$OUT/skreset.exe" -lbcrypt -lcrypt32

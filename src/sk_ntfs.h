@@ -38,6 +38,10 @@ public:
     bool info(uint64_t rec, Entry& e) const;
     // streams the unnamed $DATA of a file into sink; false + err when unsupported / unreadable
     bool readFile(uint64_t rec, const std::function<bool(const uint8_t*, size_t)>& sink, std::string& err);
+    // 0.5b exclude list: the cluster runs (lcn, count) of the unnamed $DATA of a file. Resident and sparse parts have none.
+    // Works for compressed / encrypted / reparse files too (only the cluster positions are needed).
+    bool extents(uint64_t rec, std::vector<std::pair<uint64_t, uint64_t>>& out, std::string& err);
+    uint32_t clusterSize() const { return bpc_; }
     uint64_t recordCount() const { return nrec_; }
     static const uint64_t ROOT = 5;
 private:
