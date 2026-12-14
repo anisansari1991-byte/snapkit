@@ -1214,6 +1214,9 @@ static std::vector<ExclRule> exclRules(const std::wstring& letter, bool keep) {
         ExclRule r;
         if (parseRule(l, r) && r.keep == keep && (r.drive.empty() || _wcsicmp(r.drive.c_str(), normLetter(letter).c_str()) == 0)) out.push_back(r);
     }
+    // Volume Shadow Copy diff-area files (Windows' own FilesNotToSnapshot rule): they change with every snapshot and
+    // are worthless after a restore, so they are never saved - otherwise every incremental would re-store them
+    if (!keep) { ExclRule r; if (parseRule(L"skip \\System Volume Information\\*{3808876b-c176-4e48-b7ae-04046e6cc752}", r)) out.push_back(r); }
     // a snapshot store on this drive (cross-store: another drive's snapshots live here) is never saved and never rolled back
     if (SKF_STOREMAP && !letter.empty() && fileExists(normLetter(letter) + L"\\" + STORE_DIR + L"\\" + STORE_MARK)) {
         ExclRule r; if (parseRule(std::wstring(keep ? L"keep \\" : L"skip \\") + STORE_DIR, r)) out.push_back(r);
