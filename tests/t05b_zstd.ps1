@@ -12,7 +12,7 @@ foreach ($lv in 'fast','balanced','max') {
     $t0 = Get-Date
     $r = Run $sk @('create','T:','--store','S:','--keep','0','--level',$lv,'--desc',"zstd-$lv")
     $row = TsvRow "zstd-$lv"
-    $want = @{fast='zstd-1'; balanced='zstd-7'; max='zstd-19'}[$lv]
+    $want = @{fast='zstd-1'; balanced='zstd-7'; max='zstd-12'}[$lv]
     $ok = $r.code -eq 0 -and $row -ne $null -and $row.Count -ge 12 -and $row[11] -eq $want -and (HdrVersion $row[8]) -eq 3
     if ($row) { $sizes[$lv] = [int64]$row[3] }
     Result "create --level $lv (zstd, image format v3)" $ok ("{0:N0}s  {1:N1} MB  {2}" -f ((Get-Date)-$t0).TotalSeconds, ($sizes[$lv]/1MB), $(if ($row) { $row[11] } else { '-' }))
@@ -41,7 +41,7 @@ if ($row) {
 $r = Run $sk @('config','level','max'); Result 'config level max' ($r.code -eq 0)
 $r = Run $sk @('config','level','huge'); Result 'config refuses a bad level' ($r.code -ne 0)
 $r = Run $sk @('create','T:','--store','S:','--keep','0','--desc','zstd-cfg')
-$row = TsvRow 'zstd-cfg'; Result 'create uses the configured level (max = zstd 19)' ($r.code -eq 0 -and $row -and $row[11] -eq 'zstd-19')
+$row = TsvRow 'zstd-cfg'; Result 'create uses the configured level (max = zstd 12)' ($r.code -eq 0 -and $row -and $row[11] -eq 'zstd-12')
 Run $sk @('config','level','balanced') | Out-Null
 $r = Run $sk @('info',$row[0]); Result 'info shows zstd compression' ($r.out -match 'zstd')
 # encrypted + zstd (needs a password)

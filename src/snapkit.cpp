@@ -902,13 +902,13 @@ static int levelValue(const std::wstring& name) {
     std::wstring n = lower(name);
     if (n == L"fast") return 1;
     if (n == L"balanced" || n.empty()) return 7;
-    if (n == L"max") return 19;
+    if (n == L"max") return 12;               // 12, not 19: 19 is ~5x slower for ~2% smaller images (CI measured), and the PC must stay light
     int v = _wtoi(n.c_str());
     return (v >= 1 && v <= 22) ? v : 7;
 }
 static std::wstring levelName(int lv) {
     if (lv <= 1) return L"fast";
-    if (lv >= 19) return L"max";
+    if (lv == 12) return L"max";
     if (lv == 7) return L"balanced";
     return std::to_wstring(lv);
 }
@@ -1212,6 +1212,10 @@ static std::vector<ExclRule> exclRules(const std::wstring& letter, bool keep) {
     for (auto& l : exclLines()) {
         ExclRule r;
         if (parseRule(l, r) && r.keep == keep && (r.drive.empty() || _wcsicmp(r.drive.c_str(), normLetter(letter).c_str()) == 0)) out.push_back(r);
+    }
+    // a snapshot store on this drive (cross-store: another drive's snapshots live here) is never saved and never rolled back
+    if (SKF_STOREMAP && !letter.empty() && fileExists(normLetter(letter) + L"\\" + STORE_DIR + L"\\" + STORE_MARK)) {
+        ExclRule r; if (parseRule(std::wstring(keep ? L"keep \\" : L"skip \\") + STORE_DIR, r)) out.push_back(r);
     }
     return out;
 }
@@ -2978,7 +2982,7 @@ static int cmdExclude(const std::vector<std::wstring>& a) {
     return 1;
 }
 static const wchar_t* CONFIG_KEYS[][3] = {
-    {L"level", L"balanced", L"fast | balanced | max (zstd 1 / 7 / 19)"},
+    {L"level", L"balanced", L"fast | balanced | max (zstd 1 / 7 / 12) or 1..22"},
     {L"incremental", L"on", L"on | off"},
     {L"fullevery", L"30", L"a full snapshot after this many incrementals"},
     {L"retention", L"gfs", L"gfs | keep"},
@@ -3089,7 +3093,7 @@ static int cmdSelftest() {
         std::vector<uint8_t> src(1 << 20), cmp(ZSTD_compressBound(1 << 20)), back(1 << 20);
         for (size_t i = 0; i < src.size(); ++i) src[i] = (uint8_t)((i * 7) ^ (i >> 9));
         bool okz = true;
-        for (int lv : {1, 7, 19}) {
+        for (int lv : {1, 7, 12, 19}) {
             size_t c = ZSTD_compress(cmp.data(), cmp.size(), src.data(), src.size(), lv);
             size_t d2 = ZSTD_isError(c) ? 0 : ZSTD_decompress(back.data(), back.size(), cmp.data(), c);
             okz = okz && !ZSTD_isError(c) && c < src.size() && d2 == src.size() && back == src;
@@ -3101,7 +3105,7 @@ static int cmdSelftest() {
         LONG s2 = s1 >= 0 ? pDecompress(FMT_LZNT1, back.data(), 65536, cmp.data(), ol, &got) : -1;
         check(L"LZNT1 still decodes (0.4 / 0.5a images)", s1 >= 0 && s2 >= 0 && got == 65536 && memcmp(back.data(), src.data(), 65536) == 0);
         check(L"XXH64 test vector (chunk fingerprint)", xxh64("", 0) == 0xEF46DB3751D8E999ull && xxh64("abc", 3) == 0x44BC2CF5AD770999ull);
-        check(L"level names", levelValue(L"fast") == 1 && levelValue(L"balanced") == 7 && levelValue(L"max") == 19 && levelName(19) == L"max");
+        check(L"level names", levelValue(L"fast") == 1 && levelValue(L"balanced") == 7 && levelValue(L"max") == 12 && levelName(12) == L"max");
     }
     if (SKF_EXCLUDE) check(L"exclude glob (* and ?, case-insensitive)", globMatchW(L"*.TMP", L"a.tmp") && globMatchW(L"Cache?", L"cache2") && !globMatchW(L"*.tmp", L"a.tmpx") && globMatchW(L"*", L""));
     if (SKF_EXCLUDE) {   ExclRule r; check(L"exclude rule parse", parseRule(L"keep D:\\Users\\*\\Documents", r) && r.keep && r.drive == L"D:" && r.parts.size() == 3); }

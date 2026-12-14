@@ -11,10 +11,20 @@ if (-not (Test-Path (Join-Path $bin 'snapkit64.exe'))) { Write-Host "==> FAIL : 
 
 function Log($m) { $line = '[' + (Get-Date).ToString('HH:mm:ss') + '] ' + $m; Write-Host $line; Add-Content "$logs\all.log" $line }
 function Result($name, $ok, $info='') { $s = if ($ok) {'PASS'} else {'FAIL'}; $results.Add("$s  $name  $info"); Log "==> $s : $name $info" }
-function Run($exe, $argList, $stdin=$null) {
+function Run($exe, $argList, $stdin=$null, $timeoutSec=600) {
+    # every command gets a time limit (a hang becomes one FAIL instead of a stuck CI run) and a closed stdin
     Log "> $exe $argList"
-    if ($stdin -ne $null) { $out = $stdin | & $exe @argList 2>&1 } else { $out = & $exe @argList 2>&1 }
-    $code = $LASTEXITCODE
+    $psi = [Diagnostics.ProcessStartInfo]::new($exe)
+    foreach ($a in @($argList)) { if ($a -ne $null) { $psi.ArgumentList.Add([string]$a) } }
+    $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.RedirectStandardInput = $true
+    $psi.StandardOutputEncoding = [Text.Encoding]::UTF8; $psi.StandardErrorEncoding = [Text.Encoding]::UTF8; $psi.CreateNoWindow = $true
+    $p = [Diagnostics.Process]::Start($psi)
+    $so = $p.StandardOutput.ReadToEndAsync(); $se = $p.StandardError.ReadToEndAsync()
+    if ($stdin -ne $null) { try { $p.StandardInput.Write([string]$stdin) } catch {} }
+    try { $p.StandardInput.Close() } catch {}
+    if (-not $p.WaitForExit($timeoutSec * 1000)) { try { $p.Kill($true) } catch {}; Log "    TIMEOUT after $timeoutSec s - killed"; $code = -999 } else { $p.WaitForExit(); $code = $p.ExitCode }
+    $text = ''; try { $text = $so.Result + $se.Result } catch {}
+    $out = @($text -split "`r?`n" | Where-Object { $_ -ne '' })
     $out | ForEach-Object { Log "    $_" }
     Log "    (exit $code)"
     return @{ code = $code; out = ($out -join "`n") }
@@ -142,7 +152,7 @@ Log "blank disk number: $dN"
 $r = Run $sk @('disks') | Out-Null
 $env:SK_EXE = $sk; $env:SK_FW = 'UEFI'
 $t0 = Get-Date
-$r = Run 'cmd.exe' @('/c', (Join-Path $root 'winpe\rescue.cmd'), '/auto', "$nBM", "$dN")
+$r = Run 'cmd.exe' @('/c', (Join-Path $root 'winpe\rescue.cmd'), '/auto', "$nBM", "$dN") $null 1500
 Result 'rescue.cmd: restore onto a blank new disk' ($dN -ne $null -and $r.code -eq 0) ("{0:N0}s" -f ((Get-Date)-$t0).TotalSeconds)
 Remove-Item Env:SK_EXE, Env:SK_FW -ErrorAction SilentlyContinue
 Start-Sleep 3
@@ -352,7 +362,7 @@ $dSizeBefore = (Get-Partition -DriveLetter D -ErrorAction SilentlyContinue).Size
 Run $sk @('volumes') | Out-Null
 $t0 = Get-Date
 # answers: protect Y, keep snapshots on hidden partition (1), store size = suggested default, no daily task, YES
-$r = Run (Join-Path $bin 'SnapKitSetup.exe') @() "Y`r`n`r`n`r`nN`r`nYES`r`n`r`n"
+$r = Run (Join-Path $bin 'SnapKitSetup.exe') @() "Y`r`n`r`n`r`nN`r`nYES`r`n`r`n" 1800
 Result 'setup banner shows credit' ($r.out -match 'Developed by Anis Ansari' -and $r.out -match 'anis.ansari1991@gmail.com')
 Result 'SnapKitSetup.exe end-to-end on Y:' ($okU -and $r.code -eq 0) ("exit=$($r.code) {0:N0}s" -f ((Get-Date)-$t0).TotalSeconds)
 $bcd = Run 'bcdedit.exe' @('/enum','osloader')
@@ -405,7 +415,7 @@ $r = Run $skp @('checkdisk',"$dC",'--usb'); Result 'make-rescue safety: Windows 
 $dU = NewBlankVhd "$vdir\usb.vhdx" 20480
 $r = Run $skp @('checkdisk',"$dU",'--usb'); Result 'make-rescue safety: non-USB disk refused without --fixed-ok' ($r.code -eq 15)
 $t0 = Get-Date
-$r = Run 'cmd.exe' @('/c', "$env:ProgramFiles\SnapKit\make-rescue-usb.cmd", "$dU", '--fixed-ok', '--yes', '--default-store')
+$r = Run 'cmd.exe' @('/c', "$env:ProgramFiles\SnapKit\make-rescue-usb.cmd", "$dU", '--fixed-ok', '--yes', '--default-store') $null 1800
 Result 'make-rescue-usb.cmd' ($dU -ne $null -and $r.code -eq 0) ("{0:N0}s" -f ((Get-Date)-$t0).TotalSeconds)
 $rv = Get-Volume | Where-Object FileSystemLabel -eq 'SKRESCUE' | Select-Object -First 1
 if ($rv -and $rv.DriveLetter) {
