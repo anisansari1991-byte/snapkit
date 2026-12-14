@@ -48,7 +48,7 @@ Result 'audit export text: credit + chain intact line' ($r.code -eq 0 -and $t -m
 # tamper tests (on a copy, then put the real log back)
 $bak = "$env:TEMP\sk-audit.bak"; Copy-Item $al $bak -Force
 $lines = [IO.File]::ReadAllLines($al); $mid = [int]($lines.Count / 2)
-$lines[$mid] = $lines[$mid] -replace "`tok`t", "`tfail(1)`t"; if ($lines[$mid] -notmatch 'fail\(1\)') { $lines[$mid] = $lines[$mid] -replace "`tcreate`t", "`tCREATE`t" }
+$fl = $lines[$mid] -split "`t"; $fl[6] = $fl[6] + ' (edited)'; $lines[$mid] = $fl -join "`t"
 [IO.File]::WriteAllLines($al, $lines)
 $r = Run $sk @('audit','verify'); Result 'audit tamper: an edited line is detected (exit 30)' ($r.code -eq 30 -and $r.out -match "TAMPERED: line $($mid + 1)")
 $lines = [IO.File]::ReadAllLines($bak); [IO.File]::WriteAllLines($al, $lines[0..($lines.Count - 3)])
