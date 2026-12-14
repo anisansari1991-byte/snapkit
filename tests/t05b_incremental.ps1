@@ -65,9 +65,11 @@ $r = Run $sk @('restore',$e2[0],'--target','T:','--yes','--password','Inc-Pass1'
 $d = Compare-Object $hE (HashTree 'T:\'); Result 'encrypted incremental restores identical' ($r.code -eq 0 -and $d.Count -eq 0) "diff=$($d.Count)"
 Run $sk @('password','clear','--password','Inc-Pass1') | Out-Null
 # 32-bit engine incremental (no VSS)
+Run $sk32 @('create','T:','--novss','--store','S:','--keep','0','--desc','inc-x86a') | Out-Null     # full (the newest one is encrypted)
+"x86" | Set-Content 'T:\files\note.txt'
 $r = Run $sk32 @('create','T:','--novss','--store','S:','--keep','0','--desc','inc-x86'); $x = TsvRow 'inc-x86'
 Result 'snapkit32: incremental snapshot' ($r.code -eq 0 -and $x -and $x[9] -eq 'inc')
 if ($x) { $r = Run $sk32 @('verify',$x[0]); Result 'snapkit32: verify incremental chain' ($r.code -eq 0) }
 $r = Run $sk @('info',$i2[0]); Result 'info shows chain + inherited chunks' ($r.code -eq 0)
 # cleanup newest first
-foreach ($lbl in 'inc-x86','inc-enc2','inc-enc1','inc-fe2','inc-fe1','inc-off','inc-forcefull','inc-two') { Del $lbl }
+foreach ($lbl in 'inc-x86a','inc-x86','inc-enc2','inc-enc1','inc-fe2','inc-fe1','inc-off','inc-forcefull','inc-two') { Del $lbl }

@@ -43,7 +43,7 @@
 // 0.5b is switched on ONE FEATURE AT A TIME; each one gets its CI tests and must be green before the next (rule of 2026-12-14).
 #define SKF_ZSTD     1   // zstd compression, 3 levels, new image format v3 (old LZNT1 images still read)
 #define SKF_EXCLUDE  1   // exclude list: Skip (not saved) and Keep (not rolled back)
-#define SKF_INC      0   // incremental snapshots (changed chunks only) + merge on delete
+#define SKF_INC      1   // incremental snapshots (changed chunks only) + merge on delete
 #define SKF_GFS      0   // smart retention 7 daily / 4 weekly / 12 monthly + prune
 #define SKF_VERIFY   0   // verify-all + log + scheduled tasks (weekly verify)
 #define SKF_BG       0   // background priority, pause on battery
@@ -2043,9 +2043,19 @@ static int deleteSnapshot(const std::wstring& path, bool verbose) {
     if (!imageHeader(path, H)) { epr(L"ERROR: cannot read %ls\n", path.c_str()); return 2; }
     if (H.attrFlags & HF_LOCKED) { epr(L"ERROR: %ls is locked.\n", path.c_str()); return 21; }
     if (H.version == SK_VERSION3) {
-        std::vector<std::wstring> kids;
-        for (auto& d : allStores()) for (auto& e : listImages(d))
-            if (e.h.version == SK_VERSION3 && memcmp(e.h.parentId, H.snapId, 16) == 0 && _wcsicmp(e.path.c_str(), path.c_str()) != 0) kids.push_back(e.path);
+        std::vector<std::wstring> kids, dirs{dirOf(path)};          // its own folder first (it may be a plain folder, not a marked store)
+        std::set<std::string> seen;                                  // the same file reachable by two paths is merged once
+        auto fileKey = [](const std::wstring& f) {
+            HANDLE h = CreateFileW(f.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+            BY_HANDLE_FILE_INFORMATION fi{}; bool ok = h != INVALID_HANDLE_VALUE && GetFileInformationByHandle(h, &fi);
+            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+            if (!ok) return toUtf8(lower(f));
+            char b[64]; snprintf(b, sizeof(b), "%08lx-%08lx%08lx", fi.dwVolumeSerialNumber, fi.nFileIndexHigh, fi.nFileIndexLow); return std::string(b);
+        };
+        for (auto& d : allStores()) dirs.push_back(d);
+        for (auto& d : dirs) for (auto& e : listImages(d))
+            if (e.h.version == SK_VERSION3 && memcmp(e.h.parentId, H.snapId, 16) == 0 && memcmp(e.h.snapId, H.snapId, 16) != 0 &&
+                seen.insert(fileKey(e.path)).second) kids.push_back(e.path);
         for (auto& k : kids) if (int rc = mergeIntoChild(path, k, verbose)) return rc;
     }
     if (!DeleteFileW(path.c_str())) { epr(L"ERROR: cannot delete %ls (error %lu)\n", path.c_str(), GetLastError()); return 2; }
