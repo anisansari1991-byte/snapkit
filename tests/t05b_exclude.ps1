@@ -32,7 +32,7 @@ $notKeep = { param($l) $l -notmatch '^(skipme|keepme)\\' }
 $a = $hX | Where-Object { & $notKeep $_ }; $b = HashTree 'T:\' | Where-Object { & $notKeep $_ }
 $d = Compare-Object $a $b
 Result 'everything else rolled back exactly' ($d.Count -eq 0) "diff=$($d.Count)"
-$sk0 = (Get-FileHash 'T:\skipme\big0.bin' -ErrorAction SilentlyContinue).Hash
+$sk0 = (Get-FileHash 'T:\skipme\big0.bin' -Algorithm SHA1 -ErrorAction SilentlyContinue).Hash
 $skO = ($hX | Where-Object { $_ -match '^skipme\\big0\.bin\|' }) -replace '^.*\|',''
 Result 'Skip: skipped file exists but its data was not saved' ((Test-Path 'T:\skipme\big0.bin') -and $sk0 -ne $skO)
 Result 'chkdsk T: clean after a Keep restore' ((Run 'chkdsk.exe' @('T:')).code -eq 0)
@@ -40,7 +40,7 @@ Result 'chkdsk T: clean after a Keep restore' ((Run 'chkdsk.exe' @('T:')).code -
 "keep v3" | Set-Content 'T:\keepme\doc.txt'
 $r = Run $sk @('restore',$off[0],'--target','T:','--yes','--no-keep'); Start-Sleep 3
 Result 'restore --no-keep: kept folder rolled back as well' ($r.code -eq 0 -and (Get-Content 'T:\keepme\doc.txt' -Raw) -match 'keep v1' -and -not (Test-Path 'T:\keepme\new.txt'))
-Result 'restore of the --no-exclude snapshot: skipped data back' ((Get-FileHash 'T:\skipme\big0.bin').Hash -eq $skO)
+Result 'restore of the --no-exclude snapshot: skipped data back' ((Get-FileHash 'T:\skipme\big0.bin' -Algorithm SHA1).Hash -eq $skO)
 # remove / clear / defaults
 $r = Run $sk @('exclude','remove','T:\keepme'); Result 'exclude remove' ($r.code -eq 0)
 $r = Run $sk @('exclude','remove','T:\nothere'); Result 'exclude remove of an unknown rule refused' ($r.code -ne 0)
