@@ -51,6 +51,7 @@ enum Str {
     S_AUDIT, S_AUDIT_TITLE, S_COL_TIME, S_COL_USER, S_COL_ACTION, S_COL_RESULT, S_COL_DETAIL, S_AUDIT_VERIFY, S_EXPORT_CSV, S_EXPORT_TXT,
     S_AUDIT_OK, S_AUDIT_BAD, S_EXPORT_TO,
     S_RESTORE_TITLE, S_RM_FULL, S_RM_FULLALL,
+    S_DIFF, S_DIFF_TITLE, S_DIFF_WITH, S_COL_CHANGE, S_COL_PATH, S_COL_OLDSIZE, S_COL_NEWSIZE, S_CH_ADDED, S_CH_CHANGED, S_CH_DELETED, S_DIFF_SUMMARY, S_RD_GO,
     S_COUNT
 };
 struct StrRow { Str id; const wchar_t* en; const wchar_t* ar; };
@@ -210,6 +211,19 @@ static const StrRow STRINGS[] = {
     {S_RM_FULL, L"Full restore - the whole drive goes back to this snapshot (fast: only changed parts are written)",
                 L"استعادة كاملة - يعود القرص بالكامل إلى هذه اللقطة (سريعة: تتم كتابة الأجزاء المتغيرة فقط)"},
     {S_RM_FULLALL, L"Write every part of the drive (slower, same result)", L"كتابة كل أجزاء القرص (أبطأ، النتيجة نفسها)"},
+    {S_DIFF, L"Compare...", L"مقارنة..."},
+    {S_DIFF_TITLE, L"Snapshot diff - files added, changed and deleted", L"مقارنة اللقطات - الملفات المضافة والمعدلة والمحذوفة"},
+    {S_DIFF_WITH, L"Compare the selected snapshot with the older snapshot number (or 'live' for the drive now):",
+                  L"قارن اللقطة المحددة مع رقم اللقطة الأقدم (أو 'live' للقرص الآن):"},
+    {S_COL_CHANGE, L"Change", L"التغيير"},
+    {S_COL_PATH, L"Path", L"المسار"},
+    {S_COL_OLDSIZE, L"Old size", L"الحجم القديم"},
+    {S_COL_NEWSIZE, L"New size", L"الحجم الجديد"},
+    {S_CH_ADDED, L"Added", L"مضاف"},
+    {S_CH_CHANGED, L"Changed", L"معدل"},
+    {S_CH_DELETED, L"Deleted", L"محذوف"},
+    {S_DIFF_SUMMARY, L"%d added, %d changed, %d deleted", L"%d مضاف، %d معدل، %d محذوف"},
+    {S_RD_GO, L"Restore these files", L"استعادة هذه الملفات"},
 };
 static int g_lang = 0;                       // 0 English, 1 Arabic
 static const wchar_t* T(Str id) {
@@ -322,7 +336,7 @@ static std::vector<std::wstring> splitTab(const std::wstring& s) {
 
 // ---------------------------------------------------------------- main window state
 enum { ID_LIST = 100, ID_LOG, ID_STATUS, ID_BTN0 = 200 };
-static const Str BUTTONS[] = { S_REFRESH, S_CREATE, S_VERIFY, S_RESTORE, S_BROWSE, S_DELETE, S_LABEL, S_LOCK, S_PASSWORD, S_STORES, S_SETTINGS, S_HEALTH, S_AUDIT, S_ABOUT, S_LANG };
+static const Str BUTTONS[] = { S_REFRESH, S_CREATE, S_VERIFY, S_RESTORE, S_BROWSE, S_DELETE, S_LABEL, S_LOCK, S_PASSWORD, S_STORES, S_SETTINGS, S_HEALTH, S_DIFF, S_AUDIT, S_ABOUT, S_LANG };
 static const int NBUTTONS = sizeof(BUTTONS) / sizeof(BUTTONS[0]);
 static HWND g_main, g_list, g_log, g_status, g_btn[NBUTTONS];
 static HFONT g_font, g_mono;
@@ -959,6 +973,60 @@ static void actSettings() {
     };
     runModal(g_main, ui.d, st);
 }
+// ---- 0.5c: snapshot diff viewer (engine: diff <old> <new> --tsv / --out)
+struct DiffUi { HWND d = nullptr, list = nullptr, sum = nullptr; };
+static std::wstring changeText(const std::wstring& k) { return k == L"A" ? T(S_CH_ADDED) : k == L"M" ? T(S_CH_CHANGED) : T(S_CH_DELETED); }
+static std::vector<std::vector<std::wstring>> diffRows(const std::wstring& tsv, int counts[3]) {
+    std::vector<std::vector<std::wstring>> rows; counts[0] = counts[1] = counts[2] = 0;
+    for (auto& l : splitLines(tsv)) {
+        auto f = splitTab(l); if (f.size() < 5 || f[0].size() != 1) continue;
+        if (f[0] == L"A") ++counts[0]; else if (f[0] == L"M") ++counts[1]; else if (f[0] == L"D") ++counts[2]; else continue;
+        rows.push_back({changeText(f[0]), f[2] + (f[1] == L"D" ? L"\\" : L""), f[3], f[4]});
+    }
+    return rows;
+}
+static HWND buildDiffDialog(DlgState& st, DiffUi& ui, const std::wstring& title, bool restoreButton) {
+    int W = 900, H = 500;
+    ui.d = newDialog(g_main, title, W, H, &st);
+    ui.list = addList(ui.d, 12, 12, W - 24, H - 130, {{S_COL_CHANGE, 90}, {S_COL_PATH, 520}, {S_COL_OLDSIZE, 110}, {S_COL_NEWSIZE, 110}});
+    ui.sum = addCtl(ui.d, L"STATIC", L"", 0, 12, H - 112, W - 24, 20, -1);
+    addCtl(ui.d, L"STATIC", T(S_FOOTER), 0, 12, H - 88, W - 24, 20, -1);
+    std::vector<std::pair<int, Str>> btns;
+    if (restoreButton) btns.push_back({IDOK, S_RD_GO});
+    else { btns.push_back({301, S_EXPORT_CSV}); btns.push_back({302, S_EXPORT_TXT}); }
+    btns.push_back({IDCANCEL, restoreButton ? S_CANCEL : S_CLOSE});
+    int bw = 160, x = W - 12 - (int)btns.size() * (bw + 8) + 8;
+    for (auto& b : btns) { addCtl(ui.d, L"BUTTON", T(b.second), WS_TABSTOP | (b.first == IDOK ? BS_DEFPUSHBUTTON : 0), x, H - 50, bw, 32, b.first); x += bw + 8; }
+    return ui.d;
+}
+static void showDiff(DiffUi& ui, const std::wstring& tsv) {
+    int c[3]; listSet(ui.list, diffRows(tsv, c));
+    SetWindowTextW(ui.sum, F(S_DIFF_SUMMARY, c[0], c[1], c[2]).c_str());
+}
+static void actDiff() {
+    int r; if (!needSel(r)) return;
+    std::wstring older;
+    for (int i = r - 1; i >= 0; --i) if (g_rows[i].drive == g_rows[r].drive) { older = g_rows[i].num; break; }
+    std::vector<std::wstring> v;
+    if (formDialog(g_main, T(S_DIFF_TITLE), T(S_DIFF_WITH), {{T(S_COL_NUM), false, older.empty() ? L"live" : older}}, v) != IDOK || v.empty() || v[0].empty()) return;
+    std::wstring a = v[0], b = g_rows[r].num;
+    if (_wcsicmp(a.c_str(), L"live") == 0) std::swap(a, b);             // snapshot -> drive now
+    std::wstring o; HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
+    int rc = runEngine(L"diff " + quoteArg(a) + L" " + quoteArg(b) + L" --tsv", o); SetCursor(old);
+    if (rc != 0) { msg(g_main, F(S_FAILED, rc) + L"\n" + o, MB_ICONERROR); return; }
+    DlgState st; DiffUi ui; buildDiffDialog(st, ui, T(S_DIFF_TITLE) + std::wstring(L"  #") + a + L" -> " + b, false); showDiff(ui, o);
+    st.onCommand = [&](HWND h, int id) {
+        if (id != 301 && id != 302) return true;
+        wchar_t docs[MAX_PATH] = {0}; SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr, 0, docs);
+        std::wstring def = std::wstring(docs) + (id == 301 ? L"\\snapkit-diff.csv" : L"\\snapkit-diff.txt");
+        std::vector<std::wstring> vv;
+        if (formDialog(h, T(id == 301 ? S_EXPORT_CSV : S_EXPORT_TXT), L"", {{T(S_EXPORT_TO), false, def}}, vv) != IDOK || vv.empty() || vv[0].empty()) return false;
+        std::wstring oo; int rr = runEngine(L"diff " + quoteArg(a) + L" " + quoteArg(b) + L" --out " + quoteArg(vv[0]) + (id == 301 ? L" --csv" : L""), oo);
+        msg(h, rr ? F(S_FAILED, rr) + L"\n" + oo : std::wstring(T(S_DONE)) + L"\n" + oo, rr ? MB_ICONERROR : MB_ICONINFORMATION);
+        return false;
+    };
+    runModal(g_main, ui.d, st);
+}
 // ---- 0.5c: audit log viewer (engine: audit --tsv / verify / export)
 struct AuditUi { HWND d = nullptr, list = nullptr; };
 static HWND buildAuditDialog(DlgState& st, AuditUi& ui) {
@@ -1079,6 +1147,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             case S_STORES: actStores(); break;
             case S_SETTINGS: actSettings(); break;
             case S_HEALTH: actHealth(); break;
+            case S_DIFF: actDiff(); break;
             case S_AUDIT: actAudit(); break;
             case S_ABOUT: actAbout(); break;
             case S_LANG: setLanguage(g_lang ? 0 : 1); break;
@@ -1182,6 +1251,19 @@ static int selftest(const std::wstring& logPath) {
         if (lang == 1) check(L"0.5b: Arabic text on new buttons", text(btnOf(S_SETTINGS)) == STRINGS[S_SETTINGS].ar && text(btnOf(S_HEALTH)) == STRINGS[S_HEALTH].ar);
     }
     // ---- 0.5c
+    for (int lang = 0; lang < 2; ++lang) {
+        setLanguage(lang);
+        const wchar_t* L_ = lang ? L"Arabic" : L"English";
+        auto isRtl = [](HWND h) { return (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_LAYOUTRTL) != 0; };
+        HWND db = btnOf(S_DIFF);
+        DlgState st; DiffUi ui; HWND d = buildDiffDialog(st, ui, T(S_DIFF_TITLE), false);
+        showDiff(ui, L"A\tF\tfiles\\new.txt\t\t12\r\nM\tF\tfiles\\note.txt\t10\t20\r\nD\tD\told\t\t\r\nD\tF\told\\x.bin\t5\t\r\n");
+        int c[3]; diffRows(L"A\tF\ta\t\t1\nD\tF\tb\t1\t\n", c);
+        check((std::wstring(L"0.5c: Diff dialog (added / changed / deleted list, export CSV + text) - ") + L_).c_str(),
+              db && text(db) == T(S_DIFF) && d && colCount(ui.list) == 4 && ListView_GetItemCount(ui.list) == 4 && GetDlgItem(d, 301) && GetDlgItem(d, 302) &&
+              isRtl(d) == (lang == 1) && text(ui.sum) == F(S_DIFF_SUMMARY, 1, 1, 2) && c[0] == 1 && c[2] == 1);
+        DestroyWindow(d);
+    }
     for (int lang = 0; lang < 2; ++lang) {
         setLanguage(lang);
         const wchar_t* L_ = lang ? L"Arabic" : L"English";

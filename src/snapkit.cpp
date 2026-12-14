@@ -61,7 +61,7 @@
 // 0.5c, same rule: one feature at a time, each CI-green before the next.
 #define SKF_AUDIT    1   // audit log: who / when / what, SHA-256 hash chain + registry head anchor
 #define SKF_DELTA    1   // fast (delta) full restore: only chunks that differ from the target are written (--full = all)
-#define SKF_DIFF     0   // snapshot diff report (NTFS MFT of two snapshots): added / changed / deleted, text + CSV
+#define SKF_DIFF     1   // snapshot diff report (NTFS MFT of two snapshots): added / changed / deleted, text + CSV
 #define SKF_RESTDEL  0   // restore deleted files only (snapshot vs live drive; copies back missing files, never overwrites)
 #define SKF_WATCH    0   // pre-install / Windows Update auto snapshot watcher (no driver), rate-limited
 #define SKF_BOOTKEY  0   // boot hotkey / boot menu timeout for SnapKit Restore (bcdedit)
@@ -3501,7 +3501,7 @@ static std::wstring auditActionOf(const std::wstring& cmd, const std::vector<std
     if (cmd == L"store-plan" && g_opt.apply) return L"settings";
     if (cmd == L"store-init" || cmd == L"store-encrypt" || cmd == L"store-move" || cmd == L"nas-add" || cmd == L"nas-remove") return L"settings";
     if (cmd == L"prune" && !g_opt.dryRun) return L"settings";
-    for (auto* c : SK_AUDIT_EXTRA) if (cmd == c && !(a.empty() || s0 == L"status" || s0 == L"list" || s0 == L"run")) return L"settings";
+    for (auto* c : SK_AUDIT_EXTRA) if (cmd == c && !(a.empty() || s0 == L"status" || s0 == L"list" || s0 == L"run" || s0 == L"listen" || s0 == L"test" || s0 == L"send" || s0 == L"alert" || s0 == L"simulate")) return L"settings";
     return L"";
 }
 static void auditBegin(int argc, wchar_t** argv, const std::wstring& cmd, const std::vector<std::wstring>& a) {
@@ -4624,7 +4624,11 @@ static int cmdTelegram(const std::vector<std::wstring>& a) {
         pr(L"Telegram set up (token + chat id stored encrypted with Windows DPAPI)%ls.\n", c.pinHash.empty() ? L"; no PIN, so commands are off" : L", PIN set");
         return 0;
     }
-    if (sub == L"clear") { DeleteFileW(tgPath().c_str()); pr(L"Telegram settings removed.\n"); return 0; }
+    if (sub == L"clear") { DeleteFileW(tgPath().c_str()); for (auto* k : {L"tgoffset", L"tglock", L"tgbad"}) saveSetting(k, L""); pr(L"Telegram settings removed.\n"); return 0; }
+    if (sub == L"store") { saveSetting(L"telegramstore", a.size() >= 2 && _wcsicmp(a[1].c_str(), L"default") != 0 ? a[1] : L""); pr(L"/snapshot store = %ls\n", setting(L"telegramstore", L"default").c_str()); return 0; }
+    if (sub == L"drives") { std::wstring v; for (size_t i = 1; i < a.size(); ++i) v += (v.empty() ? L"" : L" ") + a[i]; if (_wcsicmp(v.c_str(), L"auto") == 0) v.clear(); saveSetting(L"telegramdrives", v); pr(L"/snapshot drives = %ls\n", v.empty() ? L"auto" : v.c_str()); return 0; }
+    if (sub == L"unlock") { saveSetting(L"tglock", L""); saveSetting(L"tgbad", L""); pr(L"Telegram commands unlocked.\n"); return 0; }
+    if (sub == L"alert") { if (a.size() < 2) return 1; notifyUser(a[1], false); return 0; }    // sends one alert the normal way (alerts.log + Telegram)
     if (sub == L"api") { saveSetting(L"telegramapi", a.size() >= 2 ? a[1] : L""); pr(L"Telegram API = %ls\n", tgApi().c_str()); return 0; }
     if (sub == L"test" || sub == L"send") {
         TgCfg c; if (!tgLoad(c)) { epr(L"ERROR: Telegram is not set up ('snapkit telegram set').\n"); return 1; }
@@ -4651,7 +4655,7 @@ static int cmdTelegram(const std::vector<std::wstring>& a) {
                 (L"Commands listener: " + setting(L"telegramcmd", L"off") + L"\n").c_str());
         return set ? 0 : 1;
     }
-    epr(L"usage: snapkit telegram set --chat <id> [--pin <PIN>] (token in SK_TG_TOKEN) | test | send \"text\" | on | off | status | clear | listen [s]\n");
+    epr(L"usage: snapkit telegram set --chat <id> [--pin <PIN>] (token in SK_TG_TOKEN) | test | send \"text\" | alert \"text\" | on | off | status | clear | store <s> | drives <C: ..> | unlock | listen [s]\n");
     return 1;
 }
 #else
