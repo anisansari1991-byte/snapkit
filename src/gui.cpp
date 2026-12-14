@@ -38,11 +38,18 @@ enum Str {
     S_TYPE, S_FOLDER, S_FILE, S_CHOOSE_DEST, S_NEW_PW, S_CONFIRM_PW, S_CUR_PW, S_PW_MISMATCH, S_PW_SET_BTN, S_PW_CLEAR_BTN,
     S_PW_RESET_BTN, S_PW_IS_SET, S_PW_NOT_SET, S_RESET_INFO, S_RESET_CODE, S_REQUEST_CODE, S_FOOTER, S_ABOUT_TEXT, S_NO_DRIVES,
     S_STORES_TITLE, S_EXTRACTED, S_LOCKED_NO_DELETE, S_ENGINE_MISSING, S_SNAPSHOT, S_SIZE_COL,
+    // 0.5b
+    S_SETTINGS, S_HEALTH, S_LEVEL, S_LV_FAST, S_LV_BAL, S_LV_MAX, S_FULL, S_BACKGROUND, S_TYPE_FULL, S_TYPE_INC, S_TYPE_OLD,
+    S_EXCLUDE, S_EXCL_INFO, S_ADD_SKIP, S_ADD_KEEP, S_REMOVE, S_DEFAULTS, S_PATH, S_MODE_SKIP, S_MODE_KEEP,
+    S_RETENTION_MODE, S_GFS, S_KEEPN, S_DEF_LEVEL, S_INCREMENTAL, S_SCH_SNAP, S_SCH_VERIFY, S_SCH_HEALTH, S_APPLY, S_SAVED,
+    S_HEALTH_TITLE, S_COL_DISK, S_COL_MODEL, S_COL_HEALTH, S_COL_TEMP, S_COL_HOURS, S_COL_NOTE, S_H_OK, S_H_WARN, S_H_FAIL, S_H_UNKNOWN,
+    S_COL_STORE, S_COL_FREE, S_COL_SNAPS, S_COL_KIND, S_COL_FOR, S_MOVE_STORE, S_ADD_NAS, S_PLAN, S_SPACE, S_DISKS,
+    S_MOVE_DEST, S_NAS_UNC, S_NAS_USER, S_NAS_PASS, S_PLAN_APPLY, S_SPACE_LOW, S_SELECT_STORE, S_DEFAULT_MARK, S_LICENSES,
     S_COUNT
 };
 struct StrRow { Str id; const wchar_t* en; const wchar_t* ar; };
 static const StrRow STRINGS[] = {
-    {S_TITLE, L"SnapKit 0.5a - Developed by Anis Ansari", L"SnapKit 0.5a - تطوير أنيس أنصاري - Developed by Anis Ansari"},
+    {S_TITLE, L"SnapKit 0.5b - Developed by Anis Ansari", L"SnapKit 0.5b - تطوير أنيس أنصاري - Developed by Anis Ansari"},
     {S_REFRESH, L"Refresh", L"تحديث"},
     {S_CREATE, L"Create snapshot...", L"إنشاء لقطة..."},
     {S_VERIFY, L"Verify", L"تحقق"},
@@ -104,8 +111,8 @@ static const StrRow STRINGS[] = {
     {S_RESET_CODE, L"Reset code:", L"رمز إعادة التعيين:"},
     {S_REQUEST_CODE, L"Request code:", L"رمز الطلب:"},
     {S_FOOTER, L"Developed by Anis Ansari  -  anis.ansari1991@gmail.com", L"تطوير أنيس أنصاري  -  Developed by Anis Ansari  -  anis.ansari1991@gmail.com"},
-    {S_ABOUT_TEXT, L"SnapKit 0.5a - driver-free snapshot & restore for Windows 7 to 11\n\nDeveloped by Anis Ansari\nanis.ansari1991@gmail.com",
-                   L"SnapKit 0.5a - لقطات واستعادة بدون تعريفات لنظام ويندوز 7 إلى 11\n\nتطوير أنيس أنصاري\nDeveloped by Anis Ansari\nanis.ansari1991@gmail.com"},
+    {S_ABOUT_TEXT, L"SnapKit 0.5b - driver-free snapshot & restore for Windows 7 to 11\n\nDeveloped by Anis Ansari\nanis.ansari1991@gmail.com\n\nCompression: zstd 1.5.7 (BSD licence, Copyright (c) Meta Platforms, Inc. and affiliates)",
+                   L"SnapKit 0.5b - لقطات واستعادة بدون تعريفات لنظام ويندوز 7 إلى 11\n\nتطوير أنيس أنصاري\nDeveloped by Anis Ansari\nanis.ansari1991@gmail.com\n\nالضغط: zstd 1.5.7 (ترخيص BSD، حقوق النشر Meta Platforms, Inc. and affiliates)"},
     {S_NO_DRIVES, L"Select at least one drive.", L"اختر قرصاً واحداً على الأقل."},
     {S_STORES_TITLE, L"Stores and disks", L"المخازن والأقراص"},
     {S_EXTRACTED, L"Extraction finished.", L"اكتمل الاستخراج."},
@@ -113,6 +120,71 @@ static const StrRow STRINGS[] = {
     {S_ENGINE_MISSING, L"SnapKit engine not found: %ls", L"لم يتم العثور على محرك SnapKit: %ls"},
     {S_SNAPSHOT, L"Snapshot", L"اللقطة"},
     {S_SIZE_COL, L"Size", L"الحجم"},
+    // 0.5b
+    {S_SETTINGS, L"Settings...", L"الإعدادات..."},
+    {S_HEALTH, L"Disk health", L"صحة الأقراص"},
+    {S_LEVEL, L"Compression:", L"الضغط:"},
+    {S_LV_FAST, L"Fast", L"سريع"},
+    {S_LV_BAL, L"Balanced", L"متوازن"},
+    {S_LV_MAX, L"Max (smallest)", L"أقصى (أصغر حجم)"},
+    {S_FULL, L"Full snapshot (not incremental)", L"لقطة كاملة (غير تزايدية)"},
+    {S_BACKGROUND, L"Low priority (background, pauses on battery)", L"أولوية منخفضة (في الخلفية، تتوقف عند العمل على البطارية)"},
+    {S_TYPE_FULL, L"Full", L"كاملة"},
+    {S_TYPE_INC, L"Incremental (on #%ls)", L"تزايدية (على #%ls)"},
+    {S_TYPE_OLD, L"Full (older format)", L"كاملة (تنسيق أقدم)"},
+    {S_EXCLUDE, L"Exclude list", L"قائمة الاستثناء"},
+    {S_EXCL_INFO, L"Skip = not saved in snapshots. Keep = never rolled back by a restore. Paths start at the drive root; * and ? work. Example: \\Users\\*\\Downloads or D:\\Games",
+                  L"تخطٍ = لا يُحفظ في اللقطات. إبقاء = لا يُرجَع أبداً عند الاستعادة. المسارات تبدأ من جذر القرص، ويمكن استخدام * و ?. مثال: \\Users\\*\\Downloads أو D:\\Games"},
+    {S_ADD_SKIP, L"Add Skip", L"إضافة تخطٍ"},
+    {S_ADD_KEEP, L"Add Keep", L"إضافة إبقاء"},
+    {S_REMOVE, L"Remove", L"إزالة"},
+    {S_DEFAULTS, L"Defaults", L"الافتراضي"},
+    {S_PATH, L"Path:", L"المسار:"},
+    {S_MODE_SKIP, L"Skip", L"تخطٍ"},
+    {S_MODE_KEEP, L"Keep", L"إبقاء"},
+    {S_RETENTION_MODE, L"Retention (gfs = smart, keep = newest N):", L"الاحتفاظ (gfs = ذكي، keep = أحدث N):"},
+    {S_GFS, L"Smart retention: daily,weekly,monthly (e.g. 7,4,12):", L"الاحتفاظ الذكي: يومي,أسبوعي,شهري (مثال 7,4,12):"},
+    {S_KEEPN, L"Keep the newest N per drive (0 = all):", L"الاحتفاظ بأحدث N لكل قرص (0 = الكل):"},
+    {S_DEF_LEVEL, L"Default compression (fast / balanced / max):", L"الضغط الافتراضي (fast / balanced / max):"},
+    {S_INCREMENTAL, L"Incremental snapshots (on / off):", L"اللقطات التزايدية (on / off):"},
+    {S_SCH_SNAP, L"Daily snapshot at HH:MM (off = none):", L"لقطة يومية عند HH:MM (off = بدون):"},
+    {S_SCH_VERIFY, L"Weekly verify: DAY HH:MM (e.g. SUN 03:00, off = none):", L"تحقق أسبوعي: اليوم HH:MM (مثال SUN 03:00، off = بدون):"},
+    {S_SCH_HEALTH, L"Daily disk health check at HH:MM (off = none):", L"فحص صحة الأقراص يومياً عند HH:MM (off = بدون):"},
+    {S_APPLY, L"Apply", L"تطبيق"},
+    {S_SAVED, L"Settings saved.", L"تم حفظ الإعدادات."},
+    {S_HEALTH_TITLE, L"Disk Health Guard (SMART)", L"حارس صحة الأقراص (SMART)"},
+    {S_COL_DISK, L"Disk", L"القرص"},
+    {S_COL_MODEL, L"Model", L"الطراز"},
+    {S_COL_HEALTH, L"Health", L"الحالة"},
+    {S_COL_TEMP, L"Temp C", L"الحرارة"},
+    {S_COL_HOURS, L"Power-on hours", L"ساعات التشغيل"},
+    {S_COL_NOTE, L"Details", L"التفاصيل"},
+    {S_H_OK, L"OK", L"سليم"},
+    {S_H_WARN, L"Warning", L"تحذير"},
+    {S_H_FAIL, L"Failing - replace soon", L"معطل - استبدله قريباً"},
+    {S_H_UNKNOWN, L"Unknown", L"غير معروف"},
+    {S_COL_STORE, L"Store", L"المخزن"},
+    {S_COL_FREE, L"Free", L"المساحة الحرة"},
+    {S_COL_SNAPS, L"Snapshots", L"اللقطات"},
+    {S_COL_KIND, L"Kind", L"النوع"},
+    {S_COL_FOR, L"For drives", L"للأقراص"},
+    {S_MOVE_STORE, L"Move store...", L"نقل المخزن..."},
+    {S_ADD_NAS, L"Add NAS...", L"إضافة NAS..."},
+    {S_PLAN, L"Cross-store plan", L"خطة التخزين المتقاطع"},
+    {S_SPACE, L"Check space", L"فحص المساحة"},
+    {S_DISKS, L"Disks", L"الأقراص"},
+    {S_MOVE_DEST, L"Move all snapshots of the selected store to (a drive like E:, a folder, or \\\\server\\share). Each one is copied and verified before the old copy is removed.",
+                  L"نقل جميع لقطات المخزن المحدد إلى (قرص مثل E: أو مجلد أو \\\\server\\share). يتم نسخ كل لقطة والتحقق منها قبل حذف النسخة القديمة."},
+    {S_NAS_UNC, L"Network share (\\\\server\\share\\folder):", L"المجلد المشترك على الشبكة (\\\\server\\share\\folder):"},
+    {S_NAS_USER, L"User name (empty = current user):", L"اسم المستخدم (فارغ = المستخدم الحالي):"},
+    {S_NAS_PASS, L"Password:", L"كلمة المرور:"},
+    {S_PLAN_APPLY, L"Apply this plan? From now on each drive's snapshots go to the store shown (another disk where possible).",
+                   L"هل تريد تطبيق هذه الخطة؟ من الآن ستُحفظ لقطات كل قرص في المخزن الظاهر (على قرص آخر إن أمكن)."},
+    {S_SPACE_LOW, L"Low space on a snapshot store. Advice: move the store to a bigger disk, delete old snapshots, or use Max compression.",
+                  L"المساحة منخفضة في مخزن اللقطات. ننصح بنقل المخزن إلى قرص أكبر أو حذف اللقطات القديمة أو استخدام الضغط الأقصى."},
+    {S_SELECT_STORE, L"Select a store first.", L"اختر مخزناً أولاً."},
+    {S_DEFAULT_MARK, L"default", L"افتراضي"},
+    {S_LICENSES, L"Licences", L"التراخيص"},
 };
 static int g_lang = 0;                       // 0 English, 1 Arabic
 static const wchar_t* T(Str id) {
@@ -225,12 +297,12 @@ static std::vector<std::wstring> splitTab(const std::wstring& s) {
 
 // ---------------------------------------------------------------- main window state
 enum { ID_LIST = 100, ID_LOG, ID_STATUS, ID_BTN0 = 200 };
-static const Str BUTTONS[] = { S_REFRESH, S_CREATE, S_VERIFY, S_RESTORE, S_BROWSE, S_DELETE, S_LABEL, S_LOCK, S_PASSWORD, S_STORES, S_ABOUT, S_LANG };
+static const Str BUTTONS[] = { S_REFRESH, S_CREATE, S_VERIFY, S_RESTORE, S_BROWSE, S_DELETE, S_LABEL, S_LOCK, S_PASSWORD, S_STORES, S_SETTINGS, S_HEALTH, S_ABOUT, S_LANG };
 static const int NBUTTONS = sizeof(BUTTONS) / sizeof(BUTTONS[0]);
 static HWND g_main, g_list, g_log, g_status, g_btn[NBUTTONS];
 static HFONT g_font, g_mono;
 static bool g_busy = false, g_selftest = false;
-struct Row { std::wstring num, date, drive, label, path; unsigned long long size = 0; bool locked = false, enc = false, complete = true; };
+struct Row { std::wstring num, date, drive, label, path; unsigned long long size = 0; bool locked = false, enc = false, complete = true; std::wstring kind, parent; };
 static std::vector<Row> g_rows;
 static const UINT WM_APP_LOG = WM_APP + 1, WM_APP_DONE = WM_APP + 2, WM_APP_START = WM_APP + 3, WM_APP_STATUS = WM_APP + 4;
 
@@ -252,6 +324,12 @@ static std::wstring sizeText(unsigned long long b) {
     return buf;
 }
 
+// Type column: Full / Incremental (on #n) / Full (older format)
+static std::wstring typeText(const Row& r) {
+    if (r.kind == L"inc") return F(S_TYPE_INC, r.parent.empty() || r.parent == L"0" ? L"?" : r.parent.c_str());
+    if (r.kind == L"full*") return T(S_TYPE_OLD);
+    return T(S_TYPE_FULL);
+}
 static void fillList() {
     if (!g_list) return;
     ListView_DeleteAllItems(g_list);
@@ -263,9 +341,9 @@ static void fillList() {
         if (r.locked) st += T(S_LOCKED);
         if (r.enc) { if (!st.empty()) st += L", "; st += T(S_ENCRYPTED); }
         if (!r.complete) { if (!st.empty()) st += L", "; st += T(S_INCOMPLETE); }
-        std::wstring sz = sizeText(r.size);
-        const std::wstring* cols[] = { &r.date, &r.drive, &sz, &r.label, &st };
-        for (int c = 0; c < 5; ++c) {
+        std::wstring sz = sizeText(r.size), ty = typeText(r);
+        const std::wstring* cols[] = { &r.date, &r.drive, &sz, &ty, &r.label, &st };
+        for (int c = 0; c < 6; ++c) {
             LVITEMW s{}; s.iSubItem = c + 1; s.pszText = (LPWSTR)cols[c]->c_str();
             SendMessageW(g_list, LVM_SETITEMTEXTW, idx, (LPARAM)&s);
         }
@@ -282,6 +360,7 @@ static void refresh() {
         if (f.size() < 9) continue;
         Row r; r.num = f[0]; r.date = f[1]; r.drive = f[2]; r.size = _wcstoui64(f[3].c_str(), nullptr, 10); r.label = f[4];
         r.locked = f[5] == L"1"; r.enc = f[6] == L"1"; r.complete = f[7] == L"1"; r.path = f[8];
+        if (f.size() >= 11) { r.kind = f[9]; r.parent = f[10]; }
         g_rows.push_back(r);
     }
     fillList();
@@ -300,7 +379,7 @@ static int selectedRow() {
 static void layout() {
     if (!g_main || !g_status || !g_list || !g_log) return;
     RECT rc; GetClientRect(g_main, &rc);
-    int W = rc.right, H = rc.bottom, m = 8, bh = 30, perRow = 6;
+    int W = rc.right, H = rc.bottom, m = 8, bh = 30, perRow = 7;
     int bw = (W - m * (perRow + 1)) / perRow; if (bw < 60) bw = 60;
     for (int i = 0; i < NBUTTONS; ++i)
         MoveWindow(g_btn[i], m + (i % perRow) * (bw + m), m + (i / perRow) * (bh + 6), bw, bh, TRUE);
@@ -325,9 +404,9 @@ static void buildControls() {
                              0, 0, 10, 10, g_main, (HMENU)ID_LIST, hi, nullptr);
     SendMessageW(g_list, WM_SETFONT, (WPARAM)g_font, TRUE);
     ListView_SetExtendedListViewStyle(g_list, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
-    const Str cols[] = { S_COL_NUM, S_COL_DATE, S_COL_DRIVE, S_COL_SIZE, S_COL_LABEL, S_COL_STATUS };
-    const int widths[] = { 40, 140, 60, 90, 260, 160 };
-    for (int c = 0; c < 6; ++c) {
+    const Str cols[] = { S_COL_NUM, S_COL_DATE, S_COL_DRIVE, S_COL_SIZE, S_TYPE, S_COL_LABEL, S_COL_STATUS };
+    const int widths[] = { 40, 140, 55, 85, 150, 220, 150 };
+    for (int c = 0; c < 7; ++c) {
         LVCOLUMNW col{}; col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM; col.pszText = (LPWSTR)T(cols[c]); col.cx = widths[c]; col.iSubItem = c;
         SendMessageW(g_list, LVM_INSERTCOLUMNW, c, (LPARAM)&col);
     }
@@ -516,7 +595,7 @@ static void actCreate() {
     runEngine(L"volumes --tsv", out);
     std::vector<std::wstring> letters;
     for (auto& l : splitLines(out)) { auto f = splitTab(l); if (f.size() >= 4 && !f[0].empty() && _wcsicmp(f[2].c_str(), L"NTFS") == 0 && _wcsicmp(f[1].c_str(), L"SNAPSTORE") != 0) letters.push_back(f[0] + L"  " + f[1]); }
-    DlgState st; int W = 460, H = 380;
+    DlgState st; int W = 460, H = 480;
     HWND d = newDialog(g_main, T(S_CREATE), W, H, &st);
     addCtl(d, L"STATIC", T(S_CHOOSE_DRIVES), 0, 12, 12, W - 24, 20, -1);
     st.list = addCtl(d, WC_LISTVIEWW, L"", LVS_REPORT | LVS_NOCOLUMNHEADER | LVS_SINGLESEL | WS_TABSTOP, 12, 34, W - 24, 160, -1, WS_EX_CLIENTEDGE);
@@ -526,19 +605,32 @@ static void actCreate() {
     addCtl(d, L"STATIC", T(S_LABEL_PROMPT), 0, 12, 204, W - 24, 20, -1);
     st.edits.push_back(addCtl(d, L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, 12, 226, W - 24, 24, -1, WS_EX_CLIENTEDGE));
     st.check = addCtl(d, L"BUTTON", T(S_ENCRYPT), WS_TABSTOP | BS_AUTOCHECKBOX, 12, 262, W - 24, 24, -1);
+    addCtl(d, L"STATIC", T(S_LEVEL), 0, 12, 296, 150, 20, -1);
+    HWND combo = addCtl(d, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 170, 292, W - 182, 120, -1);
+    for (Str lv : {S_LV_FAST, S_LV_BAL, S_LV_MAX}) SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)T(lv));
+    SendMessageW(combo, CB_SETCURSEL, 1, 0);
+    HWND chkFull = addCtl(d, L"BUTTON", T(S_FULL), WS_TABSTOP | BS_AUTOCHECKBOX, 12, 326, W - 24, 24, -1);
+    HWND chkBg = addCtl(d, L"BUTTON", T(S_BACKGROUND), WS_TABSTOP | BS_AUTOCHECKBOX, 12, 356, W - 24, 24, -1);
+    int level = 1; bool full = false, bg = false;
     addCtl(d, L"BUTTON", T(S_OKBTN), WS_TABSTOP | BS_DEFPUSHBUTTON, W - 264, H - 44, 120, 30, IDOK);
     addCtl(d, L"BUTTON", T(S_CANCEL), WS_TABSTOP, W - 136, H - 44, 120, 30, IDCANCEL);
     st.onCommand = [&](HWND h, int id) {
         if (id != IDOK) return true;
+        level = (int)SendMessageW(combo, CB_GETCURSEL, 0, 0);
+        full = SendMessageW(chkFull, BM_GETCHECK, 0, 0) == BST_CHECKED; bg = SendMessageW(chkBg, BM_GETCHECK, 0, 0) == BST_CHECKED;
         for (bool b : st.listChecks) if (b) return true;
         msg(h, T(S_NO_DRIVES), MB_ICONINFORMATION); st.done = false; return false;
     };
     if (runModal(g_main, d, st) != IDOK) return;
     std::wstring args = L"create";
     for (size_t i = 0; i < letters.size() && i < st.listChecks.size(); ++i) if (st.listChecks[i]) args += L" " + letters[i].substr(0, 2);
-    args += L" --keep 0";
+    // no --keep: the retention setting (smart GFS by default) decides what is kept
     if (!st.values.empty() && !st.values[0].empty()) args += L" --desc " + quoteArg(st.values[0]);
     if (st.checked) args += L" --encrypt";
+    static const wchar_t* LV[] = { L"fast", L"balanced", L"max" };
+    if (level >= 0 && level <= 2) args += std::wstring(L" --level ") + LV[level];
+    if (full) args += L" --full";
+    if (bg) args += L" --background";
     startJob(args);
 }
 static void actVerify() { int r; if (!needSel(r)) return; startJob(L"verify " + g_rows[r].num); }
@@ -617,9 +709,205 @@ static void actPassword() {
     appendLog(o);
     msg(g_main, rc ? F(S_FAILED, rc) + L"\n" + o : std::wstring(T(S_DONE)), rc ? MB_ICONERROR : MB_ICONINFORMATION);
 }
+// ---- 0.5b dialogs. Each one is built by its own function so --selftest can build it headless in both languages.
+static HWND addList(HWND d, int x, int y, int w, int h, const std::vector<std::pair<Str, int>>& cols) {
+    HWND l = addCtl(d, WC_LISTVIEWW, L"", LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP, x, y, w, h, -1, WS_EX_CLIENTEDGE);
+    ListView_SetExtendedListViewStyle(l, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
+    for (size_t c = 0; c < cols.size(); ++c) { LVCOLUMNW col{}; col.mask = LVCF_TEXT | LVCF_WIDTH; col.pszText = (LPWSTR)T(cols[c].first); col.cx = cols[c].second; SendMessageW(l, LVM_INSERTCOLUMNW, (int)c, (LPARAM)&col); }
+    return l;
+}
+static void listSet(HWND l, const std::vector<std::vector<std::wstring>>& rows) {
+    ListView_DeleteAllItems(l);
+    for (size_t i = 0; i < rows.size(); ++i) {
+        LVITEMW it{}; it.mask = LVIF_TEXT; it.iItem = (int)i; it.pszText = (LPWSTR)rows[i][0].c_str();
+        int idx = (int)SendMessageW(l, LVM_INSERTITEMW, 0, (LPARAM)&it);
+        for (size_t c = 1; c < rows[i].size(); ++c) { LVITEMW s{}; s.iSubItem = (int)c; s.pszText = (LPWSTR)rows[i][c].c_str(); SendMessageW(l, LVM_SETITEMTEXTW, idx, (LPARAM)&s); }
+    }
+}
+static std::wstring healthText(const std::wstring& st) {
+    if (st == L"OK") return T(S_H_OK);
+    if (st == L"WARNING") return T(S_H_WARN);
+    if (st == L"FAILING") return T(S_H_FAIL);
+    return T(S_H_UNKNOWN);
+}
+
+// Stores: list (with NAS + per-drive map), move store (copy + verify), add NAS, cross-store plan, space check, disks
+struct StoresUi { HWND d = nullptr, list = nullptr; std::vector<std::wstring> paths; };
+static HWND buildStoresDialog(DlgState& st, StoresUi& ui) {
+    int W = 760, H = 470;
+    ui.d = newDialog(g_main, T(S_STORES_TITLE), W, H, &st);
+    ui.list = addList(ui.d, 12, 12, W - 24, H - 110, {{S_COL_STORE, 300}, {S_COL_FREE, 90}, {S_COL_SNAPS, 80}, {S_COL_KIND, 70}, {S_COL_FOR, 90}, {S_DEFAULT_MARK, 80}});
+    addCtl(ui.d, L"STATIC", T(S_FOOTER), 0, 12, H - 92, W - 24, 20, -1);
+    const std::pair<int, Str> btns[] = { {300, S_MOVE_STORE}, {301, S_ADD_NAS}, {302, S_PLAN}, {303, S_SPACE}, {304, S_DISKS}, {IDCANCEL, S_CLOSE} };
+    int x = 12, bw = (W - 24 - 5 * 8) / 6;
+    for (auto& b : btns) { addCtl(ui.d, L"BUTTON", T(b.second), WS_TABSTOP, x, H - 50, bw, 32, b.first); x += bw + 8; }
+    return ui.d;
+}
+static void loadStores(StoresUi& ui) {
+    std::wstring o; runEngine(L"stores --tsv", o);
+    std::vector<std::vector<std::wstring>> rows; ui.paths.clear();
+    for (auto& l : splitLines(o)) {
+        auto f = splitTab(l); if (f.size() < 7) continue;
+        ui.paths.push_back(f[0]);
+        rows.push_back({f[0], sizeText(_wcstoui64(f[1].c_str(), nullptr, 10)), f[3], f[5], f[6], f[4] == L"1" ? T(S_DEFAULT_MARK) : L""});
+    }
+    listSet(ui.list, rows);
+}
 static void actStores() {
-    std::wstring a, b; runEngine(L"stores", a); runEngine(L"disks", b);
-    textDialog(g_main, T(S_STORES_TITLE), a + L"\n" + b + L"\n" + T(S_FOOTER));
+    DlgState st; StoresUi ui;
+    buildStoresDialog(st, ui);
+    loadStores(ui);
+    st.onCommand = [&](HWND h, int id) {
+        if (id < 300) return true;
+        int sel = ListView_GetNextItem(ui.list, -1, LVNI_SELECTED);
+        std::wstring o; int rc = 0;
+        if (id == 300) {
+            if (sel < 0 || sel >= (int)ui.paths.size()) { msg(h, T(S_SELECT_STORE), MB_ICONINFORMATION); return false; }
+            std::vector<std::wstring> v;
+            if (formDialog(h, T(S_MOVE_STORE), T(S_MOVE_DEST), {{T(S_PATH), false, L""}}, v) != IDOK || v.empty() || v[0].empty()) return false;
+            HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
+            rc = runEngine(L"store-move " + quoteArg(ui.paths[(size_t)sel]) + L" " + quoteArg(v[0]), o);
+            SetCursor(old);
+        } else if (id == 301) {
+            std::vector<std::wstring> v;
+            if (formDialog(h, T(S_ADD_NAS), L"", {{T(S_NAS_UNC), false, L"\\\\"}, {T(S_NAS_USER), false, L""}, {T(S_NAS_PASS), true, L""}}, v) != IDOK || v.size() < 3) return false;
+            std::wstring args = L"nas-add " + quoteArg(v[0]);
+            EnvList env;
+            if (!v[1].empty()) { args += L" --user " + quoteArg(v[1]); env.push_back({L"SK_NAS_PASSWORD", hexPw(v[2])}); }
+            rc = runEngine(args, o, env);
+        } else if (id == 302) {
+            std::wstring plan; runEngine(L"store-plan", plan);
+            if (msg(h, plan + L"\n\n" + T(S_PLAN_APPLY), MB_YESNO | MB_ICONQUESTION) != IDYES) return false;
+            rc = runEngine(L"store-plan --apply", o);
+        } else if (id == 303) {
+            rc = runEngine(L"space", o);
+            textDialog(h, T(S_SPACE), o + (rc == 31 ? std::wstring(L"\n") + T(S_SPACE_LOW) : L""));
+            return false;
+        } else if (id == 304) {
+            std::wstring a; runEngine(L"disks", a); textDialog(h, T(S_DISKS), a + L"\n" + T(S_FOOTER)); return false;
+        }
+        appendLog(o);
+        msg(h, rc ? F(S_FAILED, rc) + L"\n" + o : std::wstring(T(S_DONE)) + L"\n" + o, rc ? MB_ICONERROR : MB_ICONINFORMATION);
+        loadStores(ui);
+        return false;
+    };
+    runModal(g_main, ui.d, st);
+    refresh();
+}
+
+// Disk Health Guard
+struct HealthUi { HWND d = nullptr, list = nullptr; };
+static HWND buildHealthDialog(DlgState& st, HealthUi& ui) {
+    int W = 820, H = 380;
+    ui.d = newDialog(g_main, T(S_HEALTH_TITLE), W, H, &st);
+    ui.list = addList(ui.d, 12, 12, W - 24, H - 80, {{S_COL_DISK, 50}, {S_COL_MODEL, 200}, {S_COL_HEALTH, 150}, {S_COL_TEMP, 60}, {S_COL_HOURS, 100}, {S_COL_NOTE, 230}});
+    addCtl(ui.d, L"BUTTON", T(S_REFRESH), WS_TABSTOP, 12, H - 50, 120, 32, 300);
+    addCtl(ui.d, L"BUTTON", T(S_CLOSE), WS_TABSTOP | BS_DEFPUSHBUTTON, W - 132, H - 50, 120, 32, IDCANCEL);
+    return ui.d;
+}
+static void loadHealth(HealthUi& ui) {
+    std::wstring o; HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
+    runEngine(L"health --tsv", o); SetCursor(old);
+    std::vector<std::vector<std::wstring>> rows;
+    for (auto& l : splitLines(o)) {
+        auto f = splitTab(l); if (f.size() < 7) continue;
+        rows.push_back({f[0], f[3], healthText(f[1]), f[4] == L"-1" ? L"" : f[4], f[5] == L"0" ? L"" : f[5], f[6]});
+    }
+    listSet(ui.list, rows);
+}
+static void actHealth() {
+    DlgState st; HealthUi ui;
+    buildHealthDialog(st, ui);
+    loadHealth(ui);
+    st.onCommand = [&](HWND, int id) { if (id == 300) { loadHealth(ui); return false; } return true; };
+    runModal(g_main, ui.d, st);
+}
+
+// Settings: exclude list (Skip / Keep), retention, compression, incremental, schedules
+struct SettingsUi { HWND d = nullptr, excl = nullptr, path = nullptr; std::vector<HWND> fields; std::vector<std::wstring> initial; };
+static const Str SETTING_FIELDS[] = { S_RETENTION_MODE, S_GFS, S_KEEPN, S_DEF_LEVEL, S_INCREMENTAL, S_SCH_SNAP, S_SCH_VERIFY, S_SCH_HEALTH };
+static HWND buildSettingsDialog(DlgState& st, SettingsUi& ui) {
+    int W = 720, H = 660;
+    ui.d = newDialog(g_main, T(S_SETTINGS), W, H, &st);
+    addCtl(ui.d, L"STATIC", std::wstring(T(S_EXCLUDE)) + L":  " + T(S_EXCL_INFO), 0, 12, 10, W - 24, 36, -1);
+    ui.excl = addList(ui.d, 12, 50, W - 24, 170, {{S_COL_KIND, 80}, {S_PATH, W - 130}});
+    ui.path = addCtl(ui.d, L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, 12, 228, W - 24 - 4 * 108, 26, -1, WS_EX_CLIENTEDGE);
+    const std::pair<int, Str> eb[] = { {300, S_ADD_SKIP}, {301, S_ADD_KEEP}, {302, S_REMOVE}, {303, S_DEFAULTS} };
+    int x = W - 12 - 4 * 108 + 8;
+    for (auto& b : eb) { addCtl(ui.d, L"BUTTON", T(b.second), WS_TABSTOP, x, 226, 100, 30, b.first); x += 108; }
+    int y = 270;
+    ui.fields.clear();
+    for (Str f : SETTING_FIELDS) {
+        addCtl(ui.d, L"STATIC", T(f), 0, 12, y + 4, 430, 22, -1);
+        ui.fields.push_back(addCtl(ui.d, L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, 450, y, W - 462, 26, -1, WS_EX_CLIENTEDGE));
+        y += 36;
+    }
+    addCtl(ui.d, L"STATIC", T(S_FOOTER), 0, 12, H - 80, W - 24, 20, -1);
+    addCtl(ui.d, L"BUTTON", T(S_APPLY), WS_TABSTOP | BS_DEFPUSHBUTTON, W - 264, H - 50, 120, 32, 310);
+    addCtl(ui.d, L"BUTTON", T(S_CLOSE), WS_TABSTOP, W - 136, H - 50, 120, 32, IDCANCEL);
+    return ui.d;
+}
+static std::wstring afterEq(const std::wstring& text, const std::wstring& key) {      // "retention = gfs, gfs = 7,4,12" -> value of key
+    size_t p = text.find(key + L" = "); if (p == std::wstring::npos) return L"";
+    p += key.size() + 3; size_t e = p;
+    while (e < text.size() && text[e] != L'\r' && text[e] != L'\n' && !(text[e] == L',' && e + 1 < text.size() && text[e + 1] == L' ')) ++e;
+    return text.substr(p, e - p);
+}
+static void loadSettings(SettingsUi& ui) {
+    std::wstring o; runEngine(L"exclude list --tsv", o);
+    std::vector<std::vector<std::wstring>> rows;
+    for (auto& l : splitLines(o)) { auto f = splitTab(l); if (f.size() >= 2) rows.push_back({f[0] == L"keep" ? T(S_MODE_KEEP) : T(S_MODE_SKIP), f[1]}); }
+    listSet(ui.excl, rows);
+    std::wstring ret; runEngine(L"retention", ret);
+    std::wstring lv, inc; runEngine(L"config level", lv); runEngine(L"config incremental", inc);
+    std::wstring sch; runEngine(L"schedule list --tsv", sch);
+    auto schOf = [&](const wchar_t* kind) { for (auto& l : splitLines(sch)) { auto f = splitTab(l); if (f.size() >= 3 && f[0] == kind) return f[2].rfind(L"off", 0) == 0 ? std::wstring(L"off") : f[2]; } return std::wstring(L"off"); };
+    auto first = [](const std::wstring& s) { auto v = splitLines(s); return v.empty() ? std::wstring() : v[0]; };
+    ui.initial = { afterEq(ret, L"retention"), afterEq(ret, L"gfs"), afterEq(ret, L"keep"), first(lv), first(inc), schOf(L"snapshot"), schOf(L"verify"), schOf(L"health") };
+    for (size_t i = 0; i < ui.fields.size() && i < ui.initial.size(); ++i) SetWindowTextW(ui.fields[i], ui.initial[i].c_str());
+}
+static void actSettings() {
+    DlgState st; SettingsUi ui;
+    buildSettingsDialog(st, ui);
+    loadSettings(ui);
+    auto text = [](HWND h) { int n = GetWindowTextLengthW(h); std::wstring s(n + 1, 0); GetWindowTextW(h, &s[0], n + 1); s.resize(n); return s; };
+    st.onCommand = [&](HWND h, int id) {
+        if (id < 300) return true;
+        std::wstring o, all; int rc = 0;
+        auto run = [&](const std::wstring& a) { std::wstring x; int r = runEngine(a, x); all += L"> snapkit " + a + L"\r\n" + x; if (r) rc = r; };
+        if (id >= 300 && id <= 303) {
+            std::wstring p = text(ui.path);
+            int sel = ListView_GetNextItem(ui.excl, -1, LVNI_SELECTED);
+            if (id == 302 && p.empty() && sel >= 0) { wchar_t b[1024] = {0}; ListView_GetItemText(ui.excl, sel, 1, b, 1024); p = b; }
+            if (id == 300 || id == 301) { if (p.empty()) return false; run(L"exclude add " + quoteArg(p) + (id == 301 ? L" --keep" : L"")); }
+            else if (id == 302) { if (p.empty()) return false; run(L"exclude remove " + quoteArg(p)); }
+            else run(L"exclude defaults");
+            if (rc) msg(h, F(S_FAILED, rc) + L"\n" + all, MB_ICONWARNING);
+            SetWindowTextW(ui.path, L"");
+            loadSettings(ui); return false;
+        }
+        // Apply: only what changed
+        std::vector<std::wstring> v; for (HWND f : ui.fields) v.push_back(text(f));
+        auto changed = [&](size_t i) { return i < ui.initial.size() && v[i] != ui.initial[i]; };
+        if (changed(1)) run(L"config gfs " + quoteArg(v[1]));
+        if (changed(2)) run(L"config keep " + quoteArg(v[2]));
+        if (changed(0)) run(L"config retention " + quoteArg(v[0]));
+        if (changed(3)) run(L"config level " + quoteArg(v[3]));
+        if (changed(4)) run(L"config incremental " + quoteArg(v[4]));
+        const wchar_t* kinds[] = { L"snapshot", L"verify", L"health" };
+        for (int k = 0; k < 3; ++k) {
+            size_t i = 5 + (size_t)k; if (!changed(i)) continue;
+            std::wstring val = v[i]; for (auto& c : val) c = towlower(c);
+            if (val.empty() || val == L"off") run(std::wstring(L"schedule remove ") + kinds[k]);
+            else if (k == 1) run(L"schedule verify weekly " + v[i]);
+            else run(std::wstring(L"schedule ") + kinds[k] + L" daily " + v[i]);
+        }
+        appendLog(all);
+        msg(h, rc ? F(S_FAILED, rc) + L"\n" + all : std::wstring(T(S_SAVED)), rc ? MB_ICONERROR : MB_ICONINFORMATION);
+        loadSettings(ui);
+        return false;
+    };
+    runModal(g_main, ui.d, st);
 }
 static void actAbout() { msg(g_main, T(S_ABOUT_TEXT), MB_ICONINFORMATION); }
 
@@ -701,6 +989,8 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             case S_LOCK: actLock(); break;
             case S_PASSWORD: actPassword(); break;
             case S_STORES: actStores(); break;
+            case S_SETTINGS: actSettings(); break;
+            case S_HEALTH: actHealth(); break;
             case S_ABOUT: actAbout(); break;
             case S_LANG: setLanguage(g_lang ? 0 : 1); break;
             default: break;
@@ -768,6 +1058,39 @@ static int selftest(const std::wstring& logPath) {
     check(L"back to English: button text", text(g_btn[0]) == L"Refresh" && text(g_btn[NBUTTONS - 1]) == STRINGS[S_LANG].en);
     check(L"About text has credit + email (EN, AR)", std::wstring(STRINGS[S_ABOUT_TEXT].en).find(EMAIL) != std::wstring::npos &&
           std::wstring(STRINGS[S_ABOUT_TEXT].ar).find(CREDIT) != std::wstring::npos && std::wstring(STRINGS[S_ABOUT_TEXT].ar).find(EMAIL) != std::wstring::npos);
+    // ---- 0.5b
+    auto colCount = [](HWND l) { return Header_GetItemCount(ListView_GetHeader(l)); };
+    auto btnOf = [&](Str id) -> HWND { for (int i = 0; i < NBUTTONS; ++i) if (BUTTONS[i] == id) return g_btn[i]; return nullptr; };
+    check(L"0.5b: Settings + Disk health buttons", btnOf(S_SETTINGS) && text(btnOf(S_SETTINGS)) == L"Settings..." && btnOf(S_HEALTH) && text(btnOf(S_HEALTH)) == L"Disk health");
+    check(L"0.5b: snapshot list has a Type column (7 columns)", colCount(g_list) == 7);
+    {
+        Row a; a.kind = L"inc"; a.parent = L"3"; Row b; b.kind = L"full"; Row c; c.kind = L"full*";
+        check(L"0.5b: Type text (full / incremental on #n / older format)", typeText(a) == L"Incremental (on #3)" && typeText(b) == L"Full" && typeText(c) == L"Full (older format)");
+        check(L"0.5b: health status text", healthText(L"FAILING") == T(S_H_FAIL) && healthText(L"xyz") == T(S_H_UNKNOWN));
+        check(L"0.5b: settings parser", afterEq(L"retention = gfs, gfs = 7,4,12, keep = 0", L"gfs") == L"7,4,12" && afterEq(L"retention = gfs, gfs = 7,4,12, keep = 0", L"keep") == L"0");
+    }
+    for (int lang = 0; lang < 2; ++lang) {
+        setLanguage(lang);
+        const wchar_t* L_ = lang ? L"Arabic" : L"English";
+        bool rtlWant = lang == 1;
+        auto isRtl = [](HWND h) { return (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_LAYOUTRTL) != 0; };
+        { DlgState st; SettingsUi ui; HWND d = buildSettingsDialog(st, ui);
+          bool ok = d && ui.excl && ui.fields.size() == sizeof(SETTING_FIELDS) / sizeof(SETTING_FIELDS[0]) && isRtl(d) == rtlWant && isRtl(ui.excl) == rtlWant && colCount(ui.excl) == 2;
+          check((std::wstring(L"0.5b: Settings dialog (exclude, retention, compression, schedules) - ") + L_).c_str(), ok);
+          check((std::wstring(L"0.5b: Settings dialog title translated - ") + L_).c_str(), text(d) == T(S_SETTINGS));
+          DestroyWindow(d); }
+        { DlgState st; HealthUi ui; HWND d = buildHealthDialog(st, ui);
+          check((std::wstring(L"0.5b: Disk health dialog - ") + L_).c_str(), d && colCount(ui.list) == 6 && isRtl(d) == rtlWant && text(d) == T(S_HEALTH_TITLE));
+          DestroyWindow(d); }
+        { DlgState st; StoresUi ui; HWND d = buildStoresDialog(st, ui);
+          HWND mv = GetDlgItem(d, 300), nas = GetDlgItem(d, 301), plan = GetDlgItem(d, 302), sp = GetDlgItem(d, 303);
+          check((std::wstring(L"0.5b: Stores dialog (move, NAS, cross-store plan, space) - ") + L_).c_str(),
+                d && mv && nas && plan && sp && text(mv) == T(S_MOVE_STORE) && text(plan) == T(S_PLAN) && colCount(ui.list) == 6 && isRtl(d) == rtlWant);
+          DestroyWindow(d); }
+        if (lang == 1) check(L"0.5b: Arabic text on new buttons", text(btnOf(S_SETTINGS)) == STRINGS[S_SETTINGS].ar && text(btnOf(S_HEALTH)) == STRINGS[S_HEALTH].ar);
+    }
+    setLanguage(0);
+    check(L"0.5b: About names zstd licence", std::wstring(STRINGS[S_ABOUT_TEXT].en).find(L"zstd") != std::wstring::npos && std::wstring(STRINGS[S_ABOUT_TEXT].ar).find(L"zstd") != std::wstring::npos);
     wchar_t buf[64]; swprintf(buf, 64, L"%d failure(s)", fails); put(buf);
     if (lf != INVALID_HANDLE_VALUE) CloseHandle(lf);
     return fails ? 1 : 0;
