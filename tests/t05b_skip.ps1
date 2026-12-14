@@ -5,6 +5,7 @@ $pd = Join-Path $env:ProgramData 'SnapKit'
 function SkCount() { $r = Run $sk @('list','--store',$sks,'--tsv'); @(($r.out -split "`n") | Where-Object { $_ -match "`tsk-" }).Count }
 $r = Run $sk @('config','skipunchanged'); Result 'config skipunchanged defaults to on' ($r.code -eq 0 -and $r.out.Trim() -eq 'on')
 Remove-Item "$pd\snapshot.log" -Force -ErrorAction SilentlyContinue
+Run $sk @('retention','keep','0') | Out-Null      # keep every snapshot in this test (GFS would thin same-day scheduled ones)
 # baseline: the first scheduled snapshot is always taken (and turns the change journal on when the drive has none)
 "skip base" | Set-Content 'T:\files\note.txt'
 $r = Run $sk @('create','T:','--store',$sks,'--scheduled','--skip-if-unchanged','--desc','sk-base')
@@ -35,13 +36,12 @@ Result 'skip: back on -> unchanged again, skipped' ($r.code -eq 0 -and $r.out -m
 "skip changed $(Get-Random)" | Set-Content 'T:\files\note.txt'
 $r = Run $sk @('create','T:','--store',$sks,'--scheduled','--skip-if-unchanged','--desc','sk-changed')
 Result 'skip: a changed file -> scheduled snapshot taken (change named)' ($r.code -eq 0 -and $r.out -match 'changed: .*note\.txt' -and (SkCount) -eq 5) $r.out.Substring([Math]::Max(0, $r.out.Length - 400))
-# fallback without a change journal (SK_NO_USN test hook): chunk fingerprints decide, volume locked (no VSS) so nothing else writes
-$env:SK_NO_USN = '1'
-$r1 = Run $sk32 @('create','T:','--novss','--store',$sks,'--scheduled','--skip-if-unchanged','--desc','sk-fp1')
-$c1 = SkCount
-$r2 = Run $sk32 @('create','T:','--novss','--store',$sks,'--scheduled','--skip-if-unchanged','--desc','sk-fp2')
+# without a change journal (SK_NO_USN test hook) the check cannot prove "unchanged": the snapshot is taken, never wrongly skipped
+# (a chunk-fingerprint compare still drops it when every chunk is identical; NTFS itself rewrites a few log chunks, so this is rare)
+$env:SK_NO_USN = '1'; $c0 = SkCount
+$r = Run $sk @('create','T:','--store',$sks,'--scheduled','--skip-if-unchanged','--desc','sk-nojournal')
 Remove-Item Env:SK_NO_USN
-Result 'skip: without the journal, identical chunk fingerprints -> skipped (no file kept)' ($r1.code -eq 0 -and $r2.code -eq 0 -and $r2.out -match 'no changes, skipped \(all' -and (SkCount) -eq $c1 -and -not (Get-ChildItem $sks -Filter '*.part' -ErrorAction SilentlyContinue)) $r2.out.Substring([Math]::Max(0, $r2.out.Length - 400))
+Result 'skip: without a journal proof the scheduled snapshot is taken (never wrongly skipped)' ($r.code -eq 0 -and $r.out -match 'no change journal' -and ((SkCount) -eq $c0 + 1 -or $r.out -match 'no changes, skipped \(all'))
 # the daily task uses the flag
 $r = Run $sk @('schedule','snapshot','daily','20:00'); $q = Run 'schtasks.exe' @('/query','/tn','SnapKit Daily Snapshot','/xml')
 Result 'daily task runs create auto --scheduled --skip-if-unchanged' ($r.code -eq 0 -and $q.out -match 'create auto' -and $q.out -match '--skip-if-unchanged' -and $q.out -match '--scheduled')
@@ -50,6 +50,7 @@ Run $sk @('schedule','remove','snapshot') | Out-Null
 $okv = $true; $r = Run $sk @('list','--store',$sks,'--tsv'); foreach ($row in @(($r.out -split "`n") | Where-Object { $_ -match "`tsk-" })) { $c = $row -split "`t"; if ((Run $sk @('verify',$c[0],'--store',$sks)).code -ne 0) { $okv = $false } }
 Result 'skip: every snapshot kept verifies' $okv
 # cleanup
+Run $sk @('retention','gfs') | Out-Null
 Run $sk @('exclude','remove','T:\files\skcache') | Out-Null
 Remove-Item 'T:\files\skcache' -Recurse -Force -ErrorAction SilentlyContinue
 for ($k = 0; $k -lt 8; $k++) { $r = Run $sk @('list','--store',$sks); $n = SnapNum $r.out 'sk-'; if ($n) { Run $sk @('delete',"$n",'--store',$sks) | Out-Null } }

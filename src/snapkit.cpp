@@ -1520,6 +1520,13 @@ static bool exclMatchRel(const std::wstring& rel, const std::vector<ExclRule>& r
     }
     return false;
 }
+static void enableBackupPrivilege() {     // lets an administrator / SYSTEM open System Volume Information + files by id (read only)
+    HANDLE tok; if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) return;
+    TOKEN_PRIVILEGES tp{}; tp.PrivilegeCount = 1; tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    if (LookupPrivilegeValueW(nullptr, L"SeBackupPrivilege", &tp.Privileges[0].Luid)) AdjustTokenPrivileges(tok, FALSE, &tp, 0, nullptr, nullptr);
+    CloseHandle(tok);
+}
+static const wchar_t* VSS_DIFF_TAIL = L"{3808876b-c176-4e48-b7ae-04046e6cc752}";   // shadow copy diff-area / store files
 static std::wstring restoredFlag(const std::wstring& dir, uint64_t serial) {
     wchar_t b[40]; swprintf(b, 40, L"restored-%016llX.flag", (unsigned long long)serial); return dir + L"\\" + b;
 }
@@ -1534,6 +1541,7 @@ static int usnUnchanged(const std::wstring& letter, const SkHeader& parent, std:
     if (u.nextUsn == parent.usnNext) return 1;
     HANDLE h = CreateFileW(rawVolumePath(letter).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) { why = L"cannot open the drive"; return 0; }
+    enableBackupPrivilege();
     HANDLE hRoot = CreateFileW((letter + L"\\").c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                                OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
     const uint64_t FRN = 0x0000FFFFFFFFFFFFull;
@@ -1577,6 +1585,8 @@ static int usnUnchanged(const std::wstring& letter, const SkHeader& parent, std:
             uint64_t me = r->FileReferenceNumber & FRN, par = r->ParentFileReferenceNumber & FRN;
             if (me == svi || par == svi) { ++ignored; continue; }                  // shadow copy bookkeeping
             std::wstring name((const wchar_t*)((const uint8_t*)r + r->FileNameOffset), r->FileNameLength / sizeof(wchar_t));
+            const size_t tl = wcslen(VSS_DIFF_TAIL);
+            if (name.size() >= tl && _wcsicmp(name.c_str() + name.size() - tl, VSS_DIFF_TAIL) == 0) { ++ignored; continue; }
             std::wstring dp = pathOf(r->ParentFileReferenceNumber);
             if (!dp.empty()) {
                 std::wstring rel = (dp == L"\\" ? L"" : dp) + L"\\" + name;
@@ -1591,7 +1601,7 @@ static int usnUnchanged(const std::wstring& letter, const SkHeader& parent, std:
     }
     if (hRoot != INVALID_HANDLE_VALUE) CloseHandle(hRoot);
     CloseHandle(h);
-    if (changed) { why = L"changed: " + first; return 0; }
+    if (changed) { why = L"changed: " + first + (svi == ~0ull ? L" [System Volume Information not readable]" : L""); return 0; }
     if (fail) { why = L"the change journal could not be read"; return 0; }
     why = std::to_wstring(ignored) + L" journal record(s), all in System Volume Information or on the exclude list";
     return 1;
