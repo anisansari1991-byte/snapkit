@@ -11,7 +11,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install mingw-w64 (free)
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq g++-mingw-w64-x86-64 g++-mingw-w64-i686 binutils-mingw-w64
+        timeout-minutes: 15
+        run: |
+          for i in 1 2 3; do
+            timeout 240 sudo apt-get update -qq -o Acquire::Retries=3 -o Acquire::http::Timeout=30 && timeout 300 sudo apt-get install -y -qq -o Acquire::Retries=3 -o Acquire::http::Timeout=30 g++-mingw-w64-x86-64 g++-mingw-w64-i686 binutils-mingw-w64 && exit 0
+            echo "apt attempt $i failed or hung, retrying"; sleep 10
+          done
+          exit 1
       - name: Build engine, GUI, skreset, setup (x86 + x64)
         run: ./build.sh
       - name: Hand binaries to the test job (throw-away, 1 day)
