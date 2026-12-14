@@ -2,10 +2,11 @@
 setlocal EnableDelayedExpansion
 rem ==========================================================================
 rem  SnapKit installer  -  run as Administrator on the target PC
-rem  Usage:  install.cmd <drive-to-shrink> <store-size-GB> ["drives-to-protect"] [external-store-drive]
+rem  Usage:  install.cmd <drive-to-shrink> <store-size-GB> ["drives-to-protect"] [external-store-drive] [cross]
 rem  Example: install.cmd C 150                 (protect C:, snapshots on the hidden partition)
 rem           install.cmd C 150 "C:,D:"         (protect C: and D:)
 rem           install.cmd C 2 "C:,D:" E         (snapshots on drive E: - second HDD / USB HDD)
+rem           install.cmd C 60 "C:,D:" "" cross (2 disks: C: snapshots on D:'s disk, D: snapshots on the hidden part of C:'s disk)
 rem  SnapKit - Developed by Anis Ansari - anis.ansari1991@gmail.com
 rem  Needs in the same folder: snapkit32.exe, snapkit64.exe,
 rem                            boot.wim + boot.sdi  (from build-winpe.cmd)
@@ -21,6 +22,7 @@ if "%PROTECT%"=="" set PROTECT=%SRC%
 set EXT=%~4
 if not "%EXT%"=="" set EXT=%EXT:~0,1%
 if not "%EXT%"=="" if not exist %EXT%:\ (echo Store drive %EXT%: not found. & exit /b 1)
+set MODE=%~5
 set SIZEMB=%~2
 set /a SIZEMB=SIZEMB*1024
 set HERE=%~dp0
@@ -98,11 +100,15 @@ echo %PROTECT%>"%ProgramFiles%\SnapKit\drives.txt"
 if not "%EXT%"=="" (
   "%ProgramFiles%\SnapKit\%EXE%" store-init %EXT%: --default || (echo Could not use %EXT%: as the snapshot store. & exit /b 6)
 )
+rem 0.5b cross-store (2 disks): each drive's snapshots live on the OTHER disk, so one dead disk never takes its own snapshots
+if /i "%MODE%"=="cross" (
+  "%ProgramFiles%\SnapKit\%EXE%" store-plan %PROTECT% --init --apply || echo WARNING: cross-store plan could not be applied - every drive uses the hidden store.
+)
 
 rem --- 6. "Apps and Features" entry -------------------------------------------
 set ARP=HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SnapKit
 reg add "%ARP%" /f /v DisplayName /d "SnapKit - Snapshot and Restore" >nul
-reg add "%ARP%" /f /v DisplayVersion /d "0.5a" >nul
+reg add "%ARP%" /f /v DisplayVersion /d "0.5b" >nul
 reg add "%ARP%" /f /v Publisher /d "Anis Ansari" >nul
 reg add "%ARP%" /f /v Contact /d "anis.ansari1991@gmail.com" >nul
 reg add "%ARP%" /f /v HelpLink /d "mailto:anis.ansari1991@gmail.com" >nul
@@ -115,13 +121,16 @@ reg add "%ARP%" /f /v NoRepair /t REG_DWORD /d 1 >nul
 rem --- 7. first snapshot ---------------------------------------------------
 echo.
 echo Taking the first snapshot of %PROTECT% ...
-"%ProgramFiles%\SnapKit\%EXE%" create %PROTECT% --keep 5 --desc "First snapshot after install"
+"%ProgramFiles%\SnapKit\%EXE%" create %PROTECT% --desc "First snapshot after install"
 if errorlevel 1 (
   echo.
   echo WARNING: SnapKit is installed but the first snapshot FAILED - most likely the store is too small.
   echo Run uninstall.cmd, then install again with a bigger store.
   exit /b 5
 )
+rem --- 8. weekly verify + daily disk health check (Task Scheduler, SYSTEM, low priority, not on battery) ---
+"%ProgramFiles%\SnapKit\%EXE%" schedule verify weekly SUN 12:00 >nul || echo WARNING: weekly verify task not registered.
+"%ProgramFiles%\SnapKit\%EXE%" schedule health daily 12:30 >nul || echo WARNING: disk health task not registered.
 echo.
 echo Installed. Boot menu now shows "SnapKit Restore" for 5 seconds at every start.
 exit /b 0

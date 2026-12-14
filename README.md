@@ -1,5 +1,38 @@
-# SnapKit 0.5a
+# SnapKit 0.5b
 Developed by Anis Ansari - anis.ansari1991@gmail.com
+
+## New in 0.5b (space, speed and stores)
+Built one feature at a time; each one has its own CI tests (`tests/t05b_<feature>.ps1`) and was green before the next.
+- **zstd compression** (`--level fast|balanced|max` = zstd 1 / 7 / 12, `snapkit config level`). zstd 1.5.7 is the only
+  third-party code (BSD licence, vendored unchanged in `third_party/zstd`, see `snapkit licenses`). New image format v3
+  with a chunk map (XXH64 + CRC per 1 MiB chunk). 0.4 / 0.5a images (LZNT1) are still read, verified and restored.
+- **Exclude list** (`snapkit exclude list|add|remove|defaults|clear`): *Skip* = not saved (pagefile, hiberfil, swapfile,
+  Temp, Recycle Bin, Windows Update downloads, browser caches by default), *Keep* = never rolled back by a restore
+  (`restore --no-keep` overrides). A snapshot store on a protected drive is skipped and kept automatically.
+- **Incremental snapshots**: the first snapshot of a drive is full, later ones store only changed chunks
+  (`--full`, `config incremental on|off`, `config fullevery N`). Deleting a snapshot merges what its newer snapshot
+  still needs into it, so a chain never breaks. `list` shows the Type (full / inc<parent#> / full* = older format).
+- **Smart retention (GFS)** when no `--keep` is given: 7 daily, 4 weekly, 12 monthly (`snapkit retention gfs D W M`,
+  `retention keep N`, `snapkit prune [--dry-run]`). Locked snapshots are always kept.
+- **Weekly auto-verify**: `snapkit verify-all [--log] [--notify]`, `verify-log`, and `snapkit schedule ...` registers
+  Task Scheduler tasks (SYSTEM, priority 7, not on battery): daily snapshot, weekly verify, daily disk health check.
+- **Light on the PC**: `--background` = idle CPU + background I/O priority, one compression thread, and the snapshot
+  pauses while the laptop runs on battery.
+- **Store per drive / cross-store**: `snapkit store-map C: <store>`, `store-init X: --for C:`, `store-plan [--init] [--apply]`.
+  On a PC with two disks setup offers cross-store by default (C: snapshots on disk 2, D: snapshots on disk 1),
+  or both on one disk, or a third disk / USB.
+- **Store move + low-space alert**: `snapkit store-move <from> <to> [--keep-old]` copies and verifies every snapshot,
+  switches the default store / map, then frees the old store. `snapkit space` and every new snapshot warn when a store
+  runs low (alerts.log + a message box) with advice: move the store, delete old snapshots, or use Max compression.
+- **NAS / network store**: `snapkit nas-add \\server\share\folder [--user U] [--default] [--for C:]` (password saved
+  with DPAPI, machine scope), `nas-list`, `nas-remove`. NAS snapshots are listed, verified and restored like any other.
+- **Disk Health Guard**: `snapkit health [--notify] [--log]` reads SMART (ATA) and the NVMe health log with Windows' own
+  IOCTLs (no driver) and warns before a disk fails (exit 32 warning, 33 failing).
+- **GUI**: compression level, full / background options, Type column, Settings (exclude list, retention, compression,
+  incremental, schedules), Disk health, Stores (move, add NAS, cross-store plan, space, disks). English + Arabic, live
+  switch, right-to-left layout for Arabic.
+- **Setup / scripts**: cross-store question on 2-disk PCs, weekly verify + health tasks, `schedule-daily.cmd` uses the
+  low-priority task, `uninstall.cmd` removes every SnapKit task.
 
 ## New in 0.5a
 - **GUI `SnapKit.exe`** (Win32, no third-party code): list snapshots from every store, create (pick drives, label,

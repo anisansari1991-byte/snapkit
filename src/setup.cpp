@@ -11,6 +11,7 @@
 //   3. Runs install.cmd (hidden SNAPSTORE partition, boot entry, first snapshot).
 //   4. Optionally schedules a daily snapshot and trusts the SnapKit certificate.
 #include <windows.h>
+#include <winioctl.h>
 #include <cstdio>
 #include <cstdint>
 #include <string>
@@ -85,6 +86,16 @@ static bool writeText(const wstring& path, const std::string& text) {
     DWORD w; BOOL ok = WriteFile(h, text.data(), (DWORD)text.size(), &w, nullptr); CloseHandle(h); return ok;
 }
 
+// physical disk number of a drive letter (-1 = unknown): used to offer cross-store on PCs with 2+ disks
+static int diskOf(wchar_t letter) {
+    wchar_t dev[8] = { L'\\', L'\\', L'.', L'\\', letter, L':', 0 };
+    HANDLE h = CreateFileW(dev, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    STORAGE_DEVICE_NUMBER n{}; DWORD br = 0;
+    BOOL ok = DeviceIoControl(h, IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr, 0, &n, sizeof(n), &br, nullptr);
+    CloseHandle(h);
+    return ok ? (int)n.DeviceNumber : -1;
+}
 static bool isAdmin() {
     BOOL member = FALSE; PSID admins = nullptr;
     SID_IDENTIFIER_AUTHORITY nt = SECURITY_NT_AUTHORITY;
@@ -153,7 +164,7 @@ static bool buildFromWinRE(const wstring& work, const wstring& exeName, wstring&
 int wmain() {
     SetConsoleTitleW(L"SnapKit Setup");
     wprintf(L"==============================================\n"
-            L"   SnapKit Setup 0.5a -  snapshot & restore\n"
+            L"   SnapKit Setup 0.5b -  snapshot & restore\n"
             L"   Developed by Anis Ansari\n"
             L"   Contact: anis.ansari1991@gmail.com\n"
             L"==============================================\n\n");
@@ -203,12 +214,36 @@ int wmain() {
     drive = protect.substr(0, 1);               // the hidden partition is taken from the first drive
     uint64_t freeGB = 0; usedGBof(drive[0], &freeGB);
 
-    wprintf(L"\nWhere should snapshots be kept?\n"
-            L"  1 = hidden partition on %ls: (simple, always available)\n"
-            L"  2 = another drive: second internal HDD or USB hard disk (safer if %ls:'s disk fails)\n", drive.c_str(), drive.c_str());
-    wstring where = ask(L"Choose 1 or 2", L"1");
+    // 0.5b: protected drives on two (or more) physical disks -> cross-store is the default
+    int disk0 = diskOf(drive[0]);
+    uint64_t otherUsedGB = 0; wstring otherDrives;
+    for (size_t i = 0; i + 1 < protect.size(); i += 3) {
+        wchar_t c = protect[i];
+        int d = diskOf(c);
+        if (d >= 0 && disk0 >= 0 && d != disk0) { otherUsedGB += usedGBof(c, nullptr); if (!otherDrives.empty()) otherDrives += L","; otherDrives += c; otherDrives += L":"; }
+    }
+    bool twoDisks = !otherDrives.empty();
+    wstring where, mode;
+    if (twoDisks) {
+        wprintf(L"\nYour drives are on two disks. Where should snapshots be kept?\n"
+                L"  1 = cross-store (recommended): snapshots of %ls go to the hidden part of %ls:'s disk,\n"
+                L"      snapshots of the drives on %ls:'s disk go to %ls - one dead disk never takes its own snapshots\n"
+                L"  2 = all on one disk: hidden partition on %ls:\n"
+                L"  3 = another drive: a third HDD or a USB hard disk\n",
+                otherDrives.c_str(), drive.c_str(), drive.c_str(), otherDrives.substr(0, 2).c_str(), drive.c_str());
+        where = ask(L"Choose 1, 2 or 3", L"1");
+        if (where == L"1") mode = L"cross";
+        where = where == L"3" ? L"2" : L"1";
+    } else {
+        wprintf(L"\nWhere should snapshots be kept?\n"
+                L"  1 = hidden partition on %ls: (simple, always available)\n"
+                L"  2 = another drive: second internal HDD or USB hard disk (safer if %ls:'s disk fails)\n", drive.c_str(), drive.c_str());
+        where = ask(L"Choose 1 or 2", L"1");
+    }
     wstring ext, gb;
-    uint64_t minGB = usedGB * 3 / 4 + 2;              // compressed snapshots (~70% of used) + restore system (~1 GB)
+    // compressed snapshots (~70% of used) + restore system (~1 GB); in cross-store mode the hidden part only holds the other disk's drives
+    uint64_t minGB = (mode == L"cross" ? otherUsedGB : usedGB) * 3 / 4 + 2;
+    if (mode == L"cross") usedGB = otherUsedGB;
     if (where == L"2") {
         for (;;) {
             ext = ask(L"Drive letter for snapshots (example: E)", L"");
@@ -239,10 +274,10 @@ int wmain() {
         }
     }
     wstring daily = ask(L"Daily automatic snapshot time (HH:MM, or N for none)", L"13:00");
-    wprintf(L"\nProtect: %ls   Snapshots on: %ls\n"
+    wprintf(L"\nProtect: %ls   Snapshots on: %ls%ls\n"
             L"This will shrink %ls: by %ls GB, create a hidden partition and add\n"
             L"\"SnapKit Restore\" to the boot menu. Make a backup and suspend BitLocker first.\n",
-            protect.c_str(), ext.empty() ? L"hidden partition" : (ext + L":").c_str(), drive.c_str(), gb.c_str());
+            protect.c_str(), ext.empty() ? L"hidden partition" : (ext + L":").c_str(), mode == L"cross" ? (L" + " + otherDrives.substr(0, 2) + L" (cross-store)").c_str() : L"", drive.c_str(), gb.c_str());
     if (_wcsicmp(ask(L"Type YES to continue", L"no").c_str(), L"YES") != 0) { wprintf(L"Cancelled.\n"); system("pause"); return 0; }
 
     // ---- 1. unpack --------------------------------------------------------------------
@@ -267,7 +302,7 @@ int wmain() {
     wprintf(L"\n[3/4] Installing (partition, boot menu, first snapshot - this can take a while)...\n");
     SetEnvironmentVariableW(L"SK_WIM", wim.c_str());
     SetEnvironmentVariableW(L"SK_SDI", sdi.c_str());
-    DWORD rc = run(L"\"" + g_sys + L"\\cmd.exe\" /c \"\"" + work + L"\\install.cmd\" " + drive + L" " + gb + L" \"" + protect + L"\" " + ext + L"\"");
+    DWORD rc = run(L"\"" + g_sys + L"\\cmd.exe\" /c \"\"" + work + L"\\install.cmd\" " + drive + L" " + gb + L" \"" + protect + L"\" \"" + ext + L"\" " + mode + L"\"");
     if (rc == 5) { wprintf(L"\n  ! Installed, but the first snapshot failed (store too small?). Run uninstall.cmd and install again with a bigger store.\n"); system("pause"); return 5; }
     if (rc != 0) { wprintf(L"\n  ! install.cmd stopped with code %lu.\n", rc); system("pause"); return 4; }
 
