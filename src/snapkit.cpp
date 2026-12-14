@@ -50,7 +50,7 @@
 #define SKF_STOREMAP 1   // store per drive (cross-store on 2-disk PCs) + store-plan
 #define SKF_MOVE     1   // store-move + low-space alert
 #define SKF_NAS      1   // network / NAS store
-#define SKF_HEALTH   0   // Disk Health Guard (SMART / NVMe)
+#define SKF_HEALTH   1   // Disk Health Guard (SMART / NVMe)
 
 static const char*    SK_MAGIC   = "SNAPKIT1";
 static const uint32_t SK_VERSION = 1;          // plain image (0.4)
