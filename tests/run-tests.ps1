@@ -10,7 +10,7 @@ $results = [System.Collections.Generic.List[string]]::new()
 # 0.5b features are switched on one at a time; each one adds its test file here once it is built (tests/t05b_<name>.ps1)
 $T05B = @('zstd','exclude','incremental','gfs','skip','verify','background','storemap','move','nas','health','gui')
 # 0.5c features, same rule (tests/t05c_<name>.ps1, run right after the 0.5b feature tests)
-$T05C = @('audit','delta','diff')
+$T05C = @('audit','delta','diff','restdel')
 $T05B_AFTER_SETUP = @('setup')
 $T05B_END = @('uninstall')
 if (-not (Test-Path (Join-Path $bin 'snapkit64.exe'))) { Write-Host "==> FAIL : no build in $bin (run build.sh)"; Write-Host "Failures: 1 of 1"; exit 1 }

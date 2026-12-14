@@ -52,6 +52,7 @@ enum Str {
     S_AUDIT_OK, S_AUDIT_BAD, S_EXPORT_TO,
     S_RESTORE_TITLE, S_RM_FULL, S_RM_FULLALL,
     S_DIFF, S_DIFF_TITLE, S_DIFF_WITH, S_COL_CHANGE, S_COL_PATH, S_COL_OLDSIZE, S_COL_NEWSIZE, S_CH_ADDED, S_CH_CHANGED, S_CH_DELETED, S_DIFF_SUMMARY, S_RD_GO,
+    S_RM_DELETED, S_RM_CHANGED, S_RD_TITLE, S_RD_NOTHING,
     S_COUNT
 };
 struct StrRow { Str id; const wchar_t* en; const wchar_t* ar; };
@@ -224,6 +225,11 @@ static const StrRow STRINGS[] = {
     {S_CH_DELETED, L"Deleted", L"محذوف"},
     {S_DIFF_SUMMARY, L"%d added, %d changed, %d deleted", L"%d مضاف، %d معدل، %d محذوف"},
     {S_RD_GO, L"Restore these files", L"استعادة هذه الملفات"},
+    {S_RM_DELETED, L"Restore deleted files only - copy back just the files and folders that are missing now (nothing else is touched, nothing is overwritten)",
+                   L"استعادة الملفات المحذوفة فقط - إعادة الملفات والمجلدات المفقودة الآن فقط (لا يتم المساس بأي شيء آخر ولا الكتابة فوق أي ملف)"},
+    {S_RM_CHANGED, L"Also copy the snapshot version of changed files into this folder:", L"انسخ أيضاً نسخة اللقطة من الملفات المعدلة إلى هذا المجلد:"},
+    {S_RD_TITLE, L"Preview - files that will be copied back", L"معاينة - الملفات التي ستتم استعادتها"},
+    {S_RD_NOTHING, L"Nothing is missing on the drive - nothing to restore.", L"لا يوجد شيء مفقود على القرص - لا شيء للاستعادة."},
 };
 static int g_lang = 0;                       // 0 English, 1 Arabic
 static const wchar_t* T(Str id) {
@@ -673,42 +679,56 @@ static void actCreate() {
     startJob(args);
 }
 static void actVerify() { int r; if (!needSel(r)) return; startJob(L"verify " + g_rows[r].num); }
-// 0.5c restore dialog: mode (A) full restore (delta engine; "write every part" = --full)
-struct RestoreUi { HWND d = nullptr, full = nullptr, all = nullptr; bool allChunks = false; };
+// 0.5c restore dialog: (A) full restore (delta engine; "write every part" = --full) or (B) restore deleted files only
+struct RestoreUi { HWND d = nullptr, full = nullptr, all = nullptr, del = nullptr, chg = nullptr, chgPath = nullptr; bool allChunks = false, deletedOnly = false; std::wstring changedTo; };
 static HWND buildRestoreDialog(DlgState& st, RestoreUi& ui, const std::wstring& confirm) {
-    int W = 560, H = 250;
+    int W = 600, H = 380;
     ui.d = newDialog(g_main, T(S_RESTORE_TITLE), W, H, &st);
     addCtl(ui.d, L"STATIC", confirm, 0, 12, 12, W - 24, 60, -1);
     ui.full = addCtl(ui.d, L"BUTTON", T(S_RM_FULL), WS_TABSTOP | WS_GROUP | BS_AUTORADIOBUTTON | BS_MULTILINE, 12, 78, W - 24, 40, 310);
+    ui.all = addCtl(ui.d, L"BUTTON", T(S_RM_FULLALL), WS_TABSTOP | BS_AUTOCHECKBOX, 36, 122, W - 48, 24, 312);
+    ui.del = addCtl(ui.d, L"BUTTON", T(S_RM_DELETED), WS_TABSTOP | BS_AUTORADIOBUTTON | BS_MULTILINE, 12, 156, W - 24, 40, 311);
+    ui.chg = addCtl(ui.d, L"BUTTON", T(S_RM_CHANGED), WS_TABSTOP | BS_AUTOCHECKBOX, 36, 200, W - 48, 24, 314);
+    wchar_t docs[MAX_PATH] = {0}; SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr, 0, docs);
+    ui.chgPath = addCtl(ui.d, L"EDIT", std::wstring(docs) + L"\\SnapKit-changed-files", WS_TABSTOP | ES_AUTOHSCROLL, 36, 228, W - 48, 24, 315, WS_EX_CLIENTEDGE);
     SendMessageW(ui.full, BM_SETCHECK, BST_CHECKED, 0);
-    ui.all = addCtl(ui.d, L"BUTTON", T(S_RM_FULLALL), WS_TABSTOP | BS_AUTOCHECKBOX, 36, 124, W - 48, 24, 312);
     addCtl(ui.d, L"STATIC", T(S_FOOTER), 0, 12, H - 76, W - 24, 20, -1);
     addCtl(ui.d, L"BUTTON", T(S_OKBTN), WS_TABSTOP | BS_DEFPUSHBUTTON, W - 264, H - 44, 120, 30, IDOK);
     addCtl(ui.d, L"BUTTON", T(S_CANCEL), WS_TABSTOP, W - 136, H - 44, 120, 30, IDCANCEL);
-    st.onCommand = [&ui](HWND, int id) { if (id >= 300 && id != IDOK && id != IDCANCEL) return false; ui.allChunks = SendMessageW(ui.all, BM_GETCHECK, 0, 0) == BST_CHECKED; return true; };
+    st.onCommand = [&ui](HWND, int id) {
+        if (id >= 300 && id != IDOK && id != IDCANCEL) return false;
+        ui.allChunks = SendMessageW(ui.all, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        ui.deletedOnly = SendMessageW(ui.del, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        ui.changedTo.clear();
+        if (ui.deletedOnly && SendMessageW(ui.chg, BM_GETCHECK, 0, 0) == BST_CHECKED) { int n = GetWindowTextLengthW(ui.chgPath); std::wstring t(n + 1, 0); GetWindowTextW(ui.chgPath, &t[0], n + 1); t.resize(n); ui.changedTo = t; }
+        return true;
+    };
     return ui.d;
 }
+static void restoreDeletedFlow(const std::wstring& num, const EnvList& env, const std::wstring& extra);
 static void actRestore() {
     int r; if (!needSel(r)) return;
     const Row& row = g_rows[r];
     wchar_t win[MAX_PATH]; GetWindowsDirectoryW(win, MAX_PATH);
     bool windowsDrive = !row.drive.empty() && towupper(row.drive[0]) == towupper(win[0]);
+    DlgState st0; RestoreUi ui;
+    buildRestoreDialog(st0, ui, windowsDrive ? F(S_CONFIRM_WINRESTORE, row.drive.c_str()) : F(S_CONFIRM_RESTORE, row.num.c_str(), row.drive.c_str()));
+    if (runModal(g_main, ui.d, st0) != IDOK) return;
     EnvList env;
+    if (!passwordEnv(g_main, env)) return;
+    if (ui.deletedOnly) {          // (B) works from running Windows on every drive, also the Windows drive
+        restoreDeletedFlow(row.num, env, ui.changedTo.empty() ? L"" : L" --changed-to " + quoteArg(ui.changedTo));
+        return;
+    }
     if (windowsDrive) {
-        if (msg(g_main, F(S_CONFIRM_WINRESTORE, row.drive.c_str()), MB_YESNO | MB_ICONWARNING) != IDYES) return;
-        if (!passwordEnv(g_main, env)) return;          // the restore menu asks again before it writes anything
         std::wstring o;
-        int rc = runEngine(L"restore-at-boot", o, env);
+        int rc = runEngine(L"restore-at-boot", o, env);        // the restore menu asks the mode + password again before it writes
         appendLog(o);
         if (rc == 0) { STARTUPINFOW si{sizeof(si)}; PROCESS_INFORMATION pi{}; wchar_t cmd[] = L"shutdown.exe /r /t 5 /c \"SnapKit Restore\"";
                        if (CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) { CloseHandle(pi.hProcess); CloseHandle(pi.hThread); } }
         else msg(g_main, F(S_FAILED, rc), MB_ICONERROR);
         return;
     }
-    DlgState st; RestoreUi ui;
-    buildRestoreDialog(st, ui, F(S_CONFIRM_RESTORE, row.num.c_str(), row.drive.c_str()));
-    if (runModal(g_main, ui.d, st) != IDOK) return;
-    if (!passwordEnv(g_main, env)) return;
     startJob(L"restore " + row.num + L" --target auto --yes" + (ui.allChunks ? L" --full" : L""), env);
 }
 static void actDelete() {
@@ -1027,6 +1047,16 @@ static void actDiff() {
     };
     runModal(g_main, ui.d, st);
 }
+// (B) restore deleted files only: preview list from the engine, then copy back
+static void restoreDeletedFlow(const std::wstring& num, const EnvList& env, const std::wstring& extra) {
+    std::wstring o; HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
+    int rc = runEngine(L"restore-deleted " + num + L" --preview --tsv" + extra, o, env); SetCursor(old);
+    if (rc != 0) { msg(g_main, F(S_FAILED, rc) + L"\n" + o, MB_ICONERROR); return; }
+    int c[3]; if (diffRows(o, c).empty()) { msg(g_main, T(S_RD_NOTHING), MB_ICONINFORMATION); return; }
+    DlgState st; DiffUi du; buildDiffDialog(st, du, T(S_RD_TITLE), true); showDiff(du, o);
+    if (runModal(g_main, du.d, st) != IDOK) return;
+    startJob(L"restore-deleted " + num + L" --yes" + extra, env);
+}
 // ---- 0.5c: audit log viewer (engine: audit --tsv / verify / export)
 struct AuditUi { HWND d = nullptr, list = nullptr; };
 static HWND buildAuditDialog(DlgState& st, AuditUi& ui) {
@@ -1272,7 +1302,11 @@ static int selftest(const std::wstring& logPath) {
         bool ok = d && ui.full && ui.all && isRtl(d) == (lang == 1) && text(d) == T(S_RESTORE_TITLE) && text(ui.full) == T(S_RM_FULL) &&
                   SendMessageW(ui.full, BM_GETCHECK, 0, 0) == BST_CHECKED && SendMessageW(ui.all, BM_GETCHECK, 0, 0) == BST_UNCHECKED;
         SendMessageW(ui.all, BM_SETCHECK, BST_CHECKED, 0); st.onCommand(d, IDOK);
-        check((std::wstring(L"0.5c: Restore dialog (full restore, fast by default, write-all option -> --full) - ") + L_).c_str(), ok && ui.allChunks);
+        check((std::wstring(L"0.5c: Restore dialog (full restore, fast by default, write-all option -> --full) - ") + L_).c_str(), ok && ui.allChunks && !ui.deletedOnly);
+        SendMessageW(ui.full, BM_SETCHECK, BST_UNCHECKED, 0); SendMessageW(ui.del, BM_SETCHECK, BST_CHECKED, 0); SendMessageW(ui.chg, BM_SETCHECK, BST_CHECKED, 0);
+        SetWindowTextW(ui.chgPath, L"C:\\chg"); st.onCommand(d, IDOK);
+        check((std::wstring(L"0.5c: Restore dialog option B (restore deleted files only + changed files to a folder) - ") + L_).c_str(),
+              ui.deletedOnly && ui.changedTo == L"C:\\chg" && text(ui.del) == T(S_RM_DELETED) && GetDlgItem(d, 311) == ui.del);
         DestroyWindow(d);
     }
     for (int lang = 0; lang < 2; ++lang) {

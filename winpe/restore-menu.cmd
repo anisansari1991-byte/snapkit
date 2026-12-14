@@ -29,10 +29,12 @@ echo.
 echo   Restore mode for snapshot %CH%:
 echo     F  Full restore - whole drive back to the snapshot, FAST (only changed parts are written)  [Enter]
 echo     A  Full restore - write ALL parts of the drive (slower, same result)
+echo     D  Restore DELETED files only - copy back just the files missing now (nothing is overwritten)
 echo     X  back to the menu
 set MODE=
 set /p MODE=Mode: 
 if /i "%MODE%"=="X" goto menu
+if /i "%MODE%"=="D" goto deleted
 set SKX=
 if /i "%MODE%"=="A" set SKX=--full
 call :pwgate || goto menu
@@ -42,6 +44,17 @@ echo.
 pause
 set /p RB=Reboot now? (Y/N): 
 if /i "%RB%"=="Y" wpeutil reboot
+goto menu
+
+rem ---- (B) restore deleted files only: preview, then copy back only what is missing (never overwrites)
+:deleted
+call :pwgate || goto menu
+snapkit.exe restore-deleted %CH% --preview
+set OKD=
+set /p OKD=Copy these files back to their places? (Y/N): 
+if /i "%OKD%"=="Y" snapkit.exe restore-deleted %CH% --yes
+set SK_PASSWORD=
+pause
 goto menu
 
 rem ---- restore password gate: sets SK_PASSWORD=hex:... for snapkit.exe (needed to open encrypted snapshots)

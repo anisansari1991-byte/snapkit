@@ -62,7 +62,7 @@
 #define SKF_AUDIT    1   // audit log: who / when / what, SHA-256 hash chain + registry head anchor
 #define SKF_DELTA    1   // fast (delta) full restore: only chunks that differ from the target are written (--full = all)
 #define SKF_DIFF     1   // snapshot diff report (NTFS MFT of two snapshots): added / changed / deleted, text + CSV
-#define SKF_RESTDEL  0   // restore deleted files only (snapshot vs live drive; copies back missing files, never overwrites)
+#define SKF_RESTDEL  1   // restore deleted files only (snapshot vs live drive; copies back missing files, never overwrites)
 #define SKF_WATCH    0   // pre-install / Windows Update auto snapshot watcher (no driver), rate-limited
 #define SKF_BOOTKEY  0   // boot hotkey / boot menu timeout for SnapKit Restore (bcdedit)
 #define SKF_RESCUE   0   // boot-fail auto rescue (3 failed starts -> SnapKit Restore)
