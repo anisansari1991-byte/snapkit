@@ -66,7 +66,7 @@ Built one feature at a time; each one has its own CI tests (`tests/t05b_<feature
 
 ## Easiest install (new in 0.2): SnapKitSetup.exe
 1. Copy **bin/SnapKitSetup.exe** to the PC (or VM). Right-click it and choose **Run as administrator**.
-2. Answer 3 questions: the drive (C), the GB for the hidden store (30), and the daily snapshot time (13:00 or N). Type **YES**.
+2. Answer 3 questions: the drive (C), the GB for the hidden store (30), and the daily snapshot time (default 20:00, any HH:MM, or N; days with no changes are skipped automatically). Type **YES**.
 3. Setup builds the restore system on its own from that PC's built-in **Windows Recovery image (winre.wim)** using Windows' own DISM. **No ADK needed.**
    - If a PC has no winre.wim (some OEMs remove it), put an ADK-built `boot.wim` + `boot.sdi` next to SnapKitSetup.exe; setup will use them.
 4. Done: hidden partition, "SnapKit Restore" boot entry, first snapshot, daily task, certificate trusted.
@@ -105,7 +105,7 @@ It needs no kernel driver, so no EV certificate. Every tool used is free.
 ## Step 2: Install on a PC (TEST IN A VIRTUALBOX VM FIRST)
 1. Copy these into one folder: `bin\snapkit32.exe`, `bin\snapkit64.exe`, `scripts\*.cmd`, and from dist, `boot.wim` and `boot.sdi`. Use the boot.wim that matches the PC's Windows bitness.
 2. Open cmd as Administrator and run `install.cmd C 150`. This takes 150 GB from C: for the hidden partition.
-3. Optional: `trust-cert.cmd` and `schedule-daily.cmd 13:00`.
+3. Optional: `trust-cert.cmd` and `schedule-daily.cmd 20:00` (default 20:00).
 
 ## Daily use
 - `snapkit64 create C: --desc "before update"`: take a snapshot

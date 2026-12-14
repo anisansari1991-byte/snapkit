@@ -381,8 +381,9 @@ Get-ChildItem "$env:WINDIR\System32\*.exe" | Select-Object -First 200 | Copy-Ite
 $dSizeBefore = (Get-Partition -DriveLetter D -ErrorAction SilentlyContinue).Size
 Run $sk @('volumes') | Out-Null
 $t0 = Get-Date
-# answers: protect Y, keep snapshots on hidden partition (1), store size = suggested default, no daily task, YES
-$r = Run (Join-Path $bin 'SnapKitSetup.exe') @() "Y`r`n`r`n`r`nN`r`nYES`r`n`r`n" 1800
+# answers: protect Y, keep snapshots on hidden partition (1), store size = suggested default, daily time: 25:99 (refused) then 03:07, YES
+$r = Run (Join-Path $bin 'SnapKitSetup.exe') @() "Y`r`n`r`n`r`n25:99`r`n03:07`r`nYES`r`n`r`n" 1800
+$setupOut = $r.out
 Result 'setup banner shows credit' ($r.out -match 'Developed by Anis Ansari' -and $r.out -match 'anis.ansari1991@gmail.com')
 Result 'SnapKitSetup.exe end-to-end on Y:' ($okU -and $r.code -eq 0) ("exit=$($r.code) {0:N0}s" -f ((Get-Date)-$t0).TotalSeconds)
 $bcd = Run 'bcdedit.exe' @('/enum','osloader')

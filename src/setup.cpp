@@ -273,7 +273,18 @@ int wmain() {
             break;
         }
     }
-    wstring daily = ask(L"Daily automatic snapshot time (HH:MM, or N for none)", L"13:00");
+    // daily automatic snapshot: the user picks the time (default 20:00, evening). The task skips the snapshot when nothing changed.
+    wstring daily;
+    for (;;) {
+        daily = ask(L"Daily automatic snapshot time (HH:MM 24-hour, or N for none)", L"20:00");
+        if (_wcsicmp(daily.c_str(), L"N") == 0) break;
+        unsigned hh = 99, mm = 99; wchar_t extra = 0;
+        if (swscanf(daily.c_str(), L"%u:%u%lc", &hh, &mm, &extra) == 2 && hh < 24 && mm < 60) {
+            wchar_t b[8]; swprintf(b, 8, L"%02u:%02u", hh, mm); daily = b; break;
+        }
+        wprintf(L"  ! %ls is not a valid time. Use HH:MM, for example 20:00 or 07:30.\n", daily.c_str());
+    }
+    if (_wcsicmp(daily.c_str(), L"N") != 0) wprintf(L"  Daily snapshot at %ls (skipped automatically on days when nothing changed).\n", daily.c_str());
     wprintf(L"\nProtect: %ls   Snapshots on: %ls%ls\n"
             L"This will shrink %ls: by %ls GB, create a hidden partition and add\n"
             L"\"SnapKit Restore\" to the boot menu. Make a backup and suspend BitLocker first.\n",
