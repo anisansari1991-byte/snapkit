@@ -4052,7 +4052,12 @@ static std::wstring bcdValue(const std::wstring& id, const std::wstring& name) {
     }
     return L"";
 }
-static bool guidExists(const std::wstring& g) { std::string o; return bcd(L"/enum " + g, &o) == 0; }
+// bcdedit /enum of a missing object can still exit 0 ("no matching objects"), so the entry exists only when its own
+// identifier line is printed (/v shows the real GUID, never an alias like {current})
+static bool guidExists(const std::wstring& g) {
+    std::string o; if (g.empty() || bcd(L"/enum " + g + L" /v", &o) != 0) return false;
+    return lower(fromUtf8(o)).find(lower(g)) != std::wstring::npos;
+}
 #endif
 
 #if SKF_BOOTKEY
