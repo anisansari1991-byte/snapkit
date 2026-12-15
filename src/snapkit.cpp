@@ -78,6 +78,15 @@
 #define SKF_DATASHIFT 1  // 0.6: data shift wizard (user folders + app data old user -> new user, never overwrite; software list + winget)
 #define SKF_LAN      1   // 0.6: LAN console (agent in a light boot task: UDP discovery + paired, AES-256-GCM encrypted commands; console scan / status / snapshot / restore)
 #define SKF_CLOUD    1   // 0.6: encrypted copy to the customer's own Google Drive (OAuth installed app, resumable upload, AES-256-GCM)
+// 0.7, same rule.
+#define SKF_LICENSE  1   // 0.7: offline signed keys (master -> credit pack -> key, ECDSA P-256), motherboard-bound, 15-day trial
+#include <ctime>
+#include "sk_lic.h"
+#include "sk_lic_pub.h"
+static int g_licSnapsMade = 0;    // snapshots finished in this run (trial counter)
+static int  licGate(const std::wstring& cmd, const std::vector<std::wstring>& a, int newSnaps = 0, const std::vector<std::wstring>* drives = nullptr);
+static void licGuard(const wchar_t* what);
+static void licAddSnaps(int n);
 
 static const char*    SK_MAGIC   = "SNAPKIT1";
 static const uint32_t SK_VERSION = 1;          // plain image (0.4)
@@ -1661,6 +1670,7 @@ static int usnUnchanged(const std::wstring& letter, const SkHeader& parent, std:
 
 // ---------------------------------------------------------------- create
 static int cmdCreate(const std::wstring& vol, const std::wstring& storeOpt, int keep, const std::wstring& desc) {
+    licGuard(L"snapshot");   // 0.7: second licence check inside the snapshot code itself
     const bool novss = g_opt.novss;
     if (isWow64() && !novss) { epr(L"ERROR: 64-bit Windows detected. Use snapkit64.exe (VSS needs matching bitness).\n"); return 5; }
     std::wstring letter = normLetter(vol);
@@ -2005,7 +2015,7 @@ static int cmdCreate(const std::wstring& vol, const std::wstring& storeOpt, int 
         bytesOut += ml;
         H.usedChunks = usedCount; H.inheritedChunks = inherited; H.excludedChunks = exclChunks;
     }
-    H.storedChunks = stored; H.storedBytes = bytesOut; H.complete = 1;
+    H.storedChunks = stored; H.storedBytes = bytesOut; H.complete = 1; ++g_licSnapsMade;
     if (!seekTo(ho, 0) || !writeAll(ho, &H, sizeof(H))) die(L"finalize header");
     FlushFileBuffers(ho);
     CloseHandle(ho);
@@ -2120,6 +2130,7 @@ static uint64_t volSerialOf(const std::wstring& guidPath) {
 }
 
 static int cmdRestore(const std::wstring& storeOpt, const std::wstring& sel, const std::wstring& targetOpt, bool yes) {
+    licGuard(L"restore");    // 0.7: second licence check inside the restore code itself
     if (int rc = requirePassword(L"restore")) return rc;
     std::wstring img = pickImage(readStores(storeOpt), sel);
     SkHeader H;
@@ -8171,6 +8182,549 @@ static int cmdAgent(const std::vector<std::wstring>& a) {
 static int cmdConsole(const std::vector<std::wstring>&, const std::wstring&, const std::wstring&, bool) { return 1; }
 static int cmdAgent(const std::vector<std::wstring>&) { return 1; }
 #endif
+
+// ---------------------------------------------------------------- 0.7: licensing (offline signed keys) + 15-day trial
+// Keys: ECDSA P-256 chain master -> credit pack -> activation key (src/sk_lic.h). ONLY the master PUBLIC key is in this program;
+// no private key and no key-making secret is ever built into SnapKit, setup or the boot screen.
+// Every key is bound to this PC's motherboard (SMBIOS system UUID + board serial, fallbacks for blank OEM values); the Windows disk
+// serial is carried too but a disk-only change (clone to SSD, new disk) is tolerated and logged.
+// Trial: SK_TRIAL_DAYS (15) full days from install, then EVERYTHING that uses snapshots stops until a key is activated.
+// Licensing never touches snapshot files: images are not encrypted or bound with any licence / machine key, nothing is deleted,
+// and activating a key (here or on another PC) unlocks them again. The trial / licence markers are separate small files.
+#if SKF_LICENSE
+enum LicState { LS_LICENSED = 0, LS_TRIAL, LS_ENDED, LS_CLOCK, LS_PCCHANGED, LS_CHANGED };
+static const wchar_t* LIC_STATE_WORD[] = { L"licensed", L"trial", L"ended", L"clock", L"pcchanged", L"changed" };
+// exit codes
+static const int LIC_RC_ENDED = 80, LIC_RC_CLOCK = 81, LIC_RC_BADKEY = 82, LIC_RC_RANGE = 83, LIC_RC_EXPIRED = 84, LIC_RC_WRONGPC = 85,
+                 LIC_RC_CAP = 86, LIC_RC_CHANGED = 87;
+
+static bool licTestBuild() { return SK_LIC_MASTER_IS_TEST != 0; }
+static std::wstring licTestEnv(const wchar_t* name) {          // test-only switches: ignored by release builds
+    if (!licTestBuild()) return L"";
+    wchar_t b[1024] = {0}; DWORD n = GetEnvironmentVariableW(name, b, 1024);
+    return (n && n < 1024) ? std::wstring(b) : L"";
+}
+static bool licTestEnvSet(const wchar_t* name) { if (!licTestBuild()) return false; wchar_t b[4]; SetLastError(0); return GetEnvironmentVariableW(name, b, 4) > 0 || GetLastError() != ERROR_ENVVAR_NOT_FOUND; }
+static bool licBypass() {                                       // CI only: the other feature tests run without trial limits
+    if (!licTestBuild()) return false;
+    std::wstring e = licTestEnv(L"SK_LIC_TEST_BYPASS");
+    if (e == L"1") return true;
+    if (e == L"0") return false;
+    wchar_t sd[8] = L"C:"; GetEnvironmentVariableW(L"SystemDrive", sd, 8);
+    return fileExists(std::wstring(sd) + L"\\snapkit-lic-test-bypass.txt");
+}
+static std::wstring licTag() { return licTestEnv(L"SK_LIC_TEST_TAG"); }
+static uint64_t licNow() {
+    FILETIME ft; GetSystemTimeAsFileTime(&ft);
+    uint64_t t = ((((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime) / 10000000ull) - 11644473600ull;
+    std::wstring s = licTestEnv(L"SK_LIC_SHIFT_DAYS");
+    if (!s.empty()) t = (uint64_t)((int64_t)t + (int64_t)(_wtof(s.c_str()) * 86400.0));
+    return t;
+}
+static bool licInPE() {
+    if (licTestEnv(L"SK_LIC_TEST_PE") == L"1") return true;
+    HKEY k; if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\MiniNT", 0, KEY_READ, &k) == ERROR_SUCCESS) { RegCloseKey(k); return true; }
+    return false;
+}
+
+// ---- this PC: motherboard + Windows disk
+struct LicMachine { uint8_t board[8] = {0}; uint8_t disk[4] = {0}; std::wstring boardSrc, diskSrc; bool weak = false; };
+static std::string licTrim(const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (unsigned char)s[a] <= ' ') ++a;
+    while (b > a && (unsigned char)s[b - 1] <= ' ') --b;
+    std::string r = s.substr(a, b - a);
+    for (auto& c : r) c = (char)toupper((unsigned char)c);
+    return r;
+}
+// blank / placeholder OEM values ("To be filled by O.E.M.", "Default string", "System Serial Number", "0", "None", ...)
+static bool licJunk(const std::string& v) {
+    if (v.size() < 3) return true;
+    bool same = true; for (char c : v) if (c != v[0]) same = false;
+    if (same) return true;
+    static const char* bad[] = { "O.E.M", "OEM", "DEFAULT", "SERIAL", "NOT SPECIFIED", "NOT APPLICABLE", "NONE", "N/A", "TO BE FILLED", "0123456789",
+                                 "123456789", "XXXX", "UNKNOWN", "INVALID", "EMPTY", "NOT AVAILABLE", "CHASSIS", "SYSTEM PRODUCT", "BASE BOARD" };
+    for (auto* b : bad) if (v.find(b) != std::string::npos) return true;
+    return false;
+}
+static std::vector<uint8_t> licSmbios() {
+    std::vector<uint8_t> t;
+    std::wstring fake = licTestEnv(L"SK_LIC_TEST_SMBIOS");      // test: raw SMBIOS structure table from a file
+    if (!fake.empty()) { readBytes(fake, t, 1 << 20); return t; }
+    const DWORD RSMB = 0x52534D42;
+    UINT n = GetSystemFirmwareTable(RSMB, 0, nullptr, 0);
+    if (!n) return t;
+    std::vector<uint8_t> raw(n);
+    if (GetSystemFirmwareTable(RSMB, 0, raw.data(), n) != n || n < 8) return t;
+    uint32_t len = skl::get32(raw.data() + 4);                  // RawSMBIOSData: Used20CallingMethod, Major, Minor, DmiRevision, Length, data
+    if (8ull + len > n) len = n - 8;
+    t.assign(raw.begin() + 8, raw.begin() + 8 + len);
+    return t;
+}
+static void licReadBoard(LicMachine& m) {
+    std::vector<uint8_t> t = licSmbios();
+    std::string uuid, bbSerial, sysSerial, bbMfr, bbProd, cpuId;
+    size_t p = 0;
+    while (p + 4 <= t.size()) {
+        uint8_t type = t[p], len = t[p + 1];
+        if (len < 4 || p + len > t.size()) break;
+        std::vector<std::string> strs;                          // strings follow the formatted part, ended by a double zero
+        size_t q = p + len;
+        if (q + 1 < t.size() && !t[q] && !t[q + 1]) q += 2;     // no strings: just the double zero
+        else while (q < t.size()) {
+            size_t e = q; while (e < t.size() && t[e]) ++e;
+            strs.push_back(std::string((const char*)&t[q], e - q)); q = e + 1;
+            if (q >= t.size() || !t[q]) { ++q; break; }
+        }
+        auto str = [&](size_t off) -> std::string { if (off >= len) return ""; uint8_t i = t[p + off]; return (i && i <= strs.size()) ? licTrim(strs[i - 1]) : ""; };
+        if (type == 1) {
+            if (len >= 0x19) {
+                const uint8_t* u = &t[p + 8]; bool z = true, f = true;
+                for (int i = 0; i < 16; ++i) { if (u[i]) z = false; if (u[i] != 0xFF) f = false; }
+                static const uint8_t junkU[16] = {0x03,0x00,0x02,0x00,0x04,0x00,0x05,0x00,0x00,0x06,0x00,0x07,0x00,0x08,0x00,0x09};
+                if (!z && !f && memcmp(u, junkU, 16) != 0) uuid = skc::hexEnc(u, 16);
+            }
+            sysSerial = str(7);
+        } else if (type == 2) { bbMfr = str(4); bbProd = str(5); bbSerial = str(7); }
+        else if (type == 4 && cpuId.empty() && len >= 0x10) { bool z = true; for (int i = 0; i < 8; ++i) if (t[p + 8 + i]) z = false; if (!z) cpuId = skc::hexEnc(&t[p + 8], 8); }
+        else if (type == 127) break;
+        p = q;
+    }
+    std::string id; std::wstring src;
+    if (!uuid.empty()) { id += "U:" + uuid; src = L"SMBIOS system UUID"; }
+    if (!licJunk(bbSerial)) { id += "|B:" + bbSerial; src += src.empty() ? L"board serial" : L" + board serial"; }
+    if (id.empty() && !licJunk(sysSerial)) { id = "S:" + sysSerial; src = L"system serial"; }
+    if (id.empty() && (!bbProd.empty() || !cpuId.empty())) { id = "F:" + bbMfr + "/" + bbProd + "/" + cpuId; src = L"fallback: board model + CPU id (blank OEM serials)"; m.weak = true; }
+    if (id.empty()) {                                           // last resort: Windows installation id
+        wchar_t g[128] = {0}; DWORD sz = sizeof(g); HKEY k;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Cryptography", 0, KEY_READ | KEY_WOW64_64KEY, &k) == ERROR_SUCCESS) { RegQueryValueExW(k, L"MachineGuid", nullptr, nullptr, (BYTE*)g, &sz); RegCloseKey(k); }
+        id = "G:" + toUtf8(g); src = L"fallback: Windows installation id (no SMBIOS ids)"; m.weak = true;
+    }
+    uint8_t h[32]; std::string in = "SKBOARD1|" + id; skc::sha256(in.data(), in.size(), h); memcpy(m.board, h, 8);
+    m.boardSrc = src;
+}
+static void licReadDisk(LicMachine& m) {
+    std::string serial;
+    if (licTestEnvSet(L"SK_LIC_TEST_DISKSERIAL")) serial = licTrim(toUtf8(licTestEnv(L"SK_LIC_TEST_DISKSERIAL")));
+    else {
+        wchar_t wd[MAX_PATH] = {0}; GetWindowsDirectoryW(wd, MAX_PATH);
+        std::wstring vol = std::wstring(L"\\\\.\\") + wd[0] + L":";
+        HANDLE hv = CreateFileW(vol.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (hv != INVALID_HANDLE_VALUE) {
+            uint8_t eb[512]; DWORD br = 0;
+            if (DeviceIoControl(hv, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, nullptr, 0, eb, sizeof(eb), &br, nullptr) && ((VOLUME_DISK_EXTENTS*)eb)->NumberOfDiskExtents > 0) {
+                DWORD dn = ((VOLUME_DISK_EXTENTS*)eb)->Extents[0].DiskNumber;
+                HANDLE hd = CreateFileW((L"\\\\.\\PhysicalDrive" + std::to_wstring(dn)).c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+                if (hd != INVALID_HANDLE_VALUE) {
+                    STORAGE_PROPERTY_QUERY q{}; q.PropertyId = StorageDeviceProperty; q.QueryType = PropertyStandardQuery;
+                    std::vector<uint8_t> ob(4096);
+                    if (DeviceIoControl(hd, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof(q), ob.data(), (DWORD)ob.size(), &br, nullptr)) {
+                        auto* d = (STORAGE_DEVICE_DESCRIPTOR*)ob.data();
+                        if (d->SerialNumberOffset && d->SerialNumberOffset < br) serial = licTrim(std::string((const char*)ob.data() + d->SerialNumberOffset));
+                    }
+                    CloseHandle(hd);
+                }
+            }
+            CloseHandle(hv);
+        }
+    }
+    std::string id; 
+    if (!licJunk(serial)) { id = "D:" + serial; m.diskSrc = L"disk serial"; }
+    else {
+        wchar_t wd[MAX_PATH] = {0}; GetWindowsDirectoryW(wd, MAX_PATH); std::wstring root = std::wstring(1, wd[0]) + L":\\";
+        DWORD vs = 0; GetVolumeInformationW(root.c_str(), nullptr, 0, &vs, nullptr, nullptr, nullptr, 0);
+        char b[16]; snprintf(b, sizeof(b), "%08lX", (unsigned long)vs); id = std::string("V:") + b; m.diskSrc = L"fallback: Windows volume serial (blank disk serial)";
+    }
+    uint8_t h[32]; std::string in = "SKDISK1|" + id; skc::sha256(in.data(), in.size(), h); memcpy(m.disk, h, 4);
+}
+static const LicMachine& licMachine() {
+    static LicMachine m; static bool done = false;
+    if (!done) { licReadBoard(m); licReadDisk(m); done = true; }
+    return m;
+}
+static std::wstring licBoardHex(const LicMachine& m) { return fromUtf8(skc::hexEnc(m.board, 8)); }
+
+// ---- anti-tamper: the engine checks its own file against the SHA-256 stamped in at build time (tools/stamp_selfhash.py).
+// Hash = whole file up to the Authenticode certificate table, with the PE checksum, the certificate directory entry and the
+// 32-byte stamp itself zeroed (so signing the release later does not break it).
+static volatile uint8_t g_selfSlot[48] __attribute__((used)) = { 'S','K','S','E','L','F','H','A','S','H','-','V','1',0,0,0 };
+static int licSelfCheck() {                                     // 0 ok, 1 changed, 2 not stamped
+    static int cached = -1;
+    if (cached >= 0) return cached;
+    uint8_t want[32]; bool zero = true;
+    for (int i = 0; i < 32; ++i) { want[i] = g_selfSlot[16 + i]; if (want[i]) zero = false; }
+    if (zero) return cached = 2;
+    wchar_t self[MAX_PATH] = {0}; GetModuleFileNameW(nullptr, self, MAX_PATH);
+    std::vector<uint8_t> f;
+    if (!readBytes(self, f, 64u << 20) || f.size() < 0x200) return cached = 1;
+    uint32_t pe = skl::get32(&f[0x3C]);
+    if ((size_t)pe + 0x100 > f.size() || memcmp(&f[pe], "PE\0\0", 4) != 0) return cached = 1;
+    size_t opt = pe + 24; uint16_t magic = skl::get16(&f[opt]);
+    size_t dirs = opt + (magic == 0x20b ? 112 : 96), sec = dirs + 4 * 8;
+    uint32_t certOff = skl::get32(&f[sec]);
+    size_t end = (certOff && certOff <= f.size()) ? certOff : f.size();
+    memset(&f[opt + 64], 0, 4); memset(&f[sec], 0, 8);
+    uint8_t mark[16]; for (int i = 0; i < 16; ++i) mark[i] = g_selfSlot[i];   // the slot itself is the only copy of the marker in the file
+    size_t at = std::string::npos;
+    for (size_t i = 0; i + 48 <= end; ++i) if (f[i] == mark[0] && memcmp(&f[i], mark, 16) == 0) { at = i; break; }
+    if (at == std::string::npos) return cached = 1;
+    memset(&f[at + 16], 0, 32);
+    uint8_t h[32]; skc::sha256(f.data(), end, h);
+    return cached = skc::ctEqual(h, want, 32) ? 0 : 1;
+}
+
+// ---- sealed markers (trial record). Sealed with AES-256-GCM under a key derived from the motherboard id: machine-bound,
+// readable after a SnapKit reinstall, a Windows reinstall and from WinPE on the same PC. (Not a signature: see PLAN gaps.)
+static const uint8_t LIC_PEPPER[32] = { 0x5b,0x13,0xc7,0x8e,0x21,0xf4,0x6a,0x90,0x3d,0xb2,0x47,0xe1,0x0c,0x99,0x72,0x5f,
+                                        0xa8,0x36,0xde,0x04,0x6b,0xc1,0x18,0x8d,0xf0,0x2e,0x57,0xb9,0x43,0x7a,0xe6,0x95 };
+static void licSealKey(const uint8_t board[8], uint8_t k[32]) {
+    skc::Sha256 s; const char* d = "SNAPKIT-SEAL-1"; s.update(d, strlen(d)); s.update(LIC_PEPPER, 32); s.update(board, 8); s.final(k);
+}
+#pragma pack(push, 1)
+struct LicTrial { char magic[4]; uint32_t ver; uint8_t board[8]; uint64_t start, lastSeen; uint32_t snaps, rollbacks; uint64_t rollbackAt; uint8_t pad[16]; };
+#pragma pack(pop)
+static bool licSeal(const LicTrial& t, std::vector<uint8_t>& out) {
+    uint8_t k[32]; licSealKey(t.board, k);
+    skc::Gcm g; if (!g.setKey(k)) return false;
+    out.assign(4 + 12 + sizeof(t) + 16, 0); memcpy(out.data(), "SKT1", 4);
+    if (!skc::randomBytes(out.data() + 4, 12)) return false;
+    memcpy(out.data() + 16, &t, sizeof(t));
+    return g.encrypt(out.data() + 4, "SKTRIAL1", 8, out.data() + 16, sizeof(t), out.data() + 16 + sizeof(t));
+}
+// 1 ok, 0 missing / not a marker, -1 sealed for another motherboard (or changed)
+static int licUnseal(const std::vector<uint8_t>& in, const uint8_t board[8], LicTrial& t) {
+    if (in.size() != 4 + 12 + sizeof(LicTrial) + 16 || memcmp(in.data(), "SKT1", 4) != 0) return 0;
+    uint8_t k[32]; licSealKey(board, k);
+    skc::Gcm g; if (!g.setKey(k)) return -1;
+    std::vector<uint8_t> b(in.begin() + 16, in.begin() + 16 + sizeof(LicTrial));
+    if (!g.decrypt(in.data() + 4, "SKTRIAL1", 8, b.data(), b.size(), in.data() + 16 + sizeof(LicTrial))) return -1;
+    memcpy(&t, b.data(), sizeof(t));
+    return (memcmp(t.magic, "SKTR", 4) == 0 && memcmp(t.board, board, 8) == 0) ? 1 : -1;
+}
+// locations (uninstall.cmd removes only %ProgramData%\SnapKit; the other three stay, so a reinstall never restarts the trial)
+static std::wstring licDirPersist() { std::wstring p = pdDir(); return p.empty() ? L"" : p.substr(0, p.size() - 7) + L"SnapKitLicense"; }   // %ProgramData%\SnapKitLicense
+static std::wstring licRegKey() { return L"SOFTWARE\\Classes\\SnapKit.License" + licTag(); }
+static std::vector<std::wstring> licLocalStores() {
+    std::vector<std::wstring> v; for (auto& s : allStores()) if (!isUnc(s)) v.push_back(s); return v;
+}
+static std::wstring licStoreTrialName(const LicMachine& m) { return L"\\sk-trial-" + licBoardHex(m) + licTag() + L".dat"; }
+static std::wstring licStoreKeyName(const LicMachine& m) { return L"\\sk-license-" + licBoardHex(m) + licTag() + L".txt"; }
+static bool licRegGet(const wchar_t* name, std::vector<uint8_t>& out) {
+    HKEY k; if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, licRegKey().c_str(), 0, KEY_READ | KEY_WOW64_64KEY, &k) != ERROR_SUCCESS) return false;
+    DWORD sz = 0, ty = 0; bool ok = false;
+    if (RegQueryValueExW(k, name, nullptr, &ty, nullptr, &sz) == ERROR_SUCCESS && sz && sz < 8192) { out.resize(sz); ok = RegQueryValueExW(k, name, nullptr, &ty, out.data(), &sz) == ERROR_SUCCESS; }
+    RegCloseKey(k); return ok;
+}
+static bool licRegSet(const wchar_t* name, const std::vector<uint8_t>& v) {
+    HKEY k; if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, licRegKey().c_str(), 0, nullptr, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, nullptr, &k, nullptr) != ERROR_SUCCESS) return false;
+    bool ok = RegSetValueExW(k, name, 0, REG_BINARY, v.data(), (DWORD)v.size()) == ERROR_SUCCESS; RegCloseKey(k); return ok;
+}
+static void licRegDel(const wchar_t* name) { HKEY k; if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, licRegKey().c_str(), 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &k) == ERROR_SUCCESS) { RegDeleteValueW(k, name); RegCloseKey(k); } }
+static bool licWriteHidden(const std::wstring& path, const void* p, size_t n) {
+    SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+    bool ok = writeBytes(path, p, n);
+    SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+    return ok;
+}
+static std::vector<std::wstring> licTrialPaths(bool withStores) {
+    const LicMachine& m = licMachine();
+    std::vector<std::wstring> v;
+    if (!licInPE()) { v.push_back(pdDir() + L"\\trial" + licTag() + L".dat"); v.push_back(licDirPersist() + L"\\trial" + licTag() + L".dat"); }
+    if (withStores) for (auto& s : licLocalStores()) v.push_back(s + licStoreTrialName(m));
+    return v;
+}
+
+// ---- licence verification
+struct LicKeyInfo { skl::Pack pack; skl::Key key; bool diskChanged = false; std::string text; };
+static int licVerifyText(const std::string& text, LicKeyInfo& ki, uint64_t now, std::wstring& why, bool checkBoard = true) {
+    const LicMachine& m = licMachine();
+    std::vector<uint8_t> mpub;
+    if (!skc::hexDec(SK_LIC_MASTER_PUBKEY_HEX, mpub) || mpub.size() != 64) { why = L"bad built-in master key"; return LIC_RC_BADKEY; }
+    if (!skl::licParse(text, ki.pack, ki.key)) { why = L"this is not a SnapKit activation key (wrong length or characters)"; return LIC_RC_BADKEY; }
+    uint8_t h[32];
+    skl::packHashToSign(ki.pack, h);
+    if (!skc::ecdsaVerify(mpub.data(), h, ki.pack.sig)) { why = L"the credit pack inside the key is not signed by SnapKit (changed or fake)"; return LIC_RC_BADKEY; }
+    if (ki.pack.first > ki.pack.last || ki.pack.quota == 0 || (uint64_t)ki.pack.last - ki.pack.first + 1 > ki.pack.quota) { why = L"the credit pack has an invalid serial range"; return LIC_RC_BADKEY; }
+    skl::keyHashToSign(ki.pack, ki.key, h);
+    if (!skc::ecdsaVerify(ki.pack.pub, h, ki.key.sig)) { why = L"the key signature is wrong (changed or not made by this distributor)"; return LIC_RC_BADKEY; }
+    if (ki.key.serial < ki.pack.first || ki.key.serial > ki.pack.last) { why = L"the key's serial number is outside the distributor's credit pack"; return LIC_RC_RANGE; }
+    if (ki.key.expiry && skl::dayOf(now) > ki.key.expiry) { why = L"this key has expired"; return LIC_RC_EXPIRED; }
+    if (checkBoard && memcmp(ki.key.board, m.board, 8) != 0) { why = L"this key was made for a different PC (motherboard)"; return LIC_RC_WRONGPC; }
+    ki.diskChanged = memcmp(ki.key.disk, m.disk, 4) != 0;
+    ki.text = text;
+    return 0;
+}
+static std::vector<std::string> licCandidates() {
+    std::vector<std::string> v; std::vector<uint8_t> b;
+    const LicMachine& m = licMachine();
+    if (!licInPE()) {
+        if (readBytes(licDirPersist() + L"\\license" + licTag() + L".txt", b, 8192)) v.push_back(std::string(b.begin(), b.end()));
+        if (licRegGet(L"K", b)) v.push_back(std::string(b.begin(), b.end()));
+    }
+    for (auto& s : licLocalStores()) if (readBytes(s + licStoreKeyName(m), b, 8192)) v.push_back(std::string(b.begin(), b.end()));
+    return v;
+}
+
+struct LicStatus {
+    int state = LS_TRIAL; int daysLeft = 0; uint32_t snaps = 0; uint64_t start = 0, now = 0; bool haveKey = false; LicKeyInfo ki; bool weak = false;
+    std::wstring note;
+};
+static uint32_t licMaxSnaps() { std::wstring e = licTestEnv(L"SK_LIC_TEST_MAXSNAPS"); return e.empty() ? (uint32_t)SK_TRIAL_MAX_SNAPS : (uint32_t)_wtoi(e.c_str()); }
+static uint64_t licMaxMB() { std::wstring e = licTestEnv(L"SK_LIC_TEST_MAXMB"); return e.empty() ? (uint64_t)SK_TRIAL_MAX_SNAP_MB : (uint64_t)_wtoi64(e.c_str()); }
+
+static LicStatus licEval(bool writeBack = true) {
+    LicStatus st; st.now = licNow();
+    const LicMachine& m = licMachine(); st.weak = m.weak;
+    if (licSelfCheck() == 1 || (licSelfCheck() == 2 && !licTestBuild())) { st.state = LS_CHANGED; return st; }
+    bool otherPcKey = false;
+    for (auto& c : licCandidates()) {
+        LicKeyInfo ki; std::wstring why;
+        int rc = licVerifyText(c, ki, st.now, why);
+        if (rc == 0) { st.haveKey = true; st.ki = ki; break; }
+        if (rc == LIC_RC_WRONGPC) otherPcKey = true;
+    }
+    if (st.haveKey) {
+        st.state = LS_LICENSED;
+        if (st.ki.diskChanged && !licInPE()) {                  // disk-only change (clone / new disk): keep working, log once per disk
+            std::wstring flag = licDirPersist() + L"\\disk-" + fromUtf8(skc::hexEnc(m.disk, 4)) + licTag() + L".seen";
+            if (!fileExists(flag)) {
+                CreateDirectoryW(licDirPersist().c_str(), nullptr); writeBytes(flag, "1", 1);
+                appendLog(L"license.log", nowText() + L"  Windows disk changed (motherboard unchanged) - licence still valid, serial " + std::to_wstring(st.ki.key.serial));
+                auditWrite(L"license", L"ok", L"disk changed, same motherboard - licence kept");
+            }
+            st.note = L"Windows disk changed since activation (motherboard is the same) - the licence stays valid.";
+        }
+    }
+    // ---- trial record (merged from every copy)
+    LicTrial t{}; bool have = false, foreign = false;
+    auto merge = [&](const std::vector<uint8_t>& b, bool local) {
+        LicTrial x{}; int r = licUnseal(b, m.board, x);
+        if (r < 0 && local) foreign = true;
+        if (r <= 0) return;
+        if (!have) { t = x; have = true; return; }
+        t.start = std::min(t.start, x.start); t.lastSeen = std::max(t.lastSeen, x.lastSeen); t.snaps = std::max(t.snaps, x.snaps);
+        t.rollbacks = std::max(t.rollbacks, x.rollbacks); if (x.rollbackAt) t.rollbackAt = std::max(t.rollbackAt, x.rollbackAt);
+    };
+    int nCopies = 0; std::vector<uint8_t> b;
+    auto paths = licTrialPaths(true);
+    size_t nLocal = licInPE() ? 0 : 2;
+    for (size_t i = 0; i < paths.size(); ++i) if (readBytes(paths[i], b, 4096)) { merge(b, i < nLocal); ++nCopies; }
+    if (!licInPE() && licRegGet(L"T", b)) { merge(b, true); ++nCopies; }
+    bool created = false;
+    if (!have) {
+        memcpy(t.magic, "SKTR", 4); t.ver = 1; memcpy(t.board, m.board, 8);
+        t.start = st.now;
+        // first start without any marker: the oldest snapshot in this PC's stores counts as the start (markers deleted by hand)
+        for (auto& s : licLocalStores()) for (auto& e : listImages(s)) {
+            uint64_t u = e.h.createdFileTime / 10000000ull; if (u > 11644473600ull) u -= 11644473600ull; else continue;
+            if (u > skl::DAY0_UNIX && u < t.start) t.start = u;
+        }
+        t.lastSeen = st.now; created = true;
+    }
+    bool dirty = created;
+    const uint64_t TOL = 6 * 3600;
+    if (st.now + TOL < t.lastSeen) { if (!t.rollbackAt) { t.rollbackAt = t.lastSeen; ++t.rollbacks; dirty = true; } }
+    else { if (t.rollbackAt) { t.rollbackAt = 0; dirty = true; } if (st.now > t.lastSeen + 600) { t.lastSeen = st.now; dirty = true; } }
+    uint64_t eff = std::max(st.now, t.lastSeen);
+    uint64_t end = t.start + (uint64_t)SK_TRIAL_DAYS * 86400ull;
+    st.start = t.start; st.snaps = t.snaps;
+    st.daysLeft = eff >= end ? 0 : (int)((end - eff + 86399) / 86400);
+    if (!st.haveKey) {
+        if (otherPcKey) st.state = LS_PCCHANGED;
+        else if (t.rollbackAt) st.state = LS_CLOCK;
+        else if (eff >= end) st.state = LS_ENDED;
+        else if (created && foreign) { st.state = LS_PCCHANGED; dirty = false; }   // hardware changed: never a fresh trial
+        else if (created && licInPE()) { st.state = LS_TRIAL; dirty = false; }
+        else st.state = LS_TRIAL;
+        if (licInPE() && !created) { /* WinPE: read only */ }
+    }
+    if (writeBack && dirty && !licInPE()) {
+        std::vector<uint8_t> sealed;
+        if (licSeal(t, sealed)) {
+            CreateDirectoryW(pdDir().c_str(), nullptr);
+            std::wstring pdir = licDirPersist();
+            CreateDirectoryW(pdir.c_str(), nullptr); SetFileAttributesW(pdir.c_str(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+            auto p = licTrialPaths(false);
+            for (auto& x : p) licWriteHidden(x, sealed.data(), sealed.size());
+            licRegSet(L"T", sealed);
+            // the store copy is written when the trial starts, on a new day and on a snapshot count change - never after the trial ended
+            bool storeToo = created || st.state == LS_TRIAL;
+            if (storeToo) for (auto& s : licLocalStores()) {
+                std::wstring f = s + licStoreTrialName(m); std::vector<uint8_t> old; LicTrial o{};
+                bool same = readBytes(f, old, 4096) && licUnseal(old, m.board, o) == 1 && o.start == t.start && o.snaps == t.snaps && o.lastSeen / 86400 == t.lastSeen / 86400 && o.rollbackAt == t.rollbackAt;
+                if (!same) licWriteHidden(f, sealed.data(), sealed.size());
+            }
+        }
+    }
+    (void)nCopies;
+    return st;
+}
+static void licAddSnaps(int n) {                                 // trial snapshot counter (used only when the cap switch is on)
+    if (n <= 0 || licBypass()) return;
+    LicStatus s = licEval(false);
+    if (s.state != LS_TRIAL) return;
+    const LicMachine& m = licMachine();
+    // re-read the merged record and write it back with the new count
+    LicTrial t{}; bool have = false; std::vector<uint8_t> b;
+    for (auto& p : licTrialPaths(true)) if (readBytes(p, b, 4096)) { LicTrial x{}; if (licUnseal(b, m.board, x) == 1) { if (!have || x.snaps > t.snaps) { uint64_t st0 = have ? std::min(t.start, x.start) : x.start; t = x; t.start = st0; } have = true; } }
+    if (licRegGet(L"T", b)) { LicTrial x{}; if (licUnseal(b, m.board, x) == 1) { if (!have || x.snaps > t.snaps) { uint64_t st0 = have ? std::min(t.start, x.start) : x.start; t = x; t.start = st0; } have = true; } }
+    if (!have) return;
+    t.snaps += (uint32_t)n;
+    std::vector<uint8_t> sealed; if (!licSeal(t, sealed)) return;
+    for (auto& p : licTrialPaths(true)) licWriteHidden(p, sealed.data(), sealed.size());
+    licRegSet(L"T", sealed);
+}
+
+// ---- messages (GUI shows its own EN + AR text for these exit codes)
+static int licStopCode(const LicStatus& s) {
+    switch (s.state) { case LS_ENDED: return LIC_RC_ENDED; case LS_CLOCK: return LIC_RC_CLOCK; case LS_PCCHANGED: return LIC_RC_WRONGPC; case LS_CHANGED: return LIC_RC_CHANGED; default: return 0; }
+}
+static void licStopMessage(const LicStatus& s) {
+    switch (s.state) {
+    case LS_ENDED: epr(L"Trial ended - activate to restore or take snapshots. Your snapshots are safe and kept; activating a key unlocks them.\n"
+                       L"  snapkit license request   (this PC's request code)   ->   snapkit license activate <key>\n"); break;
+    case LS_CLOCK: epr(L"The PC clock was set back (it is earlier than SnapKit last saw). Set the correct date and time - SnapKit works again then.\n"); break;
+    case LS_PCCHANGED: epr(L"This PC's motherboard changed, so the licence (or trial) of the old PC does not apply. Activate a key for this PC:\n"
+                           L"  snapkit license request   ->   send the code to your distributor   ->   snapkit license activate <key>\n"); break;
+    case LS_CHANGED: epr(L"This SnapKit program file was changed or damaged. Reinstall SnapKit from the original setup. Your snapshots are safe.\n"); break;
+    default: break;
+    }
+}
+// what still runs without a licence (after the trial): licence commands, information, setup / settings, turning things OFF
+static bool licFree(const std::wstring& cmd, const std::vector<std::wstring>& a) {
+    std::wstring s0 = a.empty() ? L"" : lower(a[0]);
+    static const wchar_t* freeCmds[] = { L"license", L"licenses", L"about", L"--version", L"help", L"selftest", L"list", L"info", L"stores", L"volumes", L"disks",
+        L"diskof", L"checkdisk", L"copy-boot", L"store-init", L"store-plan", L"store-map", L"config", L"exclude", L"retention", L"schedule", L"password",
+        L"reset-request", L"reset-apply", L"nas-add", L"nas-list", L"nas-remove", L"audit", L"verify-log", L"space" };
+    for (auto* c : freeCmds) if (cmd == c) return true;
+    static const wchar_t* offSubs[] = { L"status", L"off", L"remove", L"clear", L"disconnect", L"unpair", L"list" };
+    if (cmd == L"agent" || cmd == L"shield" || cmd == L"watch" || cmd == L"rescue" || cmd == L"boot-key" || cmd == L"telegram" || cmd == L"cloud" || cmd == L"console")
+        for (auto* o : offSubs) if (s0 == o) return true;
+    if (cmd.empty()) return true;
+    return false;
+}
+// the gate before every command (and again inside create / restore)
+static int licGate(const std::wstring& cmd, const std::vector<std::wstring>& a, int newSnaps, const std::vector<std::wstring>* drives) {
+    if (licBypass() || licFree(cmd, a)) return 0;
+    LicStatus s = licEval(true);
+    if (s.state == LS_LICENSED) return 0;
+    if (s.state != LS_TRIAL) { licStopMessage(s); return licStopCode(s); }
+    if (newSnaps > 0) {
+        uint32_t cap = licMaxSnaps();
+        if (cap && s.snaps + (uint32_t)newSnaps > cap) {
+            epr(L"Trial limit: %u of %u trial snapshots used. Activate SnapKit to take more snapshots.\n", s.snaps, cap);
+            return LIC_RC_CAP;
+        }
+        uint64_t mb = licMaxMB();
+        if (mb && drives) for (auto& d : *drives) {
+            std::wstring root = d.substr(0, 2) + L"\\"; ULARGE_INTEGER fr{}, tot{};
+            if (GetDiskFreeSpaceExW(root.c_str(), &fr, &tot, nullptr) && (tot.QuadPart - fr.QuadPart) / (1024 * 1024) > mb) {
+                epr(L"Trial limit: drive %ls has more than %llu MB of data. Activate SnapKit to snapshot it.\n", d.c_str(), (unsigned long long)mb);
+                return LIC_RC_CAP;
+            }
+        }
+    }
+    return 0;
+}
+static void licGuard(const wchar_t* what) {                      // second check placed inside create / restore themselves
+    if (licBypass()) return;
+    LicStatus s = licEval(false);
+    if (s.state == LS_LICENSED || s.state == LS_TRIAL) return;
+    licStopMessage(s); epr(L"(%ls refused)\n", what);
+    ExitProcess((UINT)licStopCode(s));
+}
+
+// ---- snapkit license status | activate <key|file> | request | remove
+static std::wstring licDayText(uint16_t d) {
+    if (!d) return L"never";
+    time_t t = (time_t)(skl::DAY0_UNIX + (uint64_t)d * 86400ull); struct tm g = *gmtime(&t);
+    wchar_t b[16]; swprintf(b, 16, L"%04d-%02d-%02d", g.tm_year + 1900, g.tm_mon + 1, g.tm_mday); return b;
+}
+static std::wstring licRequestCode() { skl::Request r; const LicMachine& m = licMachine(); memcpy(r.board, m.board, 8); memcpy(r.disk, m.disk, 4); return fromUtf8(skl::requestText(r)); }
+static int cmdLicense(const std::vector<std::wstring>& a) {
+    std::wstring sub = a.empty() ? L"status" : lower(a[0]);
+    const LicMachine& m = licMachine();
+    if (sub == L"request") {
+        pr(L"Request code: %ls\n", licRequestCode().c_str());
+        if (!g_opt.tsv) pr(L"Send this code to your SnapKit distributor (or Anis Ansari, anis.ansari1991@gmail.com). The key you get back works only on this PC.\n");
+        return 0;
+    }
+    if (sub == L"init") { if (!licBypass()) licEval(true); return 0; }   // install.cmd: the trial starts at install
+    if (sub == L"machine") {                                     // which ids the binding uses (no raw serials shown)
+        pr(L"Motherboard: %ls  (%ls)\nWindows disk: %ls  (%ls)\nRequest code: %ls\n", licBoardHex(m).c_str(), m.boardSrc.c_str(),
+           fromUtf8(skc::hexEnc(m.disk, 4)).c_str(), m.diskSrc.c_str(), licRequestCode().c_str());
+        return 0;
+    }
+    if (sub == L"activate") {
+        if (a.size() < 2) { epr(L"usage: snapkit license activate <key | key file>\n"); return 1; }
+        if (licSelfCheck() == 1) { LicStatus x; x.state = LS_CHANGED; licStopMessage(x); return LIC_RC_CHANGED; }
+        std::string text = toUtf8(a[1]);
+        std::vector<uint8_t> fb;
+        if (fileExists(a[1]) && readBytes(a[1], fb, 8192)) text.assign(fb.begin(), fb.end());
+        for (size_t i = 2; i < a.size(); ++i) text += toUtf8(a[i]);       // key pasted as several arguments
+        LicKeyInfo ki; std::wstring why;
+        int rc = licVerifyText(text, ki, licNow(), why);
+        if (rc) {
+            epr(L"Activation refused: %ls.\n", why.c_str());
+            if (rc == LIC_RC_WRONGPC) epr(L"This PC's request code is %ls - ask for a key made for it.\n", licRequestCode().c_str());
+            auditWrite(L"license-activate", L"fail(" + std::to_wstring(rc) + L")", why);
+            return rc;
+        }
+        std::string clean = skl::licText(ki.pack, ki.key);
+        std::wstring dir = licDirPersist(); CreateDirectoryW(dir.c_str(), nullptr); SetFileAttributesW(dir.c_str(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+        bool ok = writeBytes(dir + L"\\license" + licTag() + L".txt", clean.data(), clean.size());
+        ok = licRegSet(L"K", std::vector<uint8_t>(clean.begin(), clean.end())) || ok;
+        for (auto& s : licLocalStores()) licWriteHidden(s + licStoreKeyName(m), clean.data(), clean.size());   // WinPE boot restore reads this copy
+        if (!ok) { epr(L"ERROR: the licence could not be saved (run as Administrator).\n"); return 1; }
+        pr(L"SnapKit activated. Edition: %hs, serial %u, distributor %u, valid until: %ls.\n", skl::editionName(ki.key.edition), ki.key.serial, ki.pack.dist, licDayText(ki.key.expiry).c_str());
+        if (ki.diskChanged) pr(L"Note: the Windows disk differs from the request code (motherboard matches) - accepted.\n");
+        pr(L"All snapshots on this PC can be restored again.\n");
+        auditWrite(L"license-activate", L"ok", L"serial " + std::to_wstring(ki.key.serial) + L" distributor " + std::to_wstring(ki.pack.dist));
+        return 0;
+    }
+    if (sub == L"remove") {
+        DeleteFileW((licDirPersist() + L"\\license" + licTag() + L".txt").c_str());
+        licRegDel(L"K");
+        for (auto& s : licLocalStores()) { std::wstring f = s + licStoreKeyName(m); SetFileAttributesW(f.c_str(), FILE_ATTRIBUTE_NORMAL); DeleteFileW(f.c_str()); }
+        pr(L"Licence removed from this PC (snapshots are not touched).\n");
+        auditWrite(L"license-remove", L"ok", L"");
+        return 0;
+    }
+    if (sub != L"status") { epr(L"usage: snapkit license status [--tsv] | activate <key|file> | request | remove | machine\n"); return 1; }
+    LicStatus s; if (licBypass()) s.daysLeft = SK_TRIAL_DAYS; else s = licEval(true);   // bypass: CI test builds only
+    uint32_t cap = licMaxSnaps();
+    if (g_opt.tsv) {
+        // state  daysLeft  trialDays  snapsUsed  snapsMax  edition  serial  distributor  expiry  requestCode  boardSource  diskChanged
+        pr(L"%ls\t%d\t%d\t%u\t%u\t%hs\t%u\t%u\t%ls\t%ls\t%ls\t%d\n", LIC_STATE_WORD[s.state], s.daysLeft, SK_TRIAL_DAYS, s.snaps, cap,
+           s.haveKey ? skl::editionName(s.ki.key.edition) : "", s.haveKey ? s.ki.key.serial : 0, s.haveKey ? s.ki.pack.dist : 0,
+           s.haveKey ? licDayText(s.ki.key.expiry).c_str() : L"", licRequestCode().c_str(), m.boardSrc.c_str(), s.haveKey && s.ki.diskChanged ? 1 : 0);
+        return 0;
+    }
+    pr(L"SnapKit %ls - %ls\n", SK_VER, SK_CREDIT);
+    switch (s.state) {
+    case LS_LICENSED: pr(L"Status: ACTIVATED - %hs edition, serial %u, distributor %u, valid until %ls.\n", skl::editionName(s.ki.key.edition), s.ki.key.serial, s.ki.pack.dist, licDayText(s.ki.key.expiry).c_str()); break;
+    case LS_TRIAL:
+        pr(L"Status: TRIAL - %d of %d days left.\n", s.daysLeft, SK_TRIAL_DAYS);
+        if (cap) pr(L"Trial snapshots: %u of %u used (%u left).\n", s.snaps, cap, s.snaps >= cap ? 0 : cap - s.snaps);
+        break;
+    case LS_ENDED: pr(L"Status: TRIAL ENDED - activate to restore or take snapshots (your snapshots are kept).\n"); break;
+    case LS_CLOCK: pr(L"Status: STOPPED - the PC clock was set back. Correct the date and time.\n"); break;
+    case LS_PCCHANGED: pr(L"Status: NOT ACTIVATED for this PC (motherboard changed) - activate a key made for this PC.\n"); break;
+    case LS_CHANGED: pr(L"Status: STOPPED - this SnapKit program file was changed or damaged; reinstall SnapKit.\n"); break;
+    }
+    if (!s.note.empty()) pr(L"%ls\n", s.note.c_str());
+    pr(L"Request code (for a key bound to this PC): %ls\n", licRequestCode().c_str());
+    if (m.weak) pr(L"Note: this PC has blank motherboard serials; SnapKit uses %ls.\n", m.boardSrc.c_str());
+#if SK_LIC_MASTER_IS_TEST
+    pr(L"NOTE: this build uses the TEST licence master key (CI build).\n");
+#endif
+    return s.state == LS_LICENSED || s.state == LS_TRIAL ? 0 : licStopCode(s);
+}
+#else
+static int licGate(const std::wstring&, const std::vector<std::wstring>&, int, const std::vector<std::wstring>*) { return 0; }
+static void licGuard(const wchar_t*) {}
+static void licAddSnaps(int) {}
+#endif
 // built-in crypto self test (CI): SHA-256, PBKDF2 (CNG vs own), AES-GCM (NIST vectors + tamper), ECDSA, base32
 static int cmdSelftest() {
     int fails = 0;
@@ -8306,6 +8860,7 @@ L"  snapkit watch on|off|status|gap <min>|drives <C: D:|auto>|store <store|defau
 L"  snapkit restore-deleted <#> [path] [--preview] [--tsv] [--changed-to <folder>] [--yes]   (only missing files back, no overwrite)\n"
 L"  snapkit diff <#old> <#new|live> [path] [--tsv|--csv] [--out <file>] [--deep]   (files added / changed / deleted)\n"
 L"  snapkit audit [N] [--tsv] | verify | export <file> [--csv]   (who / when / what; tamper-evident hash chain)\n"
+L"  snapkit license status [--tsv] | activate <key|file> | request | remove | machine   (15-day trial, then a key for this PC)\n"
 L"  snapkit store-encrypt on|off       snapkit stores | volumes | disks | info <#> | restore-at-boot | selftest | licenses | about\n\n"
 L"Without --store, snapshots are listed from every store on the PC (hidden SNAPSTORE, marked drives, NAS stores).\n"
 L"A restore password (if set) is needed for restore and delete: --password, SK_PASSWORD, or typed.\n"
@@ -8404,11 +8959,15 @@ int wmain(int argc, wchar_t** argv) {
 static int dispatch(const std::wstring& cmd, std::vector<std::wstring>& poss, const std::wstring& pos, const std::wstring& store, const std::wstring& target,
                     const std::wstring& desc, const std::wstring& passArg, int keep, bool yes, bool isDefault, bool usb, bool fixedOk, bool havePass, uint64_t need) {
     auto arg = [&](size_t i) { return i < poss.size() ? poss[i] : std::wstring(); };
+    // 0.7: licence / trial gate (after the trial: only licence, information, settings and turning things off still run)
+    if (cmd != L"create") { int lrc = licGate(cmd, poss); if (lrc) return lrc; }
     if (cmd == L"create")  {
         if (poss.empty()) { usage(); return 1; }
         if (poss.size() == 1 && _wcsicmp(poss[0].c_str(), L"auto") == 0) poss = autoDrives();   // drives chosen in setup (daily task)
+        { int lrc = licGate(cmd, poss, (int)poss.size(), &poss); if (lrc) return lrc; }
         int worst = 0, fails = 0;
         for (auto& v : poss) { int rc = cmdCreate(v, store, keep, desc); if (rc) { ++fails; worst = rc; } }
+        licAddSnaps(g_licSnapsMade);
         if (poss.size() > 1) pr(L"\n%zu drive(s): %zu ok, %d failed.\n", poss.size(), poss.size() - fails, fails);
         if (SKF_CLOUD && worst == 0 && (g_opt.scheduled || lower(g_opt.tag) == L"scheduled")) cloudAfterSnapshot(poss);
         return worst;
@@ -8435,7 +8994,8 @@ static int dispatch(const std::wstring& cmd, std::vector<std::wstring>& poss, co
     if (cmd == L"diskof")  { if (pos.empty()) { usage(); return 1; } int n = diskNumberOf(pos); pr(L"%d\n", n); return n < 0 ? 13 : 0; }
     if (cmd == L"checkdisk") { if (pos.empty()) { usage(); return 1; } return cmdCheckDisk(_wtoi(pos.c_str()), need, usb, fixedOk); }
     if (cmd == L"copy-boot") { if (pos.empty()) { usage(); return 1; } return cmdCopyBoot(pos); }
-    if (cmd == L"licenses" || cmd == L"license") return cmdLicenses();
+    if (cmd == L"licenses") return cmdLicenses();
+    if (SKF_LICENSE && cmd == L"license") return cmdLicense(poss);
     if (cmd == L"config")  return cmdConfig(poss);
     if (SKF_EXCLUDE && cmd == L"exclude") return cmdExclude(poss);
     if (SKF_GFS && cmd == L"retention") return cmdRetention(poss);

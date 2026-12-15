@@ -15,6 +15,7 @@ $T05B_AFTER_SETUP = @('setup')
 $T05B_END = @('uninstall')
 # 0.6 features, same one-by-one rule (tests/t06_<name>.ps1, run at the very end)
 $T06 = @('deploy','clone','hwfix','datashift','cloud','console','bootgui')
+$T07 = @('license')   # 0.7 features: tests/t07_<name>.ps1, run last
 $T06_NEED_SETUP = @('deploy')   # 0.6 tests that reuse the restore image built by section 7 (the others build their own disks)
 # CI test selection (saves Actions minutes; tests/ci-select.sh sets these from the commit message / changed files):
 #   SK_FULL=1          -> everything below (workflow_dispatch full=true, or [full] in the commit message)
@@ -25,7 +26,7 @@ $FULL = ($env:SK_FULL -eq '1') -or (-not $env:GITHUB_ACTIONS -and -not $env:SK_O
 $ONLY = @(($env:SK_ONLY -split '[,; ]+') | Where-Object { $_ })
 if (-not $FULL) {
     $T05B = @($T05B | Where-Object { $ONLY -contains $_ }); $T05C = @($T05C | Where-Object { $ONLY -contains $_ })
-    $T06 = @($T06 | Where-Object { $ONLY -contains $_ }); $T05B_AFTER_SETUP = @($T05B_AFTER_SETUP | Where-Object { $ONLY -contains $_ })
+    $T06 = @($T06 | Where-Object { $ONLY -contains $_ }); $T07 = @($T07 | Where-Object { $ONLY -contains $_ }); $T05B_AFTER_SETUP = @($T05B_AFTER_SETUP | Where-Object { $ONLY -contains $_ })
 }
 # core sections 4-6d (restore, rotation, 0.4 disks + rescue, 0.5a) build the disks/store state the 0.5b/0.5c tests use
 $NEED_CORE  = $FULL -or ($T05B.Count + $T05C.Count + $T05B_AFTER_SETUP.Count) -gt 0
@@ -36,6 +37,10 @@ $NEED_USB   = $FULL -or $ONLY -contains 'rescueusb'
 $mode = if ($FULL) { 'FULL suite' } else { "selective: only=[$($ONLY -join ',')] core=$NEED_CORE setup=$NEED_SETUP rescueusb=$NEED_USB (whole suite: [full] in the commit message or workflow_dispatch full=true)" }
 if (-not (Test-Path (Join-Path $bin 'snapkit64.exe'))) { Write-Host "==> FAIL : no build in $bin (run build.sh)"; Write-Host "Failures: 1 of 1"; exit 1 }
 
+# 0.7: CI builds use the TEST licence key; the bypass marker lets every other test run without trial limits.
+# t07_license.ps1 switches it off (SK_LIC_TEST_BYPASS=0) to test the real gate. Release builds ignore both.
+Set-Content "$env:SystemDrive\snapkit-lic-test-bypass.txt" 'SnapKit CI test bypass (test builds only)'
+$env:SK_LIC_TEST_BYPASS = '1'
 function Log($m) { $line = '[' + (Get-Date).ToString('HH:mm:ss') + '] ' + $m; Write-Host $line; Add-Content "$logs\all.log" $line }
 function Result($name, $ok, $info='') { $s = if ($ok) {'PASS'} else {'FAIL'}; $results.Add("$s  $name  $info"); Log "==> $s : $name $info" }
 function Run($exe, $argList, $stdin=$null, $timeoutSec=600) {
@@ -494,6 +499,7 @@ if ($rv -and $rv.DriveLetter) {
 
 foreach ($t in $T05B_END) { . (Join-Path $PSScriptRoot "t05b_$t.ps1") }
 foreach ($t in $T06) { $f = Join-Path $PSScriptRoot "t06_$t.ps1"; if (Test-Path $f) { . $f } else { Result "0.6 test file t06_$t.ps1" $false } }
+foreach ($t in $T07) { $f = Join-Path $PSScriptRoot "t07_$t.ps1"; if (Test-Path $f) { . $f } else { Result "0.7 test file t07_$t.ps1" $false } }
 
 # ---------------------------------------------------------------- summary
 Log ""; Log "================ SUMMARY ================"

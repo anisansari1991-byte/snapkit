@@ -118,16 +118,26 @@ reg add "%ARP%" /f /v UninstallString /d "\"%ComSpec%\" /c \"\"%ProgramFiles%\Sn
 reg add "%ARP%" /f /v NoModify /t REG_DWORD /d 1 >nul
 reg add "%ARP%" /f /v NoRepair /t REG_DWORD /d 1 >nul
 
-rem --- 7. first snapshot ---------------------------------------------------
+rem --- 7. licence: the 15-day trial starts now (a reinstall on the same PC never restarts it) ------
+"%ProgramFiles%\SnapKit\%EXE%" license init >nul 2>&1
+if not "%SK_LICENSE_KEY%"=="" "%ProgramFiles%\SnapKit\%EXE%" license activate "%SK_LICENSE_KEY%" || echo WARNING: the activation key was not accepted - SnapKit runs as a trial.
+rem --- first snapshot ---------------------------------------------------
 echo.
 echo Taking the first snapshot of %PROTECT% ...
 "%ProgramFiles%\SnapKit\%EXE%" create %PROTECT% --desc "First snapshot after install"
-if errorlevel 1 (
+set SKRC=%errorlevel%
+if %SKRC% GEQ 80 if %SKRC% LEQ 87 (
+  echo.
+  echo SnapKit is installed, but it is not activated on this PC ^(trial ended^). Open SnapKit and press "Activate SnapKit".
+  goto :afterfirst
+)
+if not %SKRC%==0 (
   echo.
   echo WARNING: SnapKit is installed but the first snapshot FAILED - most likely the store is too small.
   echo Run uninstall.cmd, then install again with a bigger store.
   exit /b 5
 )
+:afterfirst
 rem --- 8. weekly verify + daily disk health check (Task Scheduler, SYSTEM, low priority, not on battery) ---
 "%ProgramFiles%\SnapKit\%EXE%" schedule verify weekly SUN 12:00 >nul || echo WARNING: weekly verify task not registered.
 "%ProgramFiles%\SnapKit\%EXE%" schedule health daily 12:30 >nul || echo WARNING: disk health task not registered.

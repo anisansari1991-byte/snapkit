@@ -14,6 +14,7 @@ list() { grep -E "^\\\$$1 = @\(" tests/run-tests.ps1 | head -1 | sed -E "s/.*@\(
 T05B_NUM=(x zstd exclude incremental gfs verify background storemap move nas health)   # 0.5b F1..F10 (PLAN.md table)
 read -ra T05C <<< "$(list T05C)"
 read -ra T06 <<< "$(list T06)"
+read -ra T07 <<< "$(list T07)"
 full=0; names=""
 add() { for n in "$@"; do [ -n "$n" ] && case " $names " in *" $n "*) ;; *) names="$names $n";; esac; done; }
 if [ "$EVENT" = "workflow_dispatch" ]; then
@@ -28,11 +29,12 @@ else
       0.5b) add "${T05B_NUM[$n]}";;
       0.5c) add "${T05C[$((n-1))]}";;
       0.6)  add "${T06[$((n-1))]}";;
+      0.7)  add "${T07[$((n-1))]}";;
     esac
-  done < <(echo "$MSGS" | grep -oiE '(^|[^0-9.])(0\.5b|0\.5c|0\.6) feature [0-9]+' | sed -E 's/^[^0-9]*//; s/ feature / /I')
+  done < <(echo "$MSGS" | grep -oiE '(^|[^0-9.])(0\.5b|0\.5c|0\.6|0\.7) feature [0-9]+' | sed -E 's/^[^0-9]*//; s/ feature / /I')
   # test files changed by the head commit only (not the whole push range)
   if git cat-file -e "$AFTER~1^{commit}" 2>/dev/null; then
-    add $(git diff --name-only "$AFTER~1" "$AFTER" | sed -nE 's#^tests/t0(5b|5c|6)_([A-Za-z0-9-]+)\.ps1$#\2#p')
+    add $(git diff --name-only "$AFTER~1" "$AFTER" | sed -nE 's#^tests/t0(5b|5c|6|7)_([A-Za-z0-9-]+)\.ps1$#\2#p')
   fi
 fi
 names=$(echo $names | tr ' ' ',')

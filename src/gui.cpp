@@ -74,6 +74,10 @@ enum Str {
     S_LC_ALERTS, S_LC_REPORT, S_LC_REMOVE, S_LC_ALLOW, S_LC_ADD_WHERE, S_LC_ADD_CODE, S_LC_ADD_HELP, S_LC_FOUND, S_LC_PAIRED_COL, S_LC_PAIR_SEL,
     S_LC_NONE_FOUND, S_LC_SELECT, S_LC_SNAP_CONFIRM, S_LC_STARTED, S_LC_SNAPS_TITLE, S_LC_RESTORE_SEL, S_LC_RESTORE_CONFIRM, S_LC_RESTORE_PW,
     S_LC_PICK_SNAP, S_LC_REMOVE_CONFIRM, S_LC_ALLOW_ON, S_LC_CODE, S_LC_YES, S_LC_NEW,
+    // 0.7
+    S_ACTIVATE, S_LIC_TITLE, S_LIC_INFO, S_LIC_ST_LICENSED, S_LIC_ST_TRIAL, S_LIC_ST_SNAPS, S_LIC_ST_ENDED, S_LIC_ST_CLOCK, S_LIC_ST_PC, S_LIC_ST_CHANGED,
+    S_LIC_REQ, S_LIC_KEY, S_LIC_ACT_BTN, S_LIC_COPY, S_LIC_REMOVE, S_LIC_OK, S_LIC_BAD, S_LIC_E82, S_LIC_E83, S_LIC_E84, S_LIC_E85, S_LIC_E86,
+    S_LIC_T_TRIAL, S_LIC_T_ENDED, S_LIC_T_ACT, S_LIC_OPEN, S_LIC_SAFE, S_LIC_DISK, S_LIC_NEED_KEY, S_LIC_REMOVE_CONFIRM, S_LIC_COPIED,
     S_COUNT
 };
 struct StrRow { Str id; const wchar_t* en; const wchar_t* ar; };
@@ -392,6 +396,39 @@ static const StrRow STRINGS[] = {
      L"رمز الإقران لهذا الجهاز:\n\n        %ls\n\nعلى جهاز وحدة التحكم اضغط إضافة جهاز واكتب هذا الرمز خلال 10 دقائق. يعمل مرة واحدة فقط."},
     {S_LC_YES, L"Yes", L"نعم"},
     {S_LC_NEW, L"No", L"لا"},
+    // ---- 0.7 licensing + trial
+    {S_ACTIVATE, L"Activate...", L"تفعيل..."},
+    {S_LIC_TITLE, L"Activate SnapKit", L"تفعيل SnapKit"},
+    {S_LIC_INFO, L"Send the request code of this PC to your SnapKit seller. You get an activation key back that works only on this PC. Paste it below and press Activate.",
+     L"أرسل رمز الطلب الخاص بهذا الجهاز إلى بائع SnapKit. ستحصل على مفتاح تفعيل يعمل على هذا الجهاز فقط. الصقه أدناه واضغط تفعيل."},
+    {S_LIC_ST_LICENSED, L"Activated - %ls edition, serial %ls, valid until %ls.", L"مُفعّل - إصدار %ls، الرقم التسلسلي %ls، صالح حتى %ls."},
+    {S_LIC_ST_TRIAL, L"Trial: %d of %d days left.", L"الفترة التجريبية: متبقٍ %d من %d يوماً."},
+    {S_LIC_ST_SNAPS, L"Trial snapshots left: %d of %d.", L"اللقطات التجريبية المتبقية: %d من %d."},
+    {S_LIC_ST_ENDED, L"Trial ended - activate to restore or take snapshots. Your snapshots are safe and kept.", L"انتهت الفترة التجريبية - فعّل البرنامج للاستعادة أو لالتقاط اللقطات. لقطاتك آمنة ومحفوظة."},
+    {S_LIC_ST_CLOCK, L"Stopped: the PC clock was set back. Set the correct date and time.", L"متوقف: تم إرجاع ساعة الجهاز إلى الوراء. اضبط التاريخ والوقت الصحيحين."},
+    {S_LIC_ST_PC, L"This PC's motherboard changed. Send the new request code below to get a key for this PC.", L"تغيّرت اللوحة الأم لهذا الجهاز. أرسل رمز الطلب الجديد أدناه للحصول على مفتاح لهذا الجهاز."},
+    {S_LIC_ST_CHANGED, L"Stopped: the SnapKit program file was changed or damaged. Reinstall SnapKit. Your snapshots are safe.", L"متوقف: تم تغيير ملف برنامج SnapKit أو تلفه. أعد تثبيت SnapKit. لقطاتك آمنة."},
+    {S_LIC_REQ, L"Request code of this PC:", L"رمز الطلب لهذا الجهاز:"},
+    {S_LIC_KEY, L"Activation key:", L"مفتاح التفعيل:"},
+    {S_LIC_ACT_BTN, L"Activate", L"تفعيل"},
+    {S_LIC_COPY, L"Copy code", L"نسخ الرمز"},
+    {S_LIC_REMOVE, L"Remove licence", L"إزالة الترخيص"},
+    {S_LIC_OK, L"SnapKit is activated. All snapshots on this PC can be restored again.", L"تم تفعيل SnapKit. يمكن استعادة كل اللقطات على هذا الجهاز مرة أخرى."},
+    {S_LIC_BAD, L"The key was not accepted.", L"لم يُقبل المفتاح."},
+    {S_LIC_E82, L"This is not a valid SnapKit key (typing mistake, changed or fake key).", L"هذا ليس مفتاح SnapKit صالحاً (خطأ في الكتابة أو مفتاح معدّل أو مزيف)."},
+    {S_LIC_E83, L"The key's serial number does not belong to the seller's credit pack.", L"الرقم التسلسلي للمفتاح لا ينتمي إلى رصيد البائع."},
+    {S_LIC_E84, L"This key has expired. Ask your seller for a new key.", L"انتهت صلاحية هذا المفتاح. اطلب مفتاحاً جديداً من البائع."},
+    {S_LIC_E85, L"This key was made for a different PC. Send the request code of THIS PC to your seller.", L"هذا المفتاح مخصص لجهاز آخر. أرسل رمز الطلب الخاص بهذا الجهاز إلى البائع."},
+    {S_LIC_E86, L"The trial snapshot limit is reached. Activate SnapKit to take more snapshots.", L"تم بلوغ حد اللقطات التجريبية. فعّل SnapKit لالتقاط المزيد من اللقطات."},
+    {S_LIC_T_TRIAL, L"Trial: %d days left", L"تجريبي: متبقٍ %d يوم"},
+    {S_LIC_T_ENDED, L"Trial ended - activate", L"انتهت الفترة التجريبية - فعّل"},
+    {S_LIC_T_ACT, L"Activated", L"مُفعّل"},
+    {S_LIC_OPEN, L"Open the Activate SnapKit screen now?", L"هل تريد فتح شاشة تفعيل SnapKit الآن؟"},
+    {S_LIC_SAFE, L"Nothing is deleted: activating unlocks your existing snapshots.", L"لا يُحذف أي شيء: التفعيل يفتح لقطاتك الموجودة."},
+    {S_LIC_DISK, L"Note: the Windows disk changed since activation (same motherboard) - the licence stays valid.", L"ملاحظة: تغيّر قرص ويندوز منذ التفعيل (نفس اللوحة الأم) - يبقى الترخيص صالحاً."},
+    {S_LIC_NEED_KEY, L"Paste the activation key first.", L"الصق مفتاح التفعيل أولاً."},
+    {S_LIC_REMOVE_CONFIRM, L"Remove the licence from this PC? Snapshots are not touched.", L"هل تريد إزالة الترخيص من هذا الجهاز؟ لن تُمس اللقطات."},
+    {S_LIC_COPIED, L"The request code was copied. Paste it into a message to your seller.", L"تم نسخ رمز الطلب. الصقه في رسالة إلى البائع."},
 };
 static int g_lang = 0;                       // 0 English, 1 Arabic
 static const wchar_t* T(Str id) {
@@ -504,9 +541,13 @@ static std::vector<std::wstring> splitTab(const std::wstring& s) {
 
 // ---------------------------------------------------------------- main window state
 enum { ID_LIST = 100, ID_LOG, ID_STATUS, ID_BTN0 = 200 };
-static const Str BUTTONS[] = { S_REFRESH, S_CREATE, S_VERIFY, S_RESTORE, S_BROWSE, S_DELETE, S_LABEL, S_LOCK, S_PASSWORD, S_STORES, S_SETTINGS, S_HEALTH, S_DIFF, S_AUDIT, S_PROTECT, S_DATASHIFT, S_CONSOLE, S_ABOUT, S_LANG };
+static const Str BUTTONS[] = { S_REFRESH, S_CREATE, S_VERIFY, S_RESTORE, S_BROWSE, S_DELETE, S_LABEL, S_LOCK, S_PASSWORD, S_STORES, S_SETTINGS, S_HEALTH, S_DIFF, S_AUDIT, S_PROTECT, S_DATASHIFT, S_CONSOLE, S_ACTIVATE, S_ABOUT, S_LANG };
 static const int NBUTTONS = sizeof(BUTTONS) / sizeof(BUTTONS[0]);
 static HWND g_main, g_list, g_log, g_status, g_btn[NBUTTONS];
+// 0.7 licence state shown in the title and the Activate screen ('license status --tsv')
+struct LicInfo { std::wstring state = L"", edition, serial, expiry, request, boardSrc; int daysLeft = 0, trialDays = 15, snaps = 0, snapsMax = 0; bool diskChanged = false; };
+static LicInfo g_lic;
+static void licRefresh();
 static HFONT g_font, g_mono;
 static bool g_busy = false, g_selftest = false;
 struct Row { std::wstring num, date, drive, label, path; unsigned long long size = 0; bool locked = false, enc = false, complete = true; std::wstring kind, parent; };
@@ -558,6 +599,7 @@ static void fillList() {
 }
 static void refresh() {
     if (g_selftest) return;
+    licRefresh();
     std::wstring out;
     int rc = runEngine(L"list --tsv", out);
     g_rows.clear();
@@ -580,6 +622,55 @@ static int selectedRow() {
     LVITEMW it{}; it.mask = LVIF_PARAM; it.iItem = i;
     SendMessageW(g_list, LVM_GETITEMW, 0, (LPARAM)&it);
     return (int)it.lParam;
+}
+
+// ---------------------------------------------------------------- 0.7 licence text
+static LicInfo licParse(const std::wstring& tsv) {
+    LicInfo li;
+    for (auto& l : splitLines(tsv)) {
+        auto f = splitTab(l); if (f.size() < 12) continue;
+        li.state = f[0]; li.daysLeft = _wtoi(f[1].c_str()); li.trialDays = _wtoi(f[2].c_str()); li.snaps = _wtoi(f[3].c_str()); li.snapsMax = _wtoi(f[4].c_str());
+        li.edition = f[5]; li.serial = f[6]; li.expiry = f[8]; li.request = f[9]; li.boardSrc = f[10]; li.diskChanged = f[11] == L"1";
+        break;
+    }
+    return li;
+}
+static std::wstring licStatusText(const LicInfo& li) {
+    std::wstring t;
+    if (li.state == L"licensed") { t = F(S_LIC_ST_LICENSED, li.edition.c_str(), li.serial.c_str(), li.expiry == L"never" ? (g_lang ? L"دائم" : L"no end date") : li.expiry.c_str()); if (li.diskChanged) t += std::wstring(L"\n") + T(S_LIC_DISK); }
+    else if (li.state == L"trial") { t = F(S_LIC_ST_TRIAL, li.daysLeft, li.trialDays); if (li.snapsMax > 0) t += L"\n" + F(S_LIC_ST_SNAPS, li.snaps >= li.snapsMax ? 0 : li.snapsMax - li.snaps, li.snapsMax); }
+    else if (li.state == L"ended") t = T(S_LIC_ST_ENDED);
+    else if (li.state == L"clock") t = T(S_LIC_ST_CLOCK);
+    else if (li.state == L"pcchanged") t = T(S_LIC_ST_PC);
+    else if (li.state == L"changed") t = T(S_LIC_ST_CHANGED);
+    return t;
+}
+static std::wstring titleText() {
+    std::wstring t = T(S_TITLE);
+    if (g_lic.state == L"trial") t += L"  -  " + F(S_LIC_T_TRIAL, g_lic.daysLeft);
+    else if (g_lic.state == L"licensed") t += std::wstring(L"  -  ") + T(S_LIC_T_ACT);
+    else if (!g_lic.state.empty()) t += std::wstring(L"  -  ") + T(S_LIC_T_ENDED);
+    return t;
+}
+// engine exit codes 80-87 (licence / trial) -> plain words; empty for any other code
+static std::wstring licCodeText(int rc) {
+    switch (rc) {
+    case 80: return std::wstring(T(S_LIC_ST_ENDED));
+    case 81: return T(S_LIC_ST_CLOCK);
+    case 82: return T(S_LIC_E82);
+    case 83: return T(S_LIC_E83);
+    case 84: return T(S_LIC_E84);
+    case 85: return T(S_LIC_E85);
+    case 86: return T(S_LIC_E86);
+    case 87: return T(S_LIC_ST_CHANGED);
+    }
+    return L"";
+}
+static void licRefresh() {
+    if (g_selftest) return;
+    std::wstring o; runEngine(L"license status --tsv", o);
+    g_lic = licParse(o);
+    if (g_main) SetWindowTextW(g_main, titleText().c_str());
 }
 
 // ---------------------------------------------------------------- layout + live language switch
@@ -625,7 +716,7 @@ static void buildControls() {
     layout();
     setStatus(g_busy ? T(S_WORKING) : T(S_READY));
     SendMessageW(g_status, SB_SETTEXTW, 1, (LPARAM)T(S_FOOTER));
-    SetWindowTextW(g_main, T(S_TITLE));
+    SetWindowTextW(g_main, titleText().c_str());
     for (int i = 0; i < NBUTTONS; ++i) EnableWindow(g_btn[i], !g_busy || BUTTONS[i] == S_LANG || BUTTONS[i] == S_ABOUT);
 }
 static void setLanguage(int lang) {
@@ -1755,6 +1846,70 @@ static void actBrowse() {
 }
 
 // ---------------------------------------------------------------- main window
+// ---- 0.7: Activate SnapKit screen (trial days left, request code, key box, status, credit)
+struct LicUi { HWND d = nullptr, status = nullptr, req = nullptr, key = nullptr, credit = nullptr; LicInfo li; };
+static HWND buildLicenseDialog(DlgState& st, LicUi& ui) {
+    int W = 620, H = 470, y = 12;
+    ui.d = newDialog(g_main, T(S_LIC_TITLE), W, H, &st);
+    ui.status = addCtl(ui.d, L"STATIC", L"", 0, 12, y, W - 24, 58, 420); y += 64;
+    addCtl(ui.d, L"STATIC", T(S_LIC_INFO), 0, 12, y, W - 24, 52, -1); y += 56;
+    addCtl(ui.d, L"STATIC", T(S_LIC_REQ), 0, 12, y + 4, W - 24, 20, -1); y += 26;
+    ui.req = addCtl(ui.d, L"EDIT", L"", ES_READONLY | ES_AUTOHSCROLL | WS_TABSTOP, 12, y, W - 172, 26, 421, WS_EX_CLIENTEDGE);
+    SendMessageW(ui.req, WM_SETFONT, (WPARAM)g_mono, TRUE);
+    addCtl(ui.d, L"BUTTON", T(S_LIC_COPY), WS_TABSTOP, W - 152, y - 1, 140, 28, 422); y += 38;
+    addCtl(ui.d, L"STATIC", T(S_LIC_KEY), 0, 12, y, W - 24, 20, -1); y += 22;
+    ui.key = addCtl(ui.d, L"EDIT", L"", ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL | WS_TABSTOP, 12, y, W - 24, 100, 423, WS_EX_CLIENTEDGE);
+    SendMessageW(ui.key, WM_SETFONT, (WPARAM)g_mono, TRUE);
+    st.edits.push_back(ui.key); y += 108;
+    addCtl(ui.d, L"STATIC", T(S_LIC_SAFE), 0, 12, y, W - 24, 20, -1);
+    ui.credit = addCtl(ui.d, L"STATIC", T(S_FOOTER), 0, 12, H - 74, W - 24, 20, -1);
+    addCtl(ui.d, L"BUTTON", T(S_LIC_ACT_BTN), WS_TABSTOP | BS_DEFPUSHBUTTON, 12, H - 46, 180, 32, 424);
+    addCtl(ui.d, L"BUTTON", T(S_LIC_REMOVE), WS_TABSTOP, 200, H - 46, 180, 32, 425);
+    addCtl(ui.d, L"BUTTON", T(S_CLOSE), WS_TABSTOP, W - 152, H - 46, 140, 32, IDCANCEL);
+    return ui.d;
+}
+static void showLicense(LicUi& ui, const LicInfo& li) {
+    ui.li = li;
+    SetWindowTextW(ui.status, licStatusText(li).c_str());
+    SetWindowTextW(ui.req, li.request.c_str());
+    EnableWindow(GetDlgItem(ui.d, 425), li.state == L"licensed");
+}
+static void loadLicense(LicUi& ui) { std::wstring o; runEngine(L"license status --tsv", o); g_lic = licParse(o); showLicense(ui, g_lic); }
+static void actLicense() {
+    DlgState st; LicUi ui;
+    buildLicenseDialog(st, ui);
+    loadLicense(ui);
+    st.onCommand = [&](HWND h, int id) {
+        if (id == IDCANCEL) return true;
+        std::wstring o; int rc = 0;
+        if (id == 422) {
+            if (OpenClipboard(h)) {
+                EmptyClipboard(); size_t n = (ui.li.request.size() + 1) * sizeof(wchar_t);
+                HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, n);
+                if (g) { memcpy(GlobalLock(g), ui.li.request.c_str(), n); GlobalUnlock(g); SetClipboardData(CF_UNICODETEXT, g); }
+                CloseClipboard();
+            }
+            msg(h, T(S_LIC_COPIED), MB_ICONINFORMATION); return false;
+        }
+        if (id == 424) {
+            std::wstring key = st.values.empty() ? L"" : st.values[0], k;
+            for (wchar_t c : key) if (c > L' ') k += c;
+            if (k.empty()) { msg(h, T(S_LIC_NEED_KEY), MB_ICONINFORMATION); return false; }
+            HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT)); rc = runEngine(L"license activate " + quoteArg(k), o); SetCursor(old);
+            appendLog(o);
+            if (rc == 0) { msg(h, T(S_LIC_OK), MB_ICONINFORMATION); SetWindowTextW(ui.key, L""); }
+            else { std::wstring why = licCodeText(rc); msg(h, std::wstring(T(S_LIC_BAD)) + L"\n\n" + (why.empty() ? o : why), MB_ICONERROR); }
+        } else if (id == 425) {
+            if (msg(h, T(S_LIC_REMOVE_CONFIRM), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return false;
+            rc = runEngine(L"license remove", o); appendLog(o);
+        } else return false;
+        loadLicense(ui);
+        SetWindowTextW(g_main, titleText().c_str());
+        return false;
+    };
+    runModal(g_main, ui.d, st);
+    SetWindowTextW(g_main, titleText().c_str());
+}
 static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_SIZE: layout(); return 0;
@@ -1779,6 +1934,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             case S_PROTECT: actProtect(); break;
             case S_DATASHIFT: actDatashift(); break;
             case S_CONSOLE: actConsole(); break;
+            case S_ACTIVATE: actLicense(); break;
             case S_ABOUT: actAbout(); break;
             case S_LANG: setLanguage(g_lang ? 0 : 1); break;
             default: break;
@@ -1798,6 +1954,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         refresh();
         setStatus((int)w == 0 ? T(S_DONE) : F(S_FAILED, (int)w));
         if ((int)w == 0 && g_jobArgs.compare(0, 14, L"cloud download") == 0 && !g_selftest) msg(h, T(S_CL_DL_DONE), MB_ICONINFORMATION);
+        if (!g_selftest && !licCodeText((int)w).empty() && msg(h, licCodeText((int)w) + L"\n\n" + T(S_LIC_OPEN), MB_YESNO | MB_ICONWARNING) == IDYES) actLicense();
         return 0;
     case WM_APP_START: refresh(); return 0;
     case WM_CLOSE: DestroyWindow(h); return 0;
@@ -2052,6 +2209,46 @@ static int selftest(const std::wstring& logPath) {
     check(L"0.6: Data shift wizard command line",
           dsArgs({L" E: ", L"anis=anis2  old", L""}, true, false) == L"datashift \"E:\" --user \"anis=anis2\" --user \"old\"" &&
           dsArgs({L"3", L"", L"T:\\new"}, false, true) == L"datashift \"3\" --to \"T:\\new\" --no-appdata --replace-appdata");
+    for (int lang = 0; lang < 2; ++lang) {   // 0.7: Activate SnapKit screen
+        setLanguage(lang);
+        const wchar_t* L_ = lang ? L"Arabic" : L"English";
+        auto isRtl = [](HWND h) { return (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_LAYOUTRTL) != 0; };
+        HWND ab = btnOf(S_ACTIVATE);
+        DlgState st; LicUi ui; HWND d = buildLicenseDialog(st, ui);
+        LicInfo li = licParse(L"trial\t12\t15\t1\t2\t\t0\t0\t\tABCDE-FGHIJ-KLMNO-PQRST-UVWX\tSMBIOS system UUID + board serial\t0\r\n");
+        showLicense(ui, li);
+        bool ok = ab && text(ab) == T(S_ACTIVATE) && isRtl(ab) == (lang == 1) && d && text(d) == T(S_LIC_TITLE) && isRtl(d) == (lang == 1) &&
+                  GetDlgItem(d, 420) == ui.status && GetDlgItem(d, 421) == ui.req && GetDlgItem(d, 422) && GetDlgItem(d, 423) == ui.key && GetDlgItem(d, 424) && GetDlgItem(d, 425) &&
+                  text(GetDlgItem(d, 424)) == T(S_LIC_ACT_BTN) && text(ui.req) == L"ABCDE-FGHIJ-KLMNO-PQRST-UVWX" && isRtl(ui.key) == (lang == 1) &&
+                  text(ui.credit).find(CREDIT) != std::wstring::npos && text(ui.credit).find(EMAIL) != std::wstring::npos;
+        check((std::wstring(L"0.7: Activate SnapKit screen (status, request code + copy, key box, activate, remove, credit) - ") + L_).c_str(), ok);
+        check((std::wstring(L"0.7: trial text shows days left and snapshots left (x of 2) - ") + L_).c_str(),
+              text(ui.status) == F(S_LIC_ST_TRIAL, 12, 15) + L"\n" + F(S_LIC_ST_SNAPS, 1, 2) && !IsWindowEnabled(GetDlgItem(d, 425)));
+        showLicense(ui, licParse(L"ended\t0\t15\t0\t0\t\t0\t0\t\tABCDE\tx\t0\n"));
+        check((std::wstring(L"0.7: expiry text 'Trial ended - activate to restore or take snapshots' - ") + L_).c_str(), text(ui.status) == T(S_LIC_ST_ENDED) && licCodeText(80) == T(S_LIC_ST_ENDED));
+        showLicense(ui, licParse(L"licensed\t15\t15\t0\t0\tPro\t1001\t7\tnever\tABCDE\tx\t1\n"));
+        check((std::wstring(L"0.7: activated text (edition, serial) + disk-change note, Remove enabled - ") + L_).c_str(),
+              text(ui.status).find(L"1001") != std::wstring::npos && text(ui.status).find(T(S_LIC_DISK)) != std::wstring::npos && IsWindowEnabled(GetDlgItem(d, 425)));
+        showLicense(ui, licParse(L"pcchanged\t0\t15\t0\t0\t\t0\t0\t\tNEWCODE\tx\t0\n"));
+        check((std::wstring(L"0.7: motherboard changed -> new request code shown - ") + L_).c_str(), text(ui.status) == T(S_LIC_ST_PC) && text(ui.req) == L"NEWCODE");
+        DestroyWindow(d);
+    }
+    {
+        g_lic = licParse(L"trial\t9\t15\t0\t0\t\t0\t0\t\tX\tx\t0\n"); std::wstring t1 = titleText();
+        g_lic = licParse(L"ended\t0\t15\t0\t0\t\t0\t0\t\tX\tx\t0\n"); std::wstring t2 = titleText();
+        g_lic = LicInfo();
+        check(L"0.7: title shows trial days left / trial ended (credit kept)", t1.find(F(S_LIC_T_TRIAL, 9)) != std::wstring::npos && t2.find(T(S_LIC_T_ENDED)) != std::wstring::npos &&
+              t1.find(CREDIT) != std::wstring::npos);
+        check(L"0.7: engine licence exit codes 80-87 have plain words EN + AR", !licCodeText(82).empty() && !licCodeText(85).empty() && !licCodeText(87).empty() && licCodeText(1).empty() &&
+              *STRINGS[S_LIC_ST_ENDED].ar && *STRINGS[S_LIC_E85].ar);
+        wchar_t want[32] = {0};
+        if (GetEnvironmentVariableW(L"SK_SELFTEST_LICENSE", want, 32)) {   // run by t07_license: the screen loads the real engine's state
+            DlgState st; LicUi ui; HWND d = buildLicenseDialog(st, ui); loadLicense(ui);
+            wchar_t b[160]; swprintf(b, 160, L"0.7: Activate screen loads state '%ls' + request code from the engine", want);
+            check(b, ui.li.state == want && ui.li.request.size() >= 24 && text(ui.status) == licStatusText(ui.li) && !text(ui.status).empty());
+            DestroyWindow(d);
+        }
+    }
     setLanguage(0);
     check(L"0.5b: About names zstd licence", std::wstring(STRINGS[S_ABOUT_TEXT].en).find(L"zstd") != std::wstring::npos && std::wstring(STRINGS[S_ABOUT_TEXT].ar).find(L"zstd") != std::wstring::npos);
     wchar_t buf[64]; swprintf(buf, 64, L"%d failure(s)", fails); put(buf);

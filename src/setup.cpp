@@ -82,7 +82,7 @@ static bool loadConfig(const wstring& path, wstring& err) {
         int m = MultiByteToWideChar(CP_UTF8, 0, raw.data() + off, (int)(raw.size() - off), nullptr, 0);
         text.assign(m, 0); MultiByteToWideChar(CP_UTF8, 0, raw.data() + off, (int)(raw.size() - off), &text[0], m);
     }
-    static const wchar_t* known[] = { L"protect", L"store", L"storegb", L"dailytime" };
+    static const wchar_t* known[] = { L"protect", L"store", L"storegb", L"dailytime", L"licensekey" };
     size_t pos = 0; int lineNo = 0;
     while (pos <= text.size()) {
         size_t e = text.find(L'\n', pos); if (e == wstring::npos) e = text.size();
@@ -92,7 +92,7 @@ static bool loadConfig(const wstring& path, wstring& err) {
         if (eq == wstring::npos) { err = L"line " + std::to_wstring(lineNo) + L" is not key=value: " + line; return false; }
         wstring k = lowerW(trimW(line.substr(0, eq))), v = trimW(line.substr(eq + 1));
         bool ok = false; for (auto kk : known) if (k == kk) ok = true;
-        if (!ok) { err = L"unknown setting on line " + std::to_wstring(lineNo) + L": " + k + L" (known: Protect, Store, StoreGB, DailyTime)"; return false; }
+        if (!ok) { err = L"unknown setting on line " + std::to_wstring(lineNo) + L": " + k + L" (known: Protect, Store, StoreGB, DailyTime, LicenseKey)"; return false; }
         g_cfg[k] = v;
         if (e == text.size()) break;
     }
@@ -117,7 +117,9 @@ static const char* kDeployTemplate =
     "; GB for the hidden store partition: auto (the suggested size) or a number\r\n"
     "StoreGB=auto\r\n"
     "; daily automatic snapshot time HH:MM (24-hour), or none\r\n"
-    "DailyTime=20:00\r\n";
+    "DailyTime=20:00\r\n"
+    "; 0.7: activation key for THIS PC (keys are bound to one PC's motherboard); empty = 15-day trial\r\n"
+    "LicenseKey=\r\n";
 
 static wstring ask(const wchar_t* prompt, const wchar_t* def, const wchar_t* key = nullptr) {
     if (g_silent) {
@@ -526,6 +528,15 @@ int wmain(int argc, wchar_t** argv) {
     skdir += L"\\SnapKit";
     if (_wcsicmp(daily.c_str(), L"N") != 0) run(pf + skdir + L"\\schedule-daily.cmd\" " + daily + L"\"");
     run(pf + skdir + L"\\trust-cert.cmd\"\"", nullptr, false);
+    // 0.7: optional activation (the 15-day trial already started in install.cmd; it never restarts on a reinstall)
+    {
+        wstring key = g_silent ? (g_cfg.count(L"licensekey") ? g_cfg[L"licensekey"] : L"")
+                               : ask(L"Activation key (paste it, or press Enter to use the 15-day trial; later: SnapKit -> Activate SnapKit)", L"");
+        if (!trimW(key).empty()) {
+            DWORD lrc = run(L"\"" + skdir + (g_os64 ? L"\\snapkit64.exe" : L"\\snapkit32.exe") + L"\" license activate \"" + trimW(key) + L"\"");
+            if (lrc) wprintf(L"  ! The activation key was not accepted (code %lu). SnapKit runs as a 15-day trial; activate later in SnapKit.\n", lrc);
+        } else wprintf(L"  15-day trial. Activate any time: open SnapKit and press \"Activate SnapKit\".\n");
+    }
 
     // clean temp files (keep nothing big behind)
     for (auto& f : files) DeleteFileW((work + L"\\" + f.name).c_str());

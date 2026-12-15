@@ -53,7 +53,7 @@ enum S {
     T_F_DOWNLOADS, T_F_VIDEOS, T_F_MUSIC, T_F_ALL, T_FREE, T_PROG_COPY, T_DONE_COPY, T_CHOOSE_BOTH,
     T_HW_TITLE, T_HW_TEXT, T_HW_NONE, T_HW_DRV, T_HW_CHECK, T_HW_FIX, T_PROG_HW, T_DONE_HW,
     T_RS_TITLE, T_RS_TEXT, T_RS_SNAP, T_RS_DISK, T_RS_TYPE, T_RS_START, T_RS_TYPE_ERR, T_PROG_RS, T_DONE_RS, T_NO_DISKS,
-    T_DISK_EMPTY, T_DISK_DATA, T_SELECT_ONE, T_LOCKED, T_NO_ARABIC, T_MONTHS, T_COUNT_
+    T_DISK_EMPTY, T_DISK_DATA, T_SELECT_ONE, T_LOCKED, T_NO_ARABIC, T_MONTHS, T_FAIL_LIC, T_COUNT_
 };
 struct Row { S id; const wchar_t* en; const wchar_t* ar; };
 static const Row STR[] = {
@@ -157,6 +157,8 @@ static const Row STR[] = {
     {T_NO_ARABIC, L"Arabic letters are not available on this screen (font missing).", L"Arabic letters are not available on this screen (font missing)."},
     {T_MONTHS, L"January|February|March|April|May|June|July|August|September|October|November|December",
                L"يناير|فبراير|مارس|أبريل|مايو|يونيو|يوليو|أغسطس|سبتمبر|أكتوبر|نوفمبر|ديسمبر"},
+    {T_FAIL_LIC, L"Trial ended - activate to restore or take snapshots. Start Windows, open SnapKit and press Activate. Your snapshots are safe and kept.",
+                 L"انتهت الفترة التجريبية - فعّل البرنامج للاستعادة أو لالتقاط اللقطات. شغّل ويندوز وافتح SnapKit واضغط تفعيل. لقطاتك آمنة ومحفوظة."},
 };
 static int g_lang = 0;
 static const wchar_t* T(S id) { for (auto& r : STR) if (r.id == id) return g_lang ? r.ar : r.en; return L"?"; }
@@ -601,7 +603,7 @@ static void layoutDone() {
     focus(item(restart ? ID_RESTART : ID_BACK));
 }
 static void layoutFail() {
-    frame(T(T_FAIL_TITLE), g_lastCode == 20 ? T(T_FAIL_PW) : F(T_FAIL_TEXT, g_lastCode));
+    frame(T(T_FAIL_TITLE), g_lastCode == 20 ? T(T_FAIL_PW) : (g_lastCode >= 80 && g_lastCode <= 87) ? T(T_FAIL_LIC) : F(T_FAIL_TEXT, g_lastCode));   // 0.7: licence / trial stop
     int m = Sx(28), top = listTop(true);
     HWND e = ctl(L"EDIT", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_BORDER, m, top, g_cw - 2 * m, navY() - Sx(14) - top, ID_DETAILS, g_fSmall);
     std::wstring t; for (auto& l : splitLines(g_details)) t += l + L"\r\n";

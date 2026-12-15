@@ -4,12 +4,15 @@
 # (On Windows the same g++ lines work in free MSYS2 / mingw-w64.)
 # Output goes to out/ (git-ignored). CI builds from source and throws the binaries away; nothing is signed here.
 #   SK_RESET_PUBKEY=<128 hex chars>  build with the REAL password-reset public key (default: TEST key, see tests/keys)
+#   SK_LICENSE_PUBKEY=<128 hex chars> build with the REAL licence MASTER public key (default: TEST key = test-only switches on)
 set -e
 cd "$(dirname "$0")"
 OUT=${OUT:-out}; mkdir -p "$OUT"
 CXXFLAGS="-std=c++17 -O2 -municode -static -s -Wall -D_WIN32_WINNT=0x0601"
 KEYDEF=""
 [ -n "$SK_RESET_PUBKEY" ] && KEYDEF="-DSK_RESET_PUBKEY_HEX=\"$SK_RESET_PUBKEY\""
+[ -n "$SK_LICENSE_PUBKEY" ] && KEYDEF="$KEYDEF -DSK_LIC_MASTER_PUBKEY_HEX=\"$SK_LICENSE_PUBKEY\""
+[ -z "$SK_LICENSE_PUBKEY" ] && echo "NOTE: TEST licence master key (CI build) - never ship this build"
 # zstd 1.5.7 (BSD, vendored unchanged in third_party/zstd): built per arch, single-threaded, no assembler (Win7 + mingw)
 ZSRC="third_party/zstd/lib/common/*.c third_party/zstd/lib/compress/*.c third_party/zstd/lib/decompress/*.c"
 for t in x86_64:64 i686:32; do
@@ -27,9 +30,13 @@ for t in x86_64:64 i686:32; do
   # boot restore screen (WinPE / WinRE): kernel32 + user32 + gdi32 only, no common controls / .NET
   $a-w64-mingw32-g++ $CXXFLAGS -mwindows src/bootgui.cpp boot_res$b.o -o "$OUT/skboot$b.exe"
   rm -f sk_res$b.o gui_res$b.o boot_res$b.o libzstd$b.a
+  # 0.7 anti-tamper: stamp the engine's own SHA-256 (checked at run time; sign AFTER this step)
+  python3 tools/stamp_selfhash.py "$OUT/snapkit$b.exe"
 done
 # vendor-only reset signing tool (never shipped to customers)
 x86_64-w64-mingw32-g++ $CXXFLAGS tools/skreset/skreset.cpp src/sk_crypto.cpp -o "$OUT/skreset.exe" -lbcrypt -lcrypt32
+# vendor / distributor licence tool (credit packs + activation keys; never shipped to customers, not in setup)
+x86_64-w64-mingw32-g++ $CXXFLAGS tools/sklicense/sklicense.cpp src/sk_crypto.cpp -o "$OUT/sklicense.exe" -lbcrypt -lcrypt32
 # One-file installer (32-bit, runs on 32 and 64-bit Windows); embeds the engines, the 32-bit GUI, the boot screens and the scripts
 (cd src && i686-w64-mingw32-windres setup.rc -O coff -o ../setup_res.o)
 i686-w64-mingw32-g++ $CXXFLAGS src/setup.cpp setup_res.o -o "$OUT/SnapKitSetup.exe" -ladvapi32

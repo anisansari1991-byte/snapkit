@@ -1,6 +1,26 @@
 # SnapKit 0.5b
 Developed by Anis Ansari - anis.ansari1991@gmail.com
 
+## New in 0.7: activation keys + 15-day trial
+
+- **Trial:** 15 full days from install. Then everything that uses snapshots stops (new snapshots, restore, restore deleted
+  files, all extra features) until a key is activated. Nothing is ever deleted or changed: activating a key unlocks the
+  existing snapshots again - also when the snapshot disk is moved to another PC that gets its own key.
+  Uninstalling and installing again never restarts the 15 days (the trial record is kept in several places outside the
+  program folder, sealed to this PC's motherboard). Setting the PC clock back stops SnapKit until the date is right.
+- **Activate:** SnapKit window -> **Activate...** (English + Arabic): shows days left, this PC's **request code** (copy button)
+  and a box for the key. Or setup asks for the key at the end; or `snapkit license request` / `snapkit license activate <key>`.
+- **Keys are bound to the motherboard** (SMBIOS system UUID + board serial; boards with blank "To be filled by O.E.M."
+  serials use the board model + CPU id). The Windows disk is also recorded, but a new disk / SSD clone keeps the licence.
+  A new motherboard needs a new key (the Activate screen shows the new request code).
+- Keys are offline and signed (ECDSA P-256): Anis's master key signs a distributor's credit pack (distributor id, quota,
+  serial range, distributor device), the distributor's pack key signs each customer key. SnapKit checks
+  master -> pack -> key, the serial range and the optional expiry date. Only the master PUBLIC key is inside SnapKit.
+- CLI: `snapkit license status [--tsv] | activate <key|file> | request | remove | machine`. Exit codes: 80 trial ended,
+  81 clock set back, 82 invalid / changed key, 83 serial outside the pack, 84 key expired, 85 key for another PC
+  (motherboard), 86 trial snapshot limit (switch, off by default), 87 SnapKit program file changed (reinstall).
+- Mass deploy: `LicenseKey=` in snapkit-deploy.ini (one key per PC, since keys are PC-bound).
+
 ## New in 0.6: simple restore screen at boot (picture screen instead of the text menu)
 "SnapKit Restore" (boot menu entry, Rescue USB, boot hotkey, boot-fail rescue) now opens a simple screen with big buttons,
 made for people who are not technical:
