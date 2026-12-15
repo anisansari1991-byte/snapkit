@@ -70,6 +70,7 @@
 #define SKF_TELEGRAM 1   // Telegram alerts + PIN commands (own bot token, DPAPI)
 #define SKF_REPORT   1   // one-page health report PDF (EN + AR), written from scratch
 #define SKF_CLONE    1   // 0.6: disk clone HDD -> SSD (VSS, used blocks only, grow/shrink, new ids, bcdboot)
+#define SKF_HWFIX    1   // 0.6: restore to different hardware (boot-start storage drivers, DISM drivers, MountedDevices, bcdboot)
 
 static const char*    SK_MAGIC   = "SNAPKIT1";
 static const uint32_t SK_VERSION = 1;          // plain image (0.4)
@@ -242,6 +243,8 @@ struct Options {
     int menuSeconds = -1;          // 0.5c: --menu N (boot-key)
     bool preview = false;          // 0.5c: --preview (restore-deleted)
     std::wstring changedTo;        // 0.5c: --changed-to <folder> (restore-deleted)
+    std::wstring drivers;          // 0.6: --drivers <folder> (hwfix: DISM /Add-Driver)
+    bool clearMounts = false, undo = false;   // 0.6: --clear-mounts, --undo (hwfix)
     int threads = -1;
 };
 static Options g_opt;
@@ -5292,6 +5295,504 @@ static int cmdClone(int src, int dst, bool yes) {
     pr(L"%ls in %lu s. %ls\n", rc ? L"Clone finished with a boot problem" : L"Clone finished", (GetTickCount() - t0) / 1000, SK_CREDIT);
     return rc;
 }
+// ---------------------------------------------------------------- 0.6 feature 3: restore to different hardware, no driver
+// snapkit hwfix <X:|auto|list> [--drivers <folder>] [--dryrun] [--yes] [--clear-mounts] [--undo]
+// Makes a restored (offline) Windows start on a PC with other hardware:
+//  - boot-critical inbox storage drivers that this Windows has (AHCI, NVMe, Intel RST, IDE, SAS/RAID, USB storage) get Start=0
+//    in every control set of the offline SYSTEM hive; a StartOverride key (Windows 8+) that would switch them off is removed
+//  - optional: DISM /Add-Driver /Recurse from a driver folder the user gives (e.g. NVMe / USB 3 / RAID driver for Windows 7)
+//  - MountedDevices: the Windows drive letter is pointed at the partition Windows now lives on (other stale entries kept,
+//    --clear-mounts removes them so Windows gives the other letters again at first start)
+//  - boot files rebuilt with bcdboot (GPT -> UEFI on the EFI partition, MBR -> BIOS on the active partition); old BCD kept as backup
+//  - the SYSTEM hive (+ logs) is backed up first (SYSTEM.snapkit-hwfix.bak); --undo puts it (and the old BCD) back
+// The dry run reads the hive files with SnapKit's own read-only hive reader: nothing on the drive is opened for writing.
+// A restore never changes the Windows version or 32/64-bit; an OEM licence may not move to the new PC.
+// exit: 0 ok, 1 cancelled / usage, 40 no offline Windows there, 41 that is the running Windows, 42 SYSTEM hive cannot be loaded or changed,
+//       43 driver folder missing or without .inf, 44 DISM add-driver failed, 45 boot files could not be rebuilt,
+//       47 several offline Windows found (name one), 48 --undo: no hwfix backup
+struct HwDrv { const wchar_t* name; const wchar_t* what; };
+static const HwDrv HW_DRIVERS[] = {
+    {L"storahci", L"AHCI SATA (Windows 8+)"},      {L"msahci", L"AHCI SATA (Windows 7)"},       {L"stornvme", L"NVMe SSD (Windows 8.1+)"},
+    {L"iaStorV", L"Intel RAID / RST"},              {L"iaStorAVC", L"Intel RST / VMD"},          {L"amdsata", L"AMD SATA"},
+    {L"amdxata", L"AMD SATA filter"},               {L"nvstor", L"NVIDIA SATA"},                 {L"nvraid", L"NVIDIA RAID"},
+    {L"pciide", L"standard IDE"},                   {L"intelide", L"Intel IDE"},                 {L"atapi", L"IDE / ATAPI"},
+    {L"LSI_SAS", L"LSI SAS"},                       {L"LSI_SAS2", L"LSI SAS2"},                  {L"LSI_SAS2i", L"LSI SAS2"},
+    {L"LSI_SAS3i", L"LSI SAS3"},                    {L"LSI_SCSI", L"LSI SCSI"},                  {L"megasas", L"MegaRAID SAS"},
+    {L"megasas2i", L"MegaRAID SAS2"},               {L"megasas35i", L"MegaRAID SAS3"},           {L"megasr", L"MegaRAID software RAID"},
+    {L"percsas2i", L"Dell PERC"},                   {L"percsas3i", L"Dell PERC"},                {L"HpSAMD", L"HP Smart Array"},
+    {L"arcsas", L"Adaptec SAS"},                    {L"SiSRaid2", L"SiS RAID"},                  {L"SiSRaid4", L"SiS RAID"},
+    {L"vsmraid", L"VIA RAID"},                      {L"storvsc", L"Hyper-V virtual disk"},       {L"usbstor", L"USB mass storage"},
+    {L"UASPStor", L"USB attached SCSI (UAS)"},
+};
+// ---- own read-only reader for registry hive files (regf), used for the plan / dry run and for the Windows version
+struct Regf {
+    HANDLE f = INVALID_HANDLE_VALUE, m = nullptr; const uint8_t* b = nullptr; uint64_t n = 0; bool dirty = false; uint32_t root = 0;
+    void close() { if (b) UnmapViewOfFile(b); if (m) CloseHandle(m); if (f != INVALID_HANDLE_VALUE) CloseHandle(f); b = nullptr; m = nullptr; f = INVALID_HANDLE_VALUE; n = 0; }
+    ~Regf() { close(); }
+    uint16_t u16(const uint8_t* p) const { uint16_t v; memcpy(&v, p, 2); return v; }
+    uint32_t u32(const uint8_t* p) const { uint32_t v; memcpy(&v, p, 4); return v; }
+    bool open(const std::wstring& path) {
+        f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (f == INVALID_HANDLE_VALUE) return false;
+        LARGE_INTEGER sz; if (!GetFileSizeEx(f, &sz) || sz.QuadPart < 8192) return false;
+        n = (uint64_t)sz.QuadPart;
+        if (!(m = CreateFileMappingW(f, nullptr, PAGE_READONLY, 0, 0, nullptr))) return false;
+        if (!(b = (const uint8_t*)MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0))) return false;
+        if (memcmp(b, "regf", 4)) return false;
+        dirty = u32(b + 4) != u32(b + 8); root = u32(b + 36);
+        return cellOk(root, "nk");
+    }
+    const uint8_t* cell(uint32_t off, uint32_t& len) const {
+        if (off == 0xFFFFFFFFu) return nullptr;
+        uint64_t p = 4096ull + off; if (p + 8 > n) return nullptr;
+        int32_t s; memcpy(&s, b + p, 4); uint32_t a = s < 0 ? (uint32_t)(-(int64_t)s) : (uint32_t)s;
+        if (a < 8 || p + a > n) return nullptr;
+        len = a - 4; return b + p + 4;
+    }
+    bool cellOk(uint32_t off, const char* sig) const { uint32_t l; const uint8_t* c = cell(off, l); return c && l >= 2 && c[0] == sig[0] && c[1] == sig[1]; }
+    static std::wstring nameOf(const uint8_t* p, uint32_t nl, bool ascii) {
+        std::wstring s;
+        if (ascii) for (uint32_t i = 0; i < nl; ++i) s += (wchar_t)p[i];
+        else for (uint32_t i = 0; i + 1 < nl; i += 2) s += (wchar_t)(p[i] | (p[i + 1] << 8));
+        return s;
+    }
+    std::wstring keyName(uint32_t off) const {
+        uint32_t l; const uint8_t* c = cell(off, l); if (!c || l < 76 || c[0] != 'n' || c[1] != 'k') return L"";
+        uint16_t nl = u16(c + 72); if (76u + nl > l) return L"";
+        return nameOf(c + 76, nl, (u16(c + 2) & 0x20) != 0);
+    }
+    void walk(uint32_t list, std::vector<std::pair<std::wstring, uint32_t>>& out, int depth) const {
+        uint32_t l; const uint8_t* c = cell(list, l); if (!c || l < 4 || depth > 2) return;
+        uint16_t cnt = u16(c + 2);
+        if ((c[0] == 'l' && (c[1] == 'f' || c[1] == 'h'))) { for (uint32_t i = 0; i < cnt && 4 + i * 8 + 4 <= l; ++i) { uint32_t o = u32(c + 4 + i * 8); out.push_back({keyName(o), o}); } }
+        else if (c[0] == 'l' && c[1] == 'i') { for (uint32_t i = 0; i < cnt && 4 + i * 4 + 4 <= l; ++i) { uint32_t o = u32(c + 4 + i * 4); out.push_back({keyName(o), o}); } }
+        else if (c[0] == 'r' && c[1] == 'i') { for (uint32_t i = 0; i < cnt && 4 + i * 4 + 4 <= l; ++i) walk(u32(c + 4 + i * 4), out, depth + 1); }
+    }
+    std::vector<std::pair<std::wstring, uint32_t>> subkeys(uint32_t nk) const {
+        std::vector<std::pair<std::wstring, uint32_t>> out; uint32_t l; const uint8_t* c = cell(nk, l);
+        if (c && l >= 76 && c[0] == 'n' && c[1] == 'k' && u32(c + 20)) walk(u32(c + 28), out, 0);
+        return out;
+    }
+    uint32_t key(const std::wstring& path) const {   // "A\B\C" below the root; 0xFFFFFFFF = missing
+        uint32_t cur = root; size_t st = 0;
+        while (st < path.size()) {
+            size_t e = path.find(L'\\', st); if (e == std::wstring::npos) e = path.size();
+            std::wstring part = path.substr(st, e - st); st = e + 1; if (part.empty()) continue;
+            uint32_t nx = 0xFFFFFFFFu;
+            for (auto& s : subkeys(cur)) if (_wcsicmp(s.first.c_str(), part.c_str()) == 0) { nx = s.second; break; }
+            if (nx == 0xFFFFFFFFu) return nx;
+            cur = nx;
+        }
+        return cur;
+    }
+    std::vector<std::pair<std::wstring, uint32_t>> values(uint32_t nk) const {
+        std::vector<std::pair<std::wstring, uint32_t>> out; uint32_t l, ll; const uint8_t* c = cell(nk, l);
+        if (!c || l < 76 || c[0] != 'n' || c[1] != 'k') return out;
+        uint32_t cnt = u32(c + 36); const uint8_t* vl = cnt ? cell(u32(c + 40), ll) : nullptr; if (!vl) return out;
+        for (uint32_t i = 0; i < cnt && i * 4 + 4 <= ll; ++i) {
+            uint32_t vo = u32(vl + i * 4), vlen; const uint8_t* v = cell(vo, vlen);
+            if (!v || vlen < 20 || v[0] != 'v' || v[1] != 'k') continue;
+            uint16_t nl = u16(v + 2); if (20u + nl > vlen) continue;
+            out.push_back({nameOf(v + 20, nl, (u16(v + 16) & 1) != 0), vo});
+        }
+        return out;
+    }
+    bool data(uint32_t vk, DWORD& type, std::vector<uint8_t>& d) const {
+        uint32_t l; const uint8_t* v = cell(vk, l); if (!v || l < 20) return false;
+        uint32_t ds = u32(v + 4), doff = u32(v + 8); type = u32(v + 12); d.clear();
+        if (ds & 0x80000000u) { ds &= 0x7FFFFFFFu; if (ds > 4) ds = 4; d.assign(v + 8, v + 8 + ds); return true; }
+        if (!ds) return true;
+        uint32_t dl; const uint8_t* dc = cell(doff, dl); if (!dc) return false;
+        if (ds > dl && dl >= 8 && dc[0] == 'd' && dc[1] == 'b') {      // big data: list of segments
+            uint16_t segs = u16(dc + 2); uint32_t sl; const uint8_t* lst = cell(u32(dc + 4), sl); if (!lst) return false;
+            for (uint32_t i = 0; i < segs && i * 4 + 4 <= sl && d.size() < ds; ++i) {
+                uint32_t gl; const uint8_t* g = cell(u32(lst + i * 4), gl); if (!g) return false;
+                uint32_t take = std::min<uint32_t>(gl, std::min<uint32_t>(16344u, ds - (uint32_t)d.size())); d.insert(d.end(), g, g + take);
+            }
+            return d.size() == ds;
+        }
+        if (ds > dl) return false;
+        d.assign(dc, dc + ds); return true;
+    }
+};
+// one interface for the offline hive file (read-only, own reader) and the loaded hive (Windows registry API)
+struct HwReg {
+    virtual ~HwReg() {}
+    virtual bool has(const std::wstring& path) = 0;
+    virtual bool raw(const std::wstring& path, const std::wstring& name, DWORD& type, std::vector<uint8_t>& d) = 0;
+    virtual std::vector<std::wstring> keys(const std::wstring& path) = 0;
+    virtual std::vector<std::wstring> vals(const std::wstring& path) = 0;
+    bool dword(const std::wstring& p, const std::wstring& n, DWORD& v) { DWORD t; std::vector<uint8_t> d; if (!raw(p, n, t, d) || d.size() < 4) return false; memcpy(&v, d.data(), 4); return true; }
+    std::wstring str(const std::wstring& p, const std::wstring& n) {
+        DWORD t; std::vector<uint8_t> d; if (!raw(p, n, t, d)) return L"";
+        std::wstring s((const wchar_t*)d.data(), d.size() / 2); while (!s.empty() && !s.back()) s.pop_back(); return s;
+    }
+};
+struct HwFileReg : HwReg {
+    Regf r;
+    bool has(const std::wstring& p) override { return r.key(p) != 0xFFFFFFFFu; }
+    bool raw(const std::wstring& p, const std::wstring& n, DWORD& t, std::vector<uint8_t>& d) override {
+        uint32_t k = r.key(p); if (k == 0xFFFFFFFFu) return false;
+        for (auto& v : r.values(k)) if (_wcsicmp(v.first.c_str(), n.c_str()) == 0) return r.data(v.second, t, d);
+        return false;
+    }
+    std::vector<std::wstring> keys(const std::wstring& p) override { std::vector<std::wstring> o; uint32_t k = r.key(p); if (k != 0xFFFFFFFFu) for (auto& s : r.subkeys(k)) o.push_back(s.first); return o; }
+    std::vector<std::wstring> vals(const std::wstring& p) override { std::vector<std::wstring> o; uint32_t k = r.key(p); if (k != 0xFFFFFFFFu) for (auto& s : r.values(k)) o.push_back(s.first); return o; }
+};
+struct HwApiReg : HwReg {
+    std::wstring base;   // e.g. SnapKitHwSys (under HKLM)
+    std::wstring full(const std::wstring& p) { return p.empty() ? base : base + L"\\" + p; }
+    bool has(const std::wstring& p) override { HKEY k; if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, full(p).c_str(), 0, KEY_READ | KEY_WOW64_64KEY, &k)) return false; RegCloseKey(k); return true; }
+    bool raw(const std::wstring& p, const std::wstring& n, DWORD& t, std::vector<uint8_t>& d) override {
+        HKEY k; if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, full(p).c_str(), 0, KEY_READ | KEY_WOW64_64KEY, &k)) return false;
+        DWORD sz = 0; LONG e = RegQueryValueExW(k, n.c_str(), nullptr, &t, nullptr, &sz);
+        if (e == ERROR_SUCCESS) { d.resize(sz); e = RegQueryValueExW(k, n.c_str(), nullptr, &t, d.data(), &sz); d.resize(sz); }
+        RegCloseKey(k); return e == ERROR_SUCCESS;
+    }
+    std::vector<std::wstring> keys(const std::wstring& p) override {
+        std::vector<std::wstring> o; HKEY k; if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, full(p).c_str(), 0, KEY_READ | KEY_WOW64_64KEY, &k)) return o;
+        wchar_t nm[256]; for (DWORD i = 0;; ++i) { DWORD l = 256; if (RegEnumKeyExW(k, i, nm, &l, nullptr, nullptr, nullptr, nullptr)) break; o.push_back(nm); }
+        RegCloseKey(k); return o;
+    }
+    std::vector<std::wstring> vals(const std::wstring& p) override {
+        std::vector<std::wstring> o; HKEY k; if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, full(p).c_str(), 0, KEY_READ | KEY_WOW64_64KEY, &k)) return o;
+        wchar_t nm[512]; for (DWORD i = 0;; ++i) { DWORD l = 512; if (RegEnumValueW(k, i, nm, &l, nullptr, nullptr, nullptr, nullptr)) break; o.push_back(nm); }
+        RegCloseKey(k); return o;
+    }
+};
+
+struct HwWin {
+    std::wstring root, product, build, csd, sysLetter = L"C:"; int buildNo = 0, bits = 0; bool versionKnown = false;
+    std::wstring name() const {
+        std::wstring p = product.empty() ? L"Windows (version unknown)" : product;
+        if (buildNo >= 22000 && p.find(L"Windows 10") != std::wstring::npos) p.replace(p.find(L"Windows 10"), 10, L"Windows 11");
+        if (!csd.empty()) p += L" " + csd;
+        if (buildNo) p += L" (build " + std::to_wstring(buildNo) + L")";
+        p += bits == 64 ? L" 64-bit" : bits == 32 ? L" 32-bit" : bits == 1 ? L" ARM64" : L"";
+        return p;
+    }
+};
+static std::wstring hwRootOf(const std::wstring& a) {   // "e", "E:", "E:\" -> "E:"
+    if (a.empty() || !iswalpha(a[0])) return L"";
+    if (a.size() == 1 || (a[1] == L':' && (a.size() == 2 || (a.size() == 3 && (a[2] == L'\\' || a[2] == L'/'))))) return normLetter(a);
+    return L"";
+}
+static bool hwIsRunning(const std::wstring& root) {
+    wchar_t w[MAX_PATH] = {0}; GetWindowsDirectoryW(w, MAX_PATH);
+    if (_wcsnicmp(w, root.c_str(), 2) == 0) return true;
+    wchar_t a[64], b[64]; std::wstring wr = std::wstring(w, 2) + L"\\", rr = root + L"\\";
+    return GetVolumeNameForVolumeMountPointW(wr.c_str(), a, 64) && GetVolumeNameForVolumeMountPointW(rr.c_str(), b, 64) && _wcsicmp(a, b) == 0;
+}
+static int hwPeMachine(const std::wstring& f) {
+    HANDLE h = CreateFileW(f.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    uint8_t hd[1024] = {0}; DWORD n = 0; ReadFile(h, hd, sizeof(hd), &n, nullptr); CloseHandle(h);
+    if (n < 64 || hd[0] != 'M' || hd[1] != 'Z') return 0;
+    uint32_t pe; memcpy(&pe, hd + 60, 4); if (pe + 6 > n || memcmp(hd + pe, "PE\0\0", 4)) return 0;
+    uint16_t m; memcpy(&m, hd + pe + 4, 2); return m;
+}
+static void hwVersion(HwWin& w) {
+    std::wstring win = w.root + L"\\Windows";
+    int m = hwPeMachine(win + L"\\System32\\ntoskrnl.exe");
+    w.bits = m == 0x8664 ? 64 : m == 0x14c ? 32 : m == 0xAA64 ? 1 : 0;
+    if (!w.bits) w.bits = fileExists(win + L"\\SysWOW64") ? 64 : 32;
+    HwFileReg sw;
+    if (!sw.r.open(win + L"\\System32\\config\\SOFTWARE")) return;
+    const std::wstring cv = L"Microsoft\\Windows NT\\CurrentVersion";
+    w.product = sw.str(cv, L"ProductName"); w.build = sw.str(cv, L"CurrentBuildNumber"); if (w.build.empty()) w.build = sw.str(cv, L"CurrentBuild");
+    w.csd = sw.str(cv, L"CSDVersion"); w.buildNo = _wtoi(w.build.c_str()); w.versionKnown = !w.product.empty();
+    std::wstring sr = sw.str(cv, L"SystemRoot");
+    if (sr.size() >= 2 && sr[1] == L':') w.sysLetter = normLetter(sr);
+}
+static std::vector<HwWin> hwFindOffline() {
+    std::vector<HwWin> out;
+    for (auto& v : enumVolumes()) {
+        if (v.letter.empty() || hwIsRunning(v.letter)) continue;
+        if (!fileExists(v.letter + L"\\Windows\\System32\\config\\SYSTEM")) continue;
+        HwWin w; w.root = v.letter; hwVersion(w); out.push_back(w);
+    }
+    return out;
+}
+// MountedDevices value for the partition of a volume: GPT "DMIO:ID:"+partition GUID, MBR disk signature + byte offset
+static bool hwMountData(const std::wstring& root, std::vector<uint8_t>& v, int& disk, bool& gpt, uint64_t& off) {
+    v.clear(); disk = diskNumberOf(root);
+    HANDLE h = CreateFileW(rawVolumePath(root).c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    PARTITION_INFORMATION_EX pi{}; DWORD br = 0;
+    bool ok = DeviceIoControl(h, IOCTL_DISK_GET_PARTITION_INFO_EX, nullptr, 0, &pi, sizeof(pi), &br, nullptr) != 0;
+    CloseHandle(h);
+    if (!ok || disk < 0) return false;
+    off = (uint64_t)pi.StartingOffset.QuadPart;
+    if (pi.PartitionStyle == PARTITION_STYLE_GPT) {
+        gpt = true; const char* m = "DMIO:ID:"; v.assign(m, m + 8); v.insert(v.end(), (uint8_t*)&pi.Gpt.PartitionId, (uint8_t*)&pi.Gpt.PartitionId + 16); return true;
+    }
+    if (pi.PartitionStyle != PARTITION_STYLE_MBR) return false;
+    gpt = false; HANDLE hd; if (!clDiskOpen(disk, false, hd)) return false;
+    std::vector<uint8_t> lay = clLayout(hd); CloseHandle(hd);
+    if (lay.empty()) return false;
+    DWORD sig = ((DRIVE_LAYOUT_INFORMATION_EX*)lay.data())->Mbr.Signature;
+    v.resize(12); memcpy(v.data(), &sig, 4); memcpy(v.data() + 4, &off, 8); return true;
+}
+// EFI system partition (GPT) or active partition (MBR) on the disk; volume guid path or ""
+static std::wstring hwSystemVolume(int disk, bool gpt) {
+    HANDLE hd; if (!clDiskOpen(disk, false, hd)) return L"";
+    std::vector<uint8_t> lay = clLayout(hd); CloseHandle(hd);
+    if (lay.empty()) return L"";
+    auto* L = (DRIVE_LAYOUT_INFORMATION_EX*)lay.data();
+    for (DWORD i = 0; i < L->PartitionCount; ++i) {
+        auto& e = L->PartitionEntry[i]; if (e.PartitionLength.QuadPart <= 0) continue;
+        bool hit = gpt ? (L->PartitionStyle == PARTITION_STYLE_GPT && IsEqualGUID(e.Gpt.PartitionType, CL_ESP))
+                       : (L->PartitionStyle == PARTITION_STYLE_MBR && e.Mbr.BootIndicator);
+        if (hit) return clVolumeAt(disk, (uint64_t)e.StartingOffset.QuadPart);
+    }
+    return L"";
+}
+static std::wstring hwHex(const std::vector<uint8_t>& v) {
+    bool text = v.size() > 8 && !memcmp(v.data(), "DMIO:ID:", 8);
+    if (text && v.size() == 24) { GUID g; memcpy(&g, v.data() + 8, 16); return L"DMIO:ID:" + guidText(g); }
+    std::wstring s; wchar_t t[4]; for (auto c : v) { swprintf(t, 4, L"%02X", c); s += t; } return s.empty() ? L"(none)" : s;
+}
+static std::wstring hwFileOfService(HwReg& r, const std::wstring& key, const wchar_t* svc) {
+    std::wstring ip = r.str(key, L"ImagePath"), f = std::wstring(svc) + L".sys";
+    if (!ip.empty()) { size_t p = ip.find_last_of(L"\\/"); f = p == std::wstring::npos ? ip : ip.substr(p + 1); }
+    return f;
+}
+static int hwCountInf(const std::wstring& dir, std::vector<std::wstring>& names, int depth = 0) {
+    int n = 0; WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    do {
+        std::wstring nm = fd.cFileName; if (nm == L"." || nm == L"..") continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) { if (depth < 8) n += hwCountInf(dir + L"\\" + nm, names, depth + 1); }
+        else if (nm.size() > 4 && _wcsicmp(nm.c_str() + nm.size() - 4, L".inf") == 0) { ++n; if (names.size() < 8) names.push_back(nm); }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h); return n;
+}
+static bool hwCopyIf(const std::wstring& a, const std::wstring& b) { if (!fileExists(a)) return false; SetFileAttributesW(b.c_str(), FILE_ATTRIBUTE_NORMAL); return CopyFileW(a.c_str(), b.c_str(), FALSE) != 0; }
+
+static int cmdHwfix(const std::wstring& arg, bool yes) {
+    bool dry = g_opt.dryRun;
+    pr(L"SnapKit - fix Windows for new hardware%ls - %ls\n", dry ? L" (DRY RUN - nothing is written)" : L"", SK_CREDIT);
+    if (arg == L"list") {
+        auto all = hwFindOffline();
+        if (all.empty()) { pr(L"No offline Windows found (the running Windows is never listed).\n"); return 40; }
+        for (auto& w : all) pr(L"  %ls  %ls\n", w.root.c_str(), w.name().c_str());
+        return 0;
+    }
+    HwWin w;
+    if (_wcsicmp(arg.c_str(), L"auto") == 0) {
+        auto all = hwFindOffline();
+        if (all.empty()) { epr(L"ERROR: no offline Windows found - restore the snapshot first, or give its drive letter.\n"); return 40; }
+        if (all.size() > 1) { epr(L"ERROR: several offline Windows found - name one:\n"); for (auto& x : all) epr(L"  %ls  %ls\n", x.root.c_str(), x.name().c_str()); return 47; }
+        w = all[0];
+    } else {
+        w.root = hwRootOf(arg);
+        if (w.root.empty()) { epr(L"ERROR: give the drive letter of the restored Windows (e.g. E:), 'auto' or 'list'.\n"); return 1; }
+        if (hwIsRunning(w.root)) { epr(L"ERROR: %ls is the Windows that is running now - hwfix is for a restored Windows: run it from the SnapKit Restore menu (WinPE) or with the disk attached to another PC.\n", w.root.c_str()); return 41; }
+        if (!fileExists(w.root + L"\\Windows\\System32\\config\\SYSTEM")) { epr(L"ERROR: no Windows on %ls (\\Windows\\System32\\config\\SYSTEM not found).\n", w.root.c_str()); return 40; }
+        hwVersion(w);
+    }
+    const std::wstring win = w.root + L"\\Windows", cfg = win + L"\\System32\\config", hive = cfg + L"\\SYSTEM", bak = hive + L".snapkit-hwfix.bak";
+    const std::wstring drvDir = win + L"\\System32\\drivers";
+    pr(L"Windows: %ls on %ls\n", w.name().c_str(), w.root.c_str());
+
+    // ---- partition of this Windows, its disk and the system (EFI / active) partition for the boot files
+    std::vector<uint8_t> want; int disk = -1; bool gpt = false; uint64_t off = 0;
+    bool haveMount = hwMountData(w.root, want, disk, gpt, off);
+    std::wstring sysVol = haveMount ? hwSystemVolume(disk, gpt) : L"";
+
+    if (g_opt.undo) {
+        if (!fileExists(bak)) { epr(L"ERROR: no hwfix backup on %ls (%ls) - nothing to undo.\n", w.root.c_str(), bak.c_str()); return 48; }
+        pr(L"Undo: SYSTEM hive%ls will be put back from the backup taken before the first hwfix.\n", sysVol.empty() ? L"" : L" and boot files (BCD)");
+        if (dry) { pr(L"DRY RUN: nothing was written.\n"); return 0; }
+        bool ok = hwCopyIf(bak, hive);
+        for (const wchar_t* lg : {L".LOG1", L".LOG2"}) {
+            std::wstring b2 = bak + lg, cur = hive + lg;
+            if (fileExists(b2)) ok = hwCopyIf(b2, cur) && ok; else { SetFileAttributesW(cur.c_str(), FILE_ATTRIBUTE_NORMAL); DeleteFileW(cur.c_str()); }
+            SetFileAttributesW(b2.c_str(), FILE_ATTRIBUTE_NORMAL); DeleteFileW(b2.c_str());
+        }
+        if (!ok) { epr(L"ERROR: could not put the SYSTEM hive back (code %lu).\n", GetLastError()); return 42; }
+        SetFileAttributesW(bak.c_str(), FILE_ATTRIBUTE_NORMAL); DeleteFileW(bak.c_str());
+        if (!sysVol.empty()) {
+            bool as = false; std::wstring sl = clMountTemp(sysVol, as);
+            std::wstring bcd = sl + (gpt ? L"\\EFI\\Microsoft\\Boot\\BCD" : L"\\Boot\\BCD");
+            if (!sl.empty() && fileExists(bcd + L".snapkit-hwfix.bak")) {
+                clClearFile(bcd); MoveFileExW((bcd + L".snapkit-hwfix.bak").c_str(), bcd.c_str(), MOVEFILE_REPLACE_EXISTING);
+                pr(L"Old boot configuration (BCD) put back.\n");
+            }
+            if (as) DeleteVolumeMountPointW((sl + L"\\").c_str());
+        }
+        pr(L"Undo done: %ls is as it was before hwfix. %ls\n", w.root.c_str(), SK_CREDIT);
+        return 0;
+    }
+
+    // ---- read the plan from the hive file itself (own read-only reader)
+    HwFileReg fr;
+    if (!fr.r.open(hive)) { epr(L"ERROR: cannot read the SYSTEM hive %ls (code %lu).\n", hive.c_str(), GetLastError()); return 42; }
+    DWORD cur = 1; fr.dword(L"Select", L"Current", cur);
+    wchar_t csb[32]; swprintf(csb, 32, L"ControlSet%03lu", cur); std::wstring cs = csb;
+    std::vector<std::wstring> sets; for (auto& k : fr.keys(L"")) if (_wcsnicmp(k.c_str(), L"ControlSet", 10) == 0) sets.push_back(k);
+    if (!fr.has(cs) && !sets.empty()) cs = sets[0];
+    if (fr.r.dirty) pr(L"Note: the hive has changes still in its log files; the plan shows the saved state (the fix itself uses the full hive).\n");
+    pr(L"Control sets: %zu (current %ls)\n", sets.size(), cs.c_str());
+    pr(L"Boot-critical disk drivers (Start 0 = loaded at boot):\n");
+    int toChange = 0;
+    for (auto& d : HW_DRIVERS) {
+        std::wstring k = cs + L"\\Services\\" + d.name;
+        if (!fr.has(k)) continue;                                    // not part of this Windows
+        std::wstring file = hwFileOfService(fr, k, d.name);
+        bool present = fileExists(drvDir + L"\\" + file);
+        DWORD st = 99; bool hasSt = fr.dword(k, L"Start", st); bool ovr = fr.has(k + L"\\StartOverride");
+        std::wstring act;
+        if (!present) act = L"skipped (driver file " + file + L" missing)";
+        else if (hasSt && st == 0 && !ovr) act = L"already 0";
+        else { act = L"Start " + (hasSt ? std::to_wstring(st) : std::wstring(L"?")) + L" -> 0" + (ovr ? L" + remove StartOverride" : L""); ++toChange; }
+        pr(L"  %-11ls %-26ls %ls\n", d.name, d.what, act.c_str());
+    }
+    // ---- MountedDevices
+    std::wstring dosName = L"\\DosDevices\\" + w.sysLetter;
+    std::vector<uint8_t> old; DWORD vt = 0; bool hadOld = fr.raw(L"MountedDevices", dosName, vt, old);
+    std::vector<std::wstring> mdDel;
+    for (auto& n : fr.vals(L"MountedDevices")) {
+        if (_wcsicmp(n.c_str(), dosName.c_str()) == 0) continue;
+        std::vector<uint8_t> x; DWORD t2;
+        if (g_opt.clearMounts) mdDel.push_back(n);
+        else if (haveMount && n.rfind(L"\\DosDevices\\", 0) == 0 && fr.raw(L"MountedDevices", n, t2, x) && x == want) mdDel.push_back(n);
+    }
+    bool mdSet = haveMount && (!hadOld || old != want);
+    if (!haveMount) pr(L"MountedDevices: cannot read the partition of %ls - left as it is.\n", w.root.c_str());
+    else {
+        pr(L"MountedDevices: %ls %ls\n", dosName.c_str(), mdSet ? (L"-> this partition " + hwHex(want) + L" (was " + (hadOld ? hwHex(old) : std::wstring(L"none")) + L")").c_str() : L"already points to this partition");
+        if (!mdDel.empty()) pr(L"MountedDevices: %zu other entr%ls removed%ls (Windows gives those letters again at first start)\n", mdDel.size(), mdDel.size() == 1 ? L"y" : L"ies", g_opt.clearMounts ? L" (--clear-mounts)" : L" (same partition twice)");
+    }
+    // ---- driver folder (DISM)
+    int infs = 0; std::vector<std::wstring> infNames;
+    if (!g_opt.drivers.empty()) {
+        while (g_opt.drivers.size() > 3 && (g_opt.drivers.back() == L'\\' || g_opt.drivers.back() == L'/')) g_opt.drivers.pop_back();
+        DWORD a = GetFileAttributesW(g_opt.drivers.c_str());
+        if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY)) { epr(L"ERROR: driver folder %ls not found.\n", g_opt.drivers.c_str()); return 43; }
+        infs = hwCountInf(g_opt.drivers, infNames);
+        if (!infs) { epr(L"ERROR: driver folder %ls has no .inf driver files (unpack the driver first; setup .exe files cannot be added).\n", g_opt.drivers.c_str()); return 43; }
+        std::wstring nm; for (auto& x : infNames) nm += (nm.empty() ? L"" : L", ") + x;
+        pr(L"Drivers: %d driver package(s) in %ls (%ls%ls) -> DISM /Image:%ls\\ /Add-Driver /Recurse\n", infs, g_opt.drivers.c_str(), nm.c_str(), infs > (int)infNames.size() ? L", ..." : L"", w.root.c_str());
+    } else pr(L"Drivers: no driver folder given (--drivers <folder> adds drivers with DISM)\n");
+    // ---- boot files
+    bool bootOk = !sysVol.empty();
+    if (!haveMount) pr(L"Boot files: cannot find the disk of %ls.\n", w.root.c_str());
+    else if (!bootOk) pr(L"Boot files: no %ls partition on disk %d - %ls\n", gpt ? L"EFI system" : L"active", disk, gpt ? L"create a 100 MB FAT32 EFI partition first" : L"mark the boot partition active (diskpart: active) first");
+    else pr(L"Boot files: bcdboot %ls\\Windows /s <%ls partition on disk %d> /f %ls (old BCD kept as BCD.snapkit-hwfix.bak)\n", w.root.c_str(), gpt ? L"EFI" : L"active", disk, gpt ? L"UEFI" : L"BIOS");
+    // ---- facts the user must know
+    pr(L"\nGood to know:\n");
+    pr(L"  - The Windows version and 32/64-bit stay as they are (%ls): a restore never changes them.\n", w.name().c_str());
+    pr(L"  - Licence: an OEM licence of the old PC may not move to the new PC - Windows may ask to be activated again.\n");
+    bool noNvme = !fileExists(drvDir + L"\\stornvme.sys"), noUsb3 = !fileExists(drvDir + L"\\USBXHCI.SYS");
+    if (noNvme) pr(L"  - This Windows has no built-in NVMe driver (Windows 7 / 8): if the new PC starts from an NVMe SSD, %ls.\n", g_opt.drivers.empty() ? L"give the NVMe driver folder with --drivers <folder>" : L"make sure the driver folder has the NVMe driver");
+    if (noUsb3) pr(L"  - No built-in USB 3 driver (Windows 7): a PC with only USB 3 ports may have no keyboard/mouse - %ls.\n", g_opt.drivers.empty() ? L"give the USB 3 (xHCI) driver folder with --drivers <folder>" : L"make sure the driver folder has the USB 3 driver");
+    pr(L"  - Intel RST / VMD RAID PCs: give the vendor's storage driver, or set the disk mode to AHCI in the BIOS.\n");
+    if (gpt && w.bits == 32) pr(L"  - WARNING: 32-bit Windows cannot start from a GPT (UEFI) disk on normal PCs - use an MBR disk with BIOS/CSM boot.\n");
+    if (gpt && w.buildNo && w.buildNo < 9200) pr(L"  - Windows 7 on a UEFI PC needs CSM / legacy video support switched on in the firmware.\n");
+    pr(L"  - Other device drivers (graphics, network, sound) are found by Windows after the first start or from the PC maker's site.\n\n");
+    if (dry) {
+        pr(L"DRY RUN: %d driver(s) to switch on%ls%ls, nothing was written.\n", toChange, mdSet ? L", drive letter to fix" : L"", infs ? L", drivers to add" : L"");
+        return bootOk ? 0 : 45;
+    }
+    if (!yes) {
+        pr(L"Apply these changes to %ls? (Y/N): ", w.root.c_str());
+        char b[16] = {0}; DWORD n = 0; ReadFile(GetStdHandle(STD_INPUT_HANDLE), b, sizeof(b) - 1, &n, nullptr);
+        if (b[0] != 'Y' && b[0] != 'y') { pr(L"\nCancelled - nothing was changed.\n"); return 1; }
+    }
+    fr.r.close();                                          // the hive file must not be open when Windows loads it
+    DWORD t0 = GetTickCount(); int rc = 0;
+    // ---- 1. back up the hive (only the state before the FIRST hwfix is kept)
+    if (!fileExists(bak)) {
+        bool ok = hwCopyIf(hive, bak);
+        for (const wchar_t* lg : {L".LOG1", L".LOG2"}) hwCopyIf(hive + lg, bak + lg);
+        if (!ok) { epr(L"ERROR: cannot back up the SYSTEM hive (code %lu) - nothing was changed.\n", GetLastError()); return 42; }
+        pr(L"Backup: %ls\n", bak.c_str());
+    } else pr(L"Backup: kept the earlier one (%ls)\n", bak.c_str());
+    // ---- 2. load the hive and switch the drivers on in every control set
+    clPrivileges();
+    const wchar_t* MP = L"SnapKitHwSys";
+    RegUnLoadKeyW(HKEY_LOCAL_MACHINE, MP);                 // left over from an interrupted run
+    LONG le = RegLoadKeyW(HKEY_LOCAL_MACHINE, MP, hive.c_str());
+    if (le != ERROR_SUCCESS) { epr(L"ERROR: cannot load the SYSTEM hive (code %ld) - run as Administrator; is the drive read-only or BitLocker-locked?\n", le); return 42; }
+    HwApiReg ar; ar.base = MP;
+    int changed = 0, setsTouched = 0; bool fail = false;
+    std::vector<std::wstring> asets; for (auto& k : ar.keys(L"")) if (_wcsnicmp(k.c_str(), L"ControlSet", 10) == 0) asets.push_back(k);
+    for (auto& s : asets) {
+        int before = changed;
+        for (auto& d : HW_DRIVERS) {
+            std::wstring k = s + L"\\Services\\" + d.name;
+            if (!ar.has(k) || !fileExists(drvDir + L"\\" + hwFileOfService(ar, k, d.name))) continue;
+            HKEY hk; if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, ar.full(k).c_str(), 0, KEY_ALL_ACCESS | KEY_WOW64_64KEY, &hk) != ERROR_SUCCESS) { fail = true; continue; }
+            DWORD st = 99, sz = 4, t = 0; bool hasSt = RegQueryValueExW(hk, L"Start", nullptr, &t, (BYTE*)&st, &sz) == ERROR_SUCCESS;
+            if (!hasSt || st != 0) { DWORD z = 0; if (RegSetValueExW(hk, L"Start", 0, REG_DWORD, (const BYTE*)&z, 4) == ERROR_SUCCESS) ++changed; else fail = true; }
+            HKEY ok2; if (RegOpenKeyExW(hk, L"StartOverride", 0, KEY_READ | KEY_WOW64_64KEY, &ok2) == ERROR_SUCCESS) {
+                RegCloseKey(ok2); RegDeleteTreeW(hk, L"StartOverride"); RegDeleteKeyW(hk, L"StartOverride");
+                if (RegOpenKeyExW(hk, L"StartOverride", 0, KEY_READ | KEY_WOW64_64KEY, &ok2) == ERROR_SUCCESS) { RegCloseKey(ok2); fail = true; } else ++changed;
+            }
+            RegCloseKey(hk);
+        }
+        if (changed > before) ++setsTouched;
+    }
+    pr(L"Drivers switched on: %d change(s) in %d of %zu control set(s).\n", changed, setsTouched, asets.size());
+    if (haveMount) {
+        HKEY mk;
+        if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, ar.full(L"MountedDevices").c_str(), 0, nullptr, 0, KEY_ALL_ACCESS | KEY_WOW64_64KEY, nullptr, &mk, nullptr) == ERROR_SUCCESS) {
+            std::vector<uint8_t> o2; DWORD t3; bool had = ar.raw(L"MountedDevices", dosName, t3, o2);
+            for (auto& n : ar.vals(L"MountedDevices")) {
+                if (_wcsicmp(n.c_str(), dosName.c_str()) == 0) continue;
+                std::vector<uint8_t> x; DWORD t2;
+                if (g_opt.clearMounts || (n.rfind(L"\\DosDevices\\", 0) == 0 && ar.raw(L"MountedDevices", n, t2, x) && x == want)) RegDeleteValueW(mk, n.c_str());
+            }
+            if (!had || o2 != want) {
+                if (RegSetValueExW(mk, dosName.c_str(), 0, REG_BINARY, want.data(), (DWORD)want.size()) == ERROR_SUCCESS) pr(L"MountedDevices: %ls now points to this partition.\n", dosName.c_str());
+                else fail = true;
+            } else pr(L"MountedDevices: %ls already correct.\n", dosName.c_str());
+            RegCloseKey(mk);
+        } else fail = true;
+    }
+    LONG ue = RegUnLoadKeyW(HKEY_LOCAL_MACHINE, MP);
+    for (int i = 0; ue != ERROR_SUCCESS && i < 10; ++i) { Sleep(500); ue = RegUnLoadKeyW(HKEY_LOCAL_MACHINE, MP); }
+    if (ue != ERROR_SUCCESS || fail) { epr(L"ERROR: the SYSTEM hive could not be fully changed / saved (code %ld) - 'snapkit hwfix %ls --undo' puts the backup back.\n", ue, w.root.c_str()); rc = 42; }
+    // ---- 3. drivers from the user's folder (DISM, after the hive is unloaded)
+    if (infs && !rc) {
+        std::wstring scratch = w.root + L"\\SnapKitDismScratch"; CreateDirectoryW(scratch.c_str(), nullptr);
+        std::wstring cmd = clSysExe(L"dism.exe") + L" /English /Image:" + w.root + L"\\ /Add-Driver /Driver:\"" + g_opt.drivers + L"\" /Recurse /ScratchDir:\"" + scratch + L"\"";
+        std::wstring o; pr(L"> dism /Image:%ls\\ /Add-Driver /Driver:\"%ls\" /Recurse ...\n", w.root.c_str(), g_opt.drivers.c_str());
+        int d = clRun(cmd, o);
+        RemoveDirectoryW(scratch.c_str());
+        // keep the useful part of DISM's output
+        size_t p = o.find(L"Searching"); pr(L"%ls\n", (p == std::wstring::npos ? o : o.substr(p)).c_str());
+        if (d != 0) { epr(L"ERROR: DISM could not add the drivers (exit %d) - check that they are for %ls.\n", d, w.name().c_str()); rc = 44; }
+        else pr(L"Drivers added with DISM.\n");
+    }
+    // ---- 4. boot files
+    if (!bootOk) { epr(L"ERROR: boot files not rebuilt: no %ls partition on disk %d.\n", gpt ? L"EFI system" : L"active", disk); if (!rc) rc = 45; }
+    else {
+        bool as = false; std::wstring sl = clMountTemp(sysVol, as);
+        if (sl.empty()) { epr(L"ERROR: cannot reach the %ls partition.\n", gpt ? L"EFI" : L"active"); if (!rc) rc = 45; }
+        else {
+            std::wstring bcd = sl + (gpt ? L"\\EFI\\Microsoft\\Boot\\BCD" : L"\\Boot\\BCD");
+            if (fileExists(bcd)) {
+                SetFileAttributesW(bcd.c_str(), FILE_ATTRIBUTE_NORMAL);
+                if (!fileExists(bcd + L".snapkit-hwfix.bak")) MoveFileExW(bcd.c_str(), (bcd + L".snapkit-hwfix.bak").c_str(), MOVEFILE_REPLACE_EXISTING);
+                else clClearFile(bcd);
+            }
+            for (const wchar_t* f : {L".LOG", L".LOG1", L".LOG2"}) clClearFile(bcd + f);
+            std::wstring bb = clSysExe(L"bcdboot.exe") + L" " + win + L" /s " + sl, o; int b = -1;
+            for (const wchar_t* extra : {gpt ? L" /f UEFI /addlast" : L" /f BIOS", gpt ? L" /f UEFI" : L"", L""}) {
+                b = clRun(bb + extra, o);
+                pr(L"> bcdboot %ls /s %ls%ls -> %d %ls\n", win.c_str(), sl.c_str(), extra, b, o.c_str());
+                if (b == 0) break;
+            }
+            if (b != 0) { epr(L"ERROR: bcdboot failed - drivers are switched on, but the boot files are not rebuilt.\n"); if (!rc) rc = 45; }
+            if (as) DeleteVolumeMountPointW((sl + L"\\").c_str());
+        }
+    }
+    pr(L"%ls in %lu s. Undo with: snapkit hwfix %ls --undo   %ls\n", rc ? L"hwfix finished with a problem" : L"hwfix finished - move the disk to the new PC (or restart) and start Windows",
+       (GetTickCount() - t0) / 1000, w.root.c_str(), SK_CREDIT);
+    return rc;
+}
 // built-in crypto self test (CI): SHA-256, PBKDF2 (CNG vs own), AES-GCM (NIST vectors + tamper), ECDSA, base32
 static int cmdSelftest() {
     int fails = 0;
@@ -5411,6 +5912,8 @@ L"  snapkit reset-request | reset-apply <code> [--new <password>]\n"
 L"  snapkit boot-key on [--key F11|F12] [--menu N] | off | status      (a key at start opens SnapKit Restore)\n"
 L"  snapkit rescue on | off | status | simulate N      (Windows fails to start twice -> SnapKit Restore opens)\n"
 L"  snapkit clone <srcdisk> <dstdisk> [--dryrun] [--yes] [--novss]   (copy a whole disk to a new disk / SSD; target is ERASED)\n"
+L"  snapkit hwfix <X:|auto|list> [--drivers <folder>] [--dryrun] [--yes] [--clear-mounts] [--undo]\n"
+L"                  (restored Windows on DIFFERENT hardware: disk drivers on at boot, DISM drivers, drive letter, boot files)\n"
 L"  snapkit report <file.pdf> [--lang en|ar]   (one-page health report: disks, snapshots, restores, audit, protection)\n"
 L"  snapkit telegram set --chat <id> [--pin P] (token: SK_TG_TOKEN) | test | on | off | status | clear   (alerts + /status /snapshot)\n"
 L"  snapkit shield on|off|status|threshold N|pause on|off|drives ..|protect-store|resume [pid]   (ransomware shield)\n"
@@ -5488,6 +5991,9 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--menu" && i + 1 < argc) g_opt.menuSeconds = _wtoi(argv[++i]);
         else if (a == L"--changed-to" && i + 1 < argc) g_opt.changedTo = argv[++i];
         else if (a == L"--out" && i + 1 < argc) g_opt.outFile = argv[++i];
+        else if (a == L"--drivers" && i + 1 < argc) g_opt.drivers = argv[++i];
+        else if (a == L"--clear-mounts") g_opt.clearMounts = true;
+        else if (a == L"--undo") g_opt.undo = true;
         else if (a == L"--yes") yes = true;
         else if (a == L"--default") isDefault = true;
         else if (a == L"--usb") usb = true;
@@ -5560,6 +6066,7 @@ static int dispatch(const std::wstring& cmd, std::vector<std::wstring>& poss, co
     if (SKF_TELEGRAM && cmd == L"telegram") return cmdTelegram(poss);
     if (SKF_REPORT && cmd == L"report") return cmdReport(poss);
     if (SKF_CLONE && cmd == L"clone") { if (poss.size() < 2) { usage(); return 1; } return cmdClone(_wtoi(pos.c_str()), _wtoi(arg(1).c_str()), yes); }
+    if (SKF_HWFIX && cmd == L"hwfix") { if (pos.empty()) { usage(); return 1; } return cmdHwfix(pos, yes); }
     if (SKF_RESTDEL && cmd == L"restore-deleted") return cmdRestoreDeleted(store, poss, yes);
     if (SKF_HEALTH && (cmd == L"health" || cmd == L"check")) return cmdHealth();
     if (cmd == L"about" || cmd == L"--version") { pr(L"SnapKit %ls\n%ls\n%ls\n", SK_VER, SK_CREDIT, ZSTD_NOTE); return 0; }

@@ -128,6 +128,8 @@ if exist %WL%:\Windows\System32\config\SYSTEM (
   echo.
   echo Done. Remove the USB and restart. After Windows starts, run SnapKitSetup
   echo again to bring back the hidden store and the "SnapKit Restore" boot menu.
+  echo If this is a DIFFERENT PC and Windows does not start, choose H in the menu
+  echo - fix for new hardware: disk drivers, boot files.
 ) else (
   echo [4/4] Not a Windows drive - no boot files needed.
   if "%FW%"=="UEFI" (

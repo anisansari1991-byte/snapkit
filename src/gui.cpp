@@ -61,6 +61,7 @@ enum Str {
     S_BOOTKEY_ON, S_BOOTMENU_ON,
     // 0.6
     S_CLONE, S_CLONE_INFO, S_CLONE_SRC, S_CLONE_DST, S_CLONE_CONFIRM,
+    S_HWFIX, S_HWFIX_INFO, S_HWFIX_DRIVE, S_HWFIX_DRIVERS, S_HWFIX_CONFIRM,
     S_COUNT
 };
 struct StrRow { Str id; const wchar_t* en; const wchar_t* ar; };
@@ -261,6 +262,12 @@ static const StrRow STRINGS[] = {
     {S_CLONE_SRC, L"Source disk number (see Disks):", L"رقم القرص المصدر (انظر الأقراص):"},
     {S_CLONE_DST, L"Target disk number - it will be ERASED:", L"رقم القرص الهدف - سيتم مسحه:"},
     {S_CLONE_CONFIRM, L"ALL DATA ON THE TARGET DISK WILL BE ERASED. Clone now?", L"سيتم مسح جميع البيانات على القرص الهدف. هل تريد النسخ الآن؟"},
+    {S_HWFIX, L"Fix for new PC...", L"إصلاح لجهاز جديد..."},
+    {S_HWFIX_INFO, L"Make a restored Windows start on a PC with different hardware: switches on the built-in disk drivers (AHCI, NVMe, RAID, IDE, USB storage), can add drivers from a folder (DISM), fixes the drive letter and rebuilds the boot files. Windows version and 32/64-bit stay the same; an OEM licence may need activation again. Windows 7 has no built-in NVMe or USB 3 driver - give a driver folder.",
+                   L"تشغيل ويندوز المستعاد على جهاز بعتاد مختلف: يفعّل برامج تشغيل الأقراص المدمجة (AHCI و NVMe و RAID و IDE وتخزين USB)، ويمكنه إضافة برامج تشغيل من مجلد (DISM)، ويصلح حرف القرص ويعيد بناء ملفات الإقلاع. يبقى إصدار ويندوز و32/64 بت كما هو؛ قد يحتاج ترخيص OEM إلى تفعيل جديد. ويندوز 7 لا يحتوي على برنامج تشغيل NVMe أو USB 3 مدمج - حدّد مجلد برامج التشغيل."},
+    {S_HWFIX_DRIVE, L"Drive of the restored Windows (e.g. E:):", L"قرص ويندوز المستعاد (مثلاً E:):"},
+    {S_HWFIX_DRIVERS, L"Driver folder (optional):", L"مجلد برامج التشغيل (اختياري):"},
+    {S_HWFIX_CONFIRM, L"Apply these changes to the restored Windows?", L"هل تريد تطبيق هذه التغييرات على ويندوز المستعاد؟"},
 };
 static int g_lang = 0;                       // 0 English, 1 Arabic
 static const wchar_t* T(Str id) {
@@ -841,12 +848,12 @@ static std::wstring healthText(const std::wstring& st) {
 // Stores: list (with NAS + per-drive map), move store (copy + verify), add NAS, cross-store plan, space check, disks
 struct StoresUi { HWND d = nullptr, list = nullptr; std::vector<std::wstring> paths; };
 static HWND buildStoresDialog(DlgState& st, StoresUi& ui) {
-    int W = 760, H = 470;
+    int W = 900, H = 470;
     ui.d = newDialog(g_main, T(S_STORES_TITLE), W, H, &st);
     ui.list = addList(ui.d, 12, 12, W - 24, H - 110, {{S_COL_STORE, 300}, {S_COL_FREE, 90}, {S_COL_SNAPS, 80}, {S_COL_KIND, 70}, {S_COL_FOR, 90}, {S_DEFAULT_MARK, 80}});
     addCtl(ui.d, L"STATIC", T(S_FOOTER), 0, 12, H - 92, W - 24, 20, -1);
-    const std::pair<int, Str> btns[] = { {300, S_MOVE_STORE}, {301, S_ADD_NAS}, {302, S_PLAN}, {303, S_SPACE}, {304, S_DISKS}, {305, S_CLONE}, {IDCANCEL, S_CLOSE} };
-    int x = 12, bw = (W - 24 - 6 * 8) / 7;
+    const std::pair<int, Str> btns[] = { {300, S_MOVE_STORE}, {301, S_ADD_NAS}, {302, S_PLAN}, {303, S_SPACE}, {304, S_DISKS}, {305, S_CLONE}, {306, S_HWFIX}, {IDCANCEL, S_CLOSE} };
+    int x = 12, bw = (W - 24 - 7 * 8) / 8;
     for (auto& b : btns) { addCtl(ui.d, L"BUTTON", T(b.second), WS_TABSTOP, x, H - 50, bw, 32, b.first); x += bw + 8; }
     return ui.d;
 }
@@ -902,6 +909,16 @@ static void actStores() {
             rc = runEngine(args + L" --dryrun", plan); SetCursor(old);
             if (rc) { textDialog(h, T(S_CLONE), F(S_FAILED, rc) + L"\n" + plan); return false; }
             if (msg(h, plan + L"\n\n" + T(S_CLONE_CONFIRM), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return false;
+            old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
+            rc = runEngine(args + L" --yes", o); SetCursor(old);
+        } else if (id == 306) {   // 0.6: restored Windows onto different hardware - plan (dry run) first, then apply after a yes
+            std::vector<std::wstring> v;
+            if (formDialog(h, T(S_HWFIX), T(S_HWFIX_INFO), {{T(S_HWFIX_DRIVE), false, L""}, {T(S_HWFIX_DRIVERS), false, L""}}, v) != IDOK || v.size() < 2 || v[0].empty()) return false;
+            std::wstring args = L"hwfix " + quoteArg(v[0]) + (v[1].empty() ? L"" : L" --drivers " + quoteArg(v[1])), plan;
+            HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
+            rc = runEngine(args + L" --dryrun", plan); SetCursor(old);
+            if (rc) { textDialog(h, T(S_HWFIX), F(S_FAILED, rc) + L"\n" + plan); return false; }
+            if (msg(h, plan + L"\n\n" + T(S_HWFIX_CONFIRM), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return false;
             old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
             rc = runEngine(args + L" --yes", o); SetCursor(old);
         }
@@ -1422,6 +1439,10 @@ static int selftest(const std::wstring& logPath) {
         { DlgState st2; StoresUi su; HWND sd = buildStoresDialog(st2, su); HWND cb = GetDlgItem(sd, 305);
           check((std::wstring(L"0.6: Stores dialog - Clone disk button - ") + L_).c_str(),
                 cb && text(cb) == T(S_CLONE) && isRtl(sd) == (lang == 1) && *STRINGS[S_CLONE].ar && *STRINGS[S_CLONE_CONFIRM].ar && wcslen(T(S_CLONE_INFO)) > 20);
+          HWND hb = GetDlgItem(sd, 306);
+          check((std::wstring(L"0.6: Stores dialog - Fix for new PC button - ") + L_).c_str(),
+                hb && text(hb) == T(S_HWFIX) && isRtl(sd) == (lang == 1) && *STRINGS[S_HWFIX].ar && *STRINGS[S_HWFIX_CONFIRM].ar && wcslen(T(S_HWFIX_INFO)) > 40 &&
+                wcsstr(STRINGS[S_HWFIX_INFO].en, L"NVMe") && wcsstr(STRINGS[S_HWFIX_INFO].en, L"licence"));
           DestroyWindow(sd); }
     }
     for (int lang = 0; lang < 2; ++lang) {
