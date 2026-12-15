@@ -11,6 +11,8 @@ function CMount($dn, $off) {   # drive letter for the partition at byte offset $
     $g = @($p.AccessPaths | Where-Object { $_ -like '\\?\Volume*' }) | Select-Object -First 1
     $l = CFree
     if ($g -and $l) { & mountvol.exe "${l}:" $g | Out-Null; Start-Sleep 1; if (Test-Path "${l}:\") { return "$l" } }
+    $l = CFree
+    if ($l) { DiskPart @("select disk $dn", "select partition $($p.PartitionNumber)", "assign letter=$l") | Out-Null; Start-Sleep 1; if (Test-Path "${l}:\") { return "$l" } }
     return $null
 }
 function CHash($root) {   # hashes of all files below $root, paths relative to $root
@@ -25,6 +27,13 @@ function CFakeWindows($L, $letterInHive) {   # just enough of a Windows folder f
     New-Item -ItemType Directory -Force "${L}:\Windows\System32\config" | Out-Null
     Copy-Item "$env:WINDIR\Boot" "${L}:\Windows\" -Recurse -Force -ErrorAction SilentlyContinue
     Copy-Item "$env:WINDIR\System32\config\BCD-Template" "${L}:\Windows\System32\config\" -Force -ErrorAction SilentlyContinue
+    # bcdboot also loads its strings from System32\bootstr.dll (+ .mui) and looks for the OS loaders
+    foreach ($f in 'bootstr.dll','winload.efi','winload.exe','winresume.efi','winresume.exe') { Copy-Item "$env:WINDIR\System32\$f" "${L}:\Windows\System32\" -Force -ErrorAction SilentlyContinue }
+    if (Test-Path "$env:WINDIR\System32\Boot") { Copy-Item "$env:WINDIR\System32\Boot" "${L}:\Windows\System32\" -Recurse -Force -ErrorAction SilentlyContinue }
+    foreach ($c in @('en-US', (Get-UICulture).Name) | Select-Object -Unique) {
+        if (Test-Path "$env:WINDIR\System32\$c") { New-Item -ItemType Directory -Force "${L}:\Windows\System32\$c" | Out-Null
+            Get-ChildItem "$env:WINDIR\System32\$c\*" -Include 'bootstr.dll.mui','winload*.mui','winresume*.mui' -ErrorAction SilentlyContinue | Copy-Item -Destination "${L}:\Windows\System32\$c\" -Force -ErrorAction SilentlyContinue }
+    }
     & reg.exe add 'HKLM\SOFTWARE\SkCloneTmp\MountedDevices' /v "\DosDevices\${letterInHive}:" /t REG_BINARY /d 0102030405060708090A0B0C /f | Out-Null
     & reg.exe save 'HKLM\SOFTWARE\SkCloneTmp' "${L}:\Windows\System32\config\SYSTEM" /y | Out-Null
     & reg.exe delete 'HKLM\SOFTWARE\SkCloneTmp' /f | Out-Null
@@ -45,7 +54,7 @@ function CSector0($dn) {   # first 512 bytes of a physical disk
 # ---- source 1: GPT disk like a UEFI PC: EFI (FAT32) + MSR + Windows (NTFS, VSS) + recovery (NTFS, no letter) at the end
 $srcV = "$vdir\clsrc.vhdx"
 DiskPart @("create vdisk file=`"$srcV`" maximum=3072 type=expandable", "attach vdisk", "convert gpt",
-           "create partition efi size=100", "format fs=fat32 label=SKESP quick", "assign letter=O",
+           "create partition primary size=100", "format fs=fat32 label=SKESP quick", "assign letter=O",
            "create partition msr size=16",
            "create partition primary size=2200", "format fs=ntfs label=SKSYS quick", "assign letter=P",
            "create partition primary", "format fs=ntfs label=SKREC quick", "assign letter=R") | Out-Null
@@ -60,11 +69,15 @@ $okWin = CFakeWindows 'P' 'P'
 $hP = CHash 'P:\data'; $hO = CHash 'O:\data'; $hR = CHash 'R:\Recovery'
 # the recovery partition: Windows recovery type + "no drive letter" attribute, letter removed (like a real PC)
 $dS = (Get-Disk | Where-Object { $_.Location -eq $srcV } | Select-Object -First 1).Number
-$recNo = (CParts $dS | Select-Object -Last 1).PartitionNumber
-DiskPart @("select vdisk file=`"$srcV`"", "select partition $recNo", "remove letter=R", "set id=de94bba4-06d1-4d40-a16a-bfd50179d6ac override", "gpt attributes=0x8000000000000001") | Out-Null
+$recNo = (Get-Partition -DriveLetter R).PartitionNumber; $espNo = (Get-Partition -DriveLetter O).PartitionNumber
+DiskPart @("select vdisk file=`"$srcV`"", "select partition $recNo", "remove letter=R", "set id=de94bba4-06d1-4d40-a16a-bfd50179d6ac override", "gpt attributes=0x8000000000000001",
+           "select partition $espNo", "remove letter=O", "set id=c12a7328-f81f-11d2-ba4b-00a0c93ec93b override") | Out-Null
+function CByType($parts, $t) { $parts | Where-Object { $_.GptType -eq $t } | Select-Object -Last 1 }
+$T_ESP = '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}'; $T_BAS = '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}'; $T_REC = '{de94bba4-06d1-4d40-a16a-bfd50179d6ac}'
 $srcParts = CParts $dS
 $srcParts | ForEach-Object { Log "  source part $($_.PartitionNumber): $($_.Type) offset $([math]::Round($_.Offset/1MB)) MB size $([math]::Round($_.Size/1MB)) MB letter=$($_.DriveLetter) $($_.GptType)" }
-Result 'clone: source GPT disk (EFI + MSR + Windows + recovery) built' ($okSrc -and $okWin -and $dS -ne $null -and $srcParts.Count -eq 4 -and $hP.Count -gt 400 -and $hR.Count -eq 1)
+$nSrc = $srcParts.Count
+Result 'clone: source GPT disk (EFI + MSR + Windows + recovery) built' ($okSrc -and $okWin -and $dS -ne $null -and $nSrc -ge 4 -and (CByType $srcParts $T_ESP) -and (CByType $srcParts $T_REC) -and $hP.Count -gt 400 -and $hR.Count -eq 1 -and $hO.Count -eq 1)
 $srcGuids = @($srcParts | ForEach-Object { "$($_.Guid)" }); $srcDiskGuid = "$((Get-Disk -Number $dS).Guid)"
 
 # ---- refusals + usage + credit
@@ -91,11 +104,11 @@ Start-Sleep 3
 $p1 = CParts $d1
 $p1 | ForEach-Object { Log "  target part $($_.PartitionNumber): $($_.Type) offset $([math]::Round($_.Offset/1MB)) MB size $([math]::Round($_.Size/1MB)) MB $($_.GptType) $($_.Guid)" }
 $disk1 = Get-Disk -Number $d1
-Result 'clone: target is GPT with the same 4 partition types in order' ($disk1.PartitionStyle -eq 'GPT' -and $p1.Count -eq 4 -and (($p1 | ForEach-Object { $_.GptType }) -join ',') -eq (($srcParts | ForEach-Object { $_.GptType }) -join ','))
+Result 'clone: target is GPT with the same partition types in order' ($disk1.PartitionStyle -eq 'GPT' -and $p1.Count -eq $nSrc -and (($p1 | ForEach-Object { $_.GptType }) -join ',') -eq (($srcParts | ForEach-Object { $_.GptType }) -join ','))
 Result 'clone: new disk + partition ids (both disks can stay connected)' ("$($disk1.Guid)" -ne $srcDiskGuid -and @($p1 | Where-Object { $srcGuids -contains "$($_.Guid)" }).Count -eq 0)
-$sys1 = $p1[2]; $rec1 = $p1[3]
-Result 'clone: Windows partition grown, recovery moved to the end of the disk' ($sys1.Size -gt 3000MB -and ($rec1.Offset + $rec1.Size) -gt ($disk1.Size - 2MB) -and $rec1.Size -eq $srcParts[3].Size) ("sys {0:N0} MB" -f ($sys1.Size / 1MB))
-$L1 = CMount $d1 $sys1.Offset; $E1 = CMount $d1 $p1[0].Offset; $R1 = CMount $d1 $rec1.Offset
+$sys1 = CByType $p1 $T_BAS; $rec1 = CByType $p1 $T_REC; $esp1 = CByType $p1 $T_ESP
+Result 'clone: Windows partition grown, recovery moved to the end of the disk' ($sys1.Size -gt 3000MB -and ($rec1.Offset + $rec1.Size) -gt ($disk1.Size - 2MB) -and $rec1.Size -eq (CByType $srcParts $T_REC).Size) ("sys {0:N0} MB" -f ($sys1.Size / 1MB))
+$L1 = CMount $d1 $sys1.Offset; $E1 = CMount $d1 $esp1.Offset; $R1 = CMount $d1 $rec1.Offset
 Log "  target letters: Windows=$L1 EFI=$E1 recovery=$R1"
 $vs = if ($L1) { (Get-Volume -DriveLetter $L1).Size } else { 0 }
 Result 'clone: NTFS file system extended to the grown partition' ($vs -gt 2950MB) ("{0:N0} MB" -f ($vs / 1MB))
@@ -103,8 +116,8 @@ $d = if ($L1) { Compare-Object $hP (CHash "${L1}:\data") } else { @(1) }
 Result 'clone: Windows partition files identical (VSS copy, used blocks only)' ($L1 -and $d.Count -eq 0) "files=$($hP.Count) diff=$(@($d).Count)"
 $d = if ($E1) { Compare-Object $hO (CHash "${E1}:\data") } else { @(1) }
 Result 'clone: EFI partition files identical' ($E1 -and $d.Count -eq 0)
-$d = if ($R1) { Compare-Object $hR (CHash "${R1}:\Recovery") } else { @(1) }
-Result 'clone: recovery partition files identical' ($R1 -and $d.Count -eq 0)
+$hR1 = if ($R1) { @(CHash "${R1}:\Recovery") } else { @() }
+Result 'clone: recovery partition files identical' ($R1 -and $hR1.Count -eq $hR.Count -and (Compare-Object $hR $hR1).Count -eq 0)
 if ($L1) { $c = Run 'chkdsk.exe' @("${L1}:"); Result 'clone: chkdsk clean on the grown Windows partition' ($c.code -eq 0) } else { Result 'clone: chkdsk clean on the grown Windows partition' $false }
 $bcd = if ($E1) { "${E1}:\EFI\Microsoft\Boot\BCD" } else { '' }
 $b = if ($bcd -and (Test-Path $bcd)) { Run 'bcdedit.exe' @('/store', $bcd, '/enum', 'osloader') } else { @{ out = '' } }
@@ -112,7 +125,7 @@ Result 'clone: boot fixed - bcdboot wrote a new BCD with a Windows loader on the
 $mv = if ($L1) { CMountedDev $L1 '\DosDevices\P:' } else { $null }
 $want = [byte[]]([Text.Encoding]::ASCII.GetBytes('DMIO:ID:') + ([Guid]"$($sys1.Guid)").ToByteArray())
 Result 'clone: cloned Windows finds its system drive on the new partition (MountedDevices)' ($mv -ne $null -and ([BitConverter]::ToString($mv) -eq [BitConverter]::ToString($want))) $(if ($mv) { [BitConverter]::ToString($mv) } else { 'no value' })
-Result 'clone: source disk untouched' ((Compare-Object $hP (CHash 'P:\data')).Count -eq 0 -and (CParts $dS).Count -eq 4 -and ((CParts $dS) | ForEach-Object { $_.Size }) -join ',' -eq (($srcParts | ForEach-Object { $_.Size }) -join ','))
+Result 'clone: source disk untouched' ((Compare-Object $hP (CHash 'P:\data')).Count -eq 0 -and (CParts $dS).Count -eq $nSrc -and ((CParts $dS) | ForEach-Object { $_.Size }) -join ',' -eq (($srcParts | ForEach-Object { $_.Size }) -join ','))
 foreach ($l in $L1, $E1, $R1) { if ($l) { & mountvol.exe "${l}:" /D 2>$null | Out-Null } }
 
 # ---- clone onto a SMALLER disk: the Windows partition shrinks (its used data sits low), everything else fits
@@ -122,9 +135,10 @@ Result 'clone onto a smaller disk (used data fits)' ($r.code -eq 0 -and $r.out -
 Start-Sleep 3
 $p2 = CParts $d2
 $p2 | ForEach-Object { Log "  small target part $($_.PartitionNumber): $($_.Type) offset $([math]::Round($_.Offset/1MB)) MB size $([math]::Round($_.Size/1MB)) MB" }
-$L2 = if ($p2.Count -eq 4) { CMount $d2 $p2[2].Offset } else { $null }
+$sys2 = CByType $p2 $T_BAS
+$L2 = if ($sys2) { CMount $d2 $sys2.Offset } else { $null }
 $vs2 = if ($L2) { (Get-Volume -DriveLetter $L2).Size } else { 0 }
-Result 'clone: smaller target - Windows volume shrunk to fit' ($p2.Count -eq 4 -and $p2[2].Size -lt $srcParts[2].Size -and $vs2 -gt 1500MB -and $vs2 -lt $p2[2].Size) ("{0:N0} MB" -f ($vs2 / 1MB))
+Result 'clone: smaller target - Windows volume shrunk to fit' ($p2.Count -eq $nSrc -and $sys2.Size -lt (CByType $srcParts $T_BAS).Size -and $vs2 -gt 1500MB -and $vs2 -lt $sys2.Size) ("{0:N0} MB" -f ($vs2 / 1MB))
 $d = if ($L2) { Compare-Object $hP (CHash "${L2}:\data") } else { @(1) }
 Result 'clone: smaller target - files identical' ($L2 -and $d.Count -eq 0) "diff=$(@($d).Count)"
 if ($L2) { $c = Run 'chkdsk.exe' @("${L2}:"); Result 'clone: smaller target - chkdsk clean' ($c.code -eq 0); & mountvol.exe "${L2}:" /D 2>$null | Out-Null } else { Result 'clone: smaller target - chkdsk clean' $false }
