@@ -4994,6 +4994,11 @@ static int clRun(const std::wstring& cmdline, std::wstring& out) {
     out.clear(); for (char ch : acc) out += (wchar_t)(unsigned char)ch;
     return (int)code;
 }
+static std::wstring clSysExe(const wchar_t* exe) {   // full path in the real System32 (Sysnative for the 32-bit engine on 64-bit Windows)
+    wchar_t sys[MAX_PATH]; GetSystemDirectoryW(sys, MAX_PATH);
+    if (isWow64()) { GetWindowsDirectoryW(sys, MAX_PATH); wcscat(sys, L"\\Sysnative"); }
+    return std::wstring(L"\"") + sys + L"\\" + exe + L"\"";
+}
 static void clClearFile(const std::wstring& f) { SetFileAttributesW(f.c_str(), FILE_ATTRIBUTE_NORMAL); DeleteFileW(f.c_str()); }
 
 static int cmdClone(int src, int dst, bool yes) {
@@ -5232,6 +5237,14 @@ static int cmdClone(int src, int dst, bool yes) {
         if (hv != INVALID_HANDLE_VALUE) CloseHandle(hv);
         pr(ok ? L"File system grown to %ls.\n" : L"WARNING: could not grow the file system to %ls (use Disk Management: Extend Volume).\n", clMb(p.nlen).c_str());
     }
+    // a shrunk NTFS still carries the volume bitmap of the bigger size: chkdsk /f rebuilds it for the new size
+    for (auto& p : parts) if (p.grow && p.ntfs && p.nlen < p.len && !p.newVol.empty()) {
+        bool added = false; std::wstring l = clMountTemp(p.newVol, added), o;
+        int c = l.empty() ? -1 : clRun(clSysExe(L"chkdsk.exe") + L" " + l + L" /f /x", o);
+        pr(c == 0 || c == 1 ? L"Shrunk file system checked (chkdsk /f: %d).\n" : L"WARNING: chkdsk /f on the shrunk file system returned %d - run 'chkdsk /f' on it.\n", c);
+        if (c != 0 && c != 1) pr(L"%ls\n", o.c_str());
+        if (added) DeleteVolumeMountPointW((l + L"\\").c_str());
+    }
     // 6. boot fix
     ClPart* W = nullptr; ClPart* S = nullptr;
     for (auto& p : parts) { if (p.windows) W = &p; if (gpt ? IsEqualGUID(p.type, CL_ESP) : p.active) if (!S) S = &p; }
@@ -5244,9 +5257,7 @@ static int cmdClone(int src, int dst, bool yes) {
         else {
             if (gpt) for (const wchar_t* f : {L"BCD", L"BCD.LOG", L"BCD.LOG1", L"BCD.LOG2"}) clClearFile(sl + L"\\EFI\\Microsoft\\Boot\\" + f);
             else for (const wchar_t* f : {L"BCD", L"BCD.LOG", L"BCD.LOG1", L"BCD.LOG2"}) clClearFile(sl + L"\\Boot\\" + f);
-            wchar_t sys[MAX_PATH]; GetSystemDirectoryW(sys, MAX_PATH);
-            if (isWow64()) { GetWindowsDirectoryW(sys, MAX_PATH); wcscat(sys, L"\\Sysnative"); }   // 32-bit engine: the real System32
-            std::wstring bb = std::wstring(L"\"") + sys + L"\\bcdboot.exe\" " + wl + L"\\Windows /s " + sl;
+            std::wstring bb = clSysExe(L"bcdboot.exe") + L" " + wl + L"\\Windows /s " + sl;
             std::wstring o; int b = -1;
             for (const wchar_t* extra : {gpt ? L" /f UEFI /addlast" : L" /f BIOS", gpt ? L" /f UEFI" : L"", L""}) {
                 b = clRun(bb + extra, o);
