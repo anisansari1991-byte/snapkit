@@ -18,6 +18,11 @@ Run $sk @('agent','off') | Out-Null          # an agent installed by setup (full
 foreach ($f in 'agent.dat', 'console.dat', 'console-job.log') { Remove-Item "$pd\$f" -Force -ErrorAction SilentlyContinue }
 Run $sk @('password','clear','--password','LanRestore-2468') | Out-Null
 $ports = '47610,47620'
+# own snapshot store for this test (a full run has no S: any more at this point): a marked store is listed by every agent without --store
+$lS = [char[]](72..89) | Where-Object { -not (Test-Path "$($_):\") } | Select-Object -First 1
+$okLS = NewVhd "$vdir\lanstore.vhdx" 4096 'SKLAN' $lS
+Run $sk @('store-init', "${lS}:") | Out-Null
+Result 'console test: own snapshot store' ($okLS -and (Test-Path "${lS}:\snapkit")) "${lS}:"
 function StartAgent($port, $udp, $dir, $name) {
     if ($dir) { $env:SK_LAN_DIR = $dir } else { Remove-Item Env:SK_LAN_DIR -ErrorAction SilentlyContinue }
     $env:SK_LAN_NAME = $name
@@ -105,7 +110,7 @@ $r = Run $sk @('console','list','--tsv'); Result 'console list: 2 paired PCs' (@
 $r = Run $sk @('console','status','--tsv'); $st = @($r.out -split "`n" | Where-Object { $_ -match "^\d+`t" })
 $s1 = $st | Where-Object { $_ -match "`tOFFICE-PC1`t" } | ForEach-Object { ,($_ -split "`t") } | Select-Object -First 1
 Result 'console status: both PCs online with snapshots, last snapshot, shield, disk health, alerts, job, version' ($r.code -eq 0 -and $st.Count -eq 2 -and @($st | Where-Object { $_ -match "`tonline`t" }).Count -eq 2 -and
-    [int]$s1[5] -ge 1 -and $s1[6] -match 'T:' -and $s1[7] -match '^(on|off)$' -and $s1[10] -match '^(OK|WARNING|FAILING|UNKNOWN)$' -and $s1[14] -eq 'idle' -and $s1[15] -ne '') "$($s1 -join ' | ')"
+    [int]$s1[5] -ge 1 -and $s1[6] -match '^\d{4}-\d\d-\d\d ' -and $s1[7] -match '^(on|off)$' -and $s1[10] -match '^(OK|WARNING|FAILING|UNKNOWN)$' -and $s1[14] -eq 'idle' -and $s1[15] -ne '') "$($s1 -join ' | ')"
 $r = Run $sk @('console','status','OFFICE-PC2'); Result 'console status (plain text) for one PC' ($r.code -eq 0 -and $r.out -match 'ONLINE' -and $r.out -match 'Disk health' -and $r.out -match 'Shield')
 $r = Run $skx86 @('console','status','--tsv'); Result '32-bit engine as console: same status' ($r.code -eq 0 -and @($r.out -split "`n" | Where-Object { $_ -match "`tonline`t" }).Count -eq 2)
 
@@ -125,7 +130,7 @@ Remove-Item Env:SK_SELFTEST_CONSOLE -ErrorAction SilentlyContinue
 # ---- snapshot now (remote, background) + view snapshots
 $r = Run $sk @('console','snapshots','OFFICE-PC2','--tsv'); $n0 = @($r.out -split "`n" | Where-Object { $_ -match "^\d+`t" }).Count
 "lan console test" | Set-Content 'T:\lanconsole.txt'
-$r = Run $sk @('console','snapshot','OFFICE-PC2','T:','--store','S:'); $okS = $r.code -eq 0 -and $r.out -match 'started'
+$r = Run $sk @('console','snapshot','OFFICE-PC2','T:','--store',"${lS}:"); $okS = $r.code -eq 0 -and $r.out -match 'started'
 $j = WaitJob 'OFFICE-PC2' 240
 $r = Run $sk @('console','snapshots','OFFICE-PC2','--tsv'); $sn = @($r.out -split "`n" | Where-Object { $_ -match "^\d+`t" })
 $mine = @($sn | Where-Object { $_ -match "`tT:`t" -and $_ -match "`tOffice console`t" }) | Select-Object -Last 1
@@ -160,7 +165,7 @@ Result 'health report PDF of a PC fetched over the encrypted channel (Arabic)' (
 $job = Start-Job -ScriptBlock $relay -ArgumentList 47641, 47621, @('req', 'ans'), "$lt\capture2.bin"
 $okR = WaitPort 47641 40
 $env:SK_LAN_VIA = '127.0.0.1:47641'
-$r1 = Run $sk @('console','snapshot','OFFICE-PC2','T:','--store','S:')
+$r1 = Run $sk @('console','snapshot','OFFICE-PC2','T:','--store',"${lS}:")
 $r2 = Run $sk @('console','status','OFFICE-PC2')
 Remove-Item Env:SK_LAN_VIA
 Wait-Job $job -Timeout 60 | Out-Null; Remove-Job $job -Force -ErrorAction SilentlyContinue
@@ -202,4 +207,5 @@ Result 'agent off: task stopped + removed, firewall rules removed, port closed' 
 # ---- clean up
 foreach ($f in 'agent.dat', 'console.dat', 'console-job.log') { Remove-Item "$pd\$f" -Force -ErrorAction SilentlyContinue }
 Remove-Item 'T:\lanconsole.txt', 'T:\lan-new.txt' -Force -ErrorAction SilentlyContinue
+DiskPart @("select vdisk file=`"$vdir\lanstore.vhdx`"", "detach vdisk") | Out-Null
 if ($taskWasOn) { Run $sk @('agent','on') | Out-Null }
