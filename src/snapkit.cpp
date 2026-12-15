@@ -6927,6 +6927,7 @@ static bool clPasswordOk(const ClCfg& k) {
 static std::wstring clPcName() { wchar_t pc[64] = {0}; DWORD n = 64; GetComputerNameW(pc, &n); return pc; }
 static std::wstring clStatePath(const SkHeader& S) { return clDir() + L"\\up_" + fromUtf8(hexOf(S.snapId, 16)) + L".state"; }
 static std::wstring clFt(uint64_t ft) { return ft ? fmtTime(ft) : L"?"; }
+static std::wstring clSz(uint64_t b) { if (b >= (1ull << 30)) return gb(b); wchar_t t[32]; swprintf(t, 32, L"%.1f MB", b / 1048576.0); return t; }
 static uint64_t g_clStopAfter = 0;   // CI hook SK_CLOUD_STOP_AFTER=N: stop after N chunks as if the PC went off (state kept)
 
 // upload one snapshot file. 0 ok, 60 not connected, 61 Google access, 62 network / interrupted (continues next time),
@@ -6948,7 +6949,7 @@ static int clUploadOne(ClCfg& c, ClCfg& k, const uint8_t ck[32], const std::wstr
     if (!resumed) {
         memset(&s.H, 0, sizeof(s.H)); memcpy(s.H.magic, CL_MAGIC, 8); s.H.version = 1; s.H.headerSize = sizeof(ClHeader); s.H.segSize = CL_SEG;
         s.H.plainSize = (uint64_t)fsz.QuadPart; s.H.segCount = s.H.plainSize ? (s.H.plainSize + CL_SEG - 1) / CL_SEG : 1;
-        pr(L"  checking %ls (SHA-256)...\n", gb(s.H.plainSize).c_str());
+        pr(L"  checking %ls (SHA-256)...\n", clSz(s.H.plainSize).c_str());
         if (!clFileSha(s.h, s.H.plainSize, s.H.plainSha)) { if (clWaitGood()) return 63; epr(L"ERROR: cannot read %ls\n", path.c_str()); return 9; }
         clCkId(ck, s.H.ckId);
         if (!skc::randomBytes(s.fk, 32) || !skc::randomBytes(s.H.noncePrefix, 4) || !skc::wrapKey(ck, s.fk, "SKCF", s.H.fkByCk)) { epr(L"ERROR: crypto\n"); return 9; }
@@ -6991,7 +6992,7 @@ static int clUploadOne(ClCfg& c, ClCfg& k, const uint8_t ck[32], const std::wstr
         if (q == -3) { DeleteFileW(stp.c_str()); return 0; }
         if (q == -2) { epr(L"ERROR: %ls\n", why.c_str()); return 62; }
         if (q == -1) { pr(L"  The earlier upload session expired (Google keeps it one week) - starting again.\n"); resumed = false; }
-        else { off = (uint64_t)q; pr(L"  Continuing the interrupted upload at %ls of %ls.\n", gb(off).c_str(), gb(s.total).c_str()); }
+        else { off = (uint64_t)q; pr(L"  Continuing the interrupted upload at %ls of %ls.\n", clSz(off).c_str(), clSz(s.total).c_str()); }
     }
     if (!resumed) {
         if (int rc = newSession()) { epr(L"ERROR: cannot start the upload: %ls\n", why.c_str()); return rc; }
@@ -7010,7 +7011,7 @@ static int clUploadOne(ClCfg& c, ClCfg& k, const uint8_t ck[32], const std::wstr
         ClResp r; int code = clHttp(L"PUT", fromUtf8(session), h, buf.data(), n, r);
         if (code == 308) {
             uint64_t got = 0; if (!r.range.empty()) { size_t d = r.range.find(L'-'); if (d != std::wstring::npos) got = (uint64_t)_wtoi64(r.range.c_str() + d + 1) + 1; }
-            if (got < off + n) pr(L"  Google kept %ls of this part - sending the rest again.\n", gb(got > off ? got - off : 0).c_str());
+            if (got < off + n) pr(L"  Google kept %ls of this part - sending the rest again.\n", clSz(got > off ? got - off : 0).c_str());
             off = got; fails = 0; ++chunksSent;
         } else if (code == 200 || code == 201) {
             jsonStr(r.body, 0, "id", outId); std::string sz; uint64_t have = s.total;
@@ -7033,7 +7034,7 @@ static int clUploadOne(ClCfg& c, ClCfg& k, const uint8_t ck[32], const std::wstr
             continue;
         }
         int pct = (int)(off * 100 / s.total);
-        if (pct != lastPct && !g_opt.quiet) { pr(L"  uploading %d%%  (%ls of %ls)\n", pct, gb(off).c_str(), gb(s.total).c_str()); lastPct = pct; }
+        if (pct != lastPct && !g_opt.quiet) { pr(L"  uploading %d%%  (%ls of %ls)\n", pct, clSz(off).c_str(), clSz(s.total).c_str()); lastPct = pct; }
         if (g_clStopAfter && chunksSent >= g_clStopAfter && off < s.total) { pr(L"  [test] stopped after %llu part(s), as if the PC was switched off.\n", (unsigned long long)chunksSent); return 62; }
     }
     DeleteFileW(stp.c_str());
@@ -7332,7 +7333,7 @@ static int cmdCloud(const std::vector<std::wstring>& a, const std::wstring& stor
                               fromUtf8(f[i].drive).c_str(), (unsigned long long)f[i].size, f[i].parentId.empty() ? L"full" : L"inc", local ? L"local" : L"cloud-only",
                               fromUtf8(f[i].snapId).c_str(), fromUtf8(f[i].label).c_str());
             else pr(L"%3zu  %-17ls %-15ls %-5ls %-5ls %-10ls %-5ls %ls\n", i + 1, clFt(f[i].created).c_str(), fromUtf8(f[i].pc).c_str(), fromUtf8(f[i].drive).c_str(),
-                    f[i].parentId.empty() ? L"full" : L"inc", gb(f[i].size).c_str(), local ? L"yes" : L"no", fromUtf8(f[i].label).c_str());
+                    f[i].parentId.empty() ? L"full" : L"inc", clSz(f[i].size).c_str(), local ? L"yes" : L"no", fromUtf8(f[i].label).c_str());
         }
         if (!g_opt.tsv) pr(L"%zu copy(ies). Download one with 'snapkit cloud download <#>'.\n", f.size());
         return 0;
@@ -7433,8 +7434,8 @@ static int cmdCloud(const std::vector<std::wstring>& a, const std::wstring& stor
             if (h == INVALID_HANDLE_VALUE) { epr(L"ERROR: cannot write in %ls\n", dir.c_str()); rc = 9; break; }
             LARGE_INTEGER psz; GetFileSizeEx(h, &psz); uint64_t got = (uint64_t)psz.QuadPart;
             if (got > x.size) { SetFilePointer(h, 0, nullptr, FILE_BEGIN); SetEndOfFile(h); got = 0; }
-            if (got) pr(L"  Continuing the interrupted download at %ls.\n", gb(got).c_str());
-            pr(L"Downloading %ls (%ls)...\n", fromUtf8(x.name).c_str(), gb(x.size).c_str());
+            if (got) pr(L"  Continuing the interrupted download at %ls.\n", clSz(got).c_str());
+            pr(L"Downloading %ls (%ls)...\n", fromUtf8(x.name).c_str(), clSz(x.size).c_str());
             int fails = 0;
             while (got < x.size) {
                 LARGE_INTEGER e; e.QuadPart = (LONGLONG)got; SetFilePointerEx(h, e, nullptr, FILE_BEGIN); SetEndOfFile(h);

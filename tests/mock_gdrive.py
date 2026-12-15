@@ -8,7 +8,7 @@
 #   GET/POST/DELETE /drive/v3/files[/<id>]      list (q: 'X' in parents / name=.. folder), metadata, alt=media (Range), create, delete
 #   POST /upload/drive/v3/files?uploadType=resumable   -> Location with upload_id; PUT chunks (Content-Range) -> 308 / 200
 # Faults (<dir>/faults.json, read on every request): {"fail503":[n,..]} n-th data PUT answers 503; {"short":[n]} n-th data PUT
-# keeps only half (256 KiB aligned); {"expire_access":1} every issued access token stops working once (401 -> refresh);
+# keeps only half (256 KiB aligned); {"expire_access":1} the next API call finds its access token expired (401 once -> refresh);
 # {"cut_download":N,"cut_times":K} the first K media downloads send only N bytes (resume with Range).
 # <dir>/stats.json: counters; <dir>/files/<id>.bin: stored content (a test may change bytes to test tamper detection).
 import base64, hashlib, json, os, sys, threading, time, urllib.parse
@@ -44,8 +44,8 @@ class H(BaseHTTPRequestHandler):
     def authed(self):
         a = self.headers.get('Authorization', '')
         ok = a.startswith('Bearer ') and a[7:] in S['access']
-        if ok and faults().get('expire_access') and a[7:] not in S.setdefault('expired_once', set()):
-            S['expired_once'].add(a[7:]); S['access'].discard(a[7:]); ok = False
+        if ok and faults().get('expire_access') and not S.get('expired_once'):   # the next API call: access token expired (once)
+            S['expired_once'] = True; S['access'].discard(a[7:]); ok = False
         if not ok: S['stats']['r401'] += 1; self.send(401, {'error': {'code': 401, 'message': 'Invalid Credentials'}})
         return ok
     def fileobj(self, f):
