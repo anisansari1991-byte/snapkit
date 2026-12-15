@@ -4594,16 +4594,24 @@ static int tgListen(int forSeconds) {
         std::string resp;
         int code = tgHttp(tgApi() + L"/bot" + fromUtf8(c.token) + L"/getUpdates?timeout=" + std::to_wstring(to) + L"&offset=" + std::to_wstring(off), "", resp);
         if (code != 200) { Sleep(forSeconds > 0 ? 1000 : 30000); continue; }
-        size_t p = 0; long long uid;
-        while (jsonNum(resp, p, "update_id", uid, &p)) {
-            size_t next = resp.find("\"update_id\"", p);
-            std::string seg = resp.substr(p, next == std::string::npos ? std::string::npos : next - p);
-            long long chat = 0; std::string text;
+        // split "result":[ {...}, {...} ] into whole update objects (brace depth, strings skipped), so the key order inside
+        // an update does not matter (update_id may come before or after "message")
+        size_t rp = resp.find("\"result\""); rp = rp == std::string::npos ? std::string::npos : resp.find('[', rp);
+        for (size_t i = rp == std::string::npos ? resp.size() : rp + 1; i < resp.size(); ++i) {
+            if (resp[i] == ']') break;
+            if (resp[i] != '{') continue;
+            size_t b = i; int depth = 0; bool inStr = false;
+            for (; i < resp.size(); ++i) {
+                char ch = resp[i];
+                if (inStr) { if (ch == '\\') ++i; else if (ch == '"') inStr = false; continue; }
+                if (ch == '"') inStr = true; else if (ch == '{') ++depth; else if (ch == '}' && --depth == 0) break;
+            }
+            std::string seg = resp.substr(b, i - b + 1);
+            long long uid = 0, chat = 0; std::string text;
+            if (!jsonNum(seg, 0, "update_id", uid)) continue;
             size_t cp = seg.find("\"chat\"");
             if (cp != std::string::npos && jsonNum(seg, cp, "id", chat) && jsonStr(seg, 0, "text", text)) handled += tgHandle(c, std::to_string(chat), text);
             saveSetting(L"tgoffset", std::to_wstring(uid + 1));
-            if (next == std::string::npos) break;
-            p = next;
         }
         if (forSeconds > 0) Sleep(500);
     }
