@@ -54,6 +54,7 @@ enum Str {
     S_DIFF, S_DIFF_TITLE, S_DIFF_WITH, S_COL_CHANGE, S_COL_PATH, S_COL_OLDSIZE, S_COL_NEWSIZE, S_CH_ADDED, S_CH_CHANGED, S_CH_DELETED, S_DIFF_SUMMARY, S_RD_GO,
     S_RM_DELETED, S_RM_CHANGED, S_RD_TITLE, S_RD_NOTHING,
     S_PROTECT, S_PROTECT_TITLE, S_WATCH_ON, S_WATCH_GAP,
+    S_SHIELD_ON,
     S_RESCUE_ON,
     S_BOOTKEY_ON, S_BOOTMENU_ON,
     S_COUNT
@@ -237,6 +238,7 @@ static const StrRow STRINGS[] = {
     {S_PROTECT_TITLE, L"Protection - automatic safety features", L"الحماية - ميزات الأمان التلقائية"},
     {S_WATCH_ON, L"Take a snapshot before software installs and Windows Update installs", L"أخذ لقطة قبل تثبيت البرامج وتحديثات ويندوز"},
     {S_WATCH_GAP, L"At most one pre-install snapshot every (minutes):", L"لقطة واحدة قبل التثبيت كحد أقصى كل (دقائق):"},
+    {S_SHIELD_ON, L"Ransomware shield: watch for mass encryption, lock good snapshots, pause the attacker", L"درع برامج الفدية: مراقبة التشفير الجماعي وقفل اللقطات السليمة وإيقاف المهاجم"},
     {S_RESCUE_ON, L"Open SnapKit Restore automatically when Windows fails to start (2 failed starts in a row)", L"فتح استعادة SnapKit تلقائياً عند فشل بدء ويندوز (مرتان متتاليتان)"},
     {S_BOOTKEY_ON, L"Boot hotkey: press F11 while the PC starts to open SnapKit Restore", L"مفتاح الإقلاع: اضغط F11 أثناء بدء التشغيل لفتح استعادة SnapKit"},
     {S_BOOTMENU_ON, L"Also show the boot menu with SnapKit Restore for 5 seconds at every start", L"إظهار قائمة الإقلاع مع استعادة SnapKit لمدة 5 ثوانٍ عند كل تشغيل"},
@@ -1004,7 +1006,7 @@ static void actSettings() {
     runModal(g_main, ui.d, st);
 }
 // ---- 0.5c: Protection dialog (install watcher; later features add their rows here)
-struct ProtUi { HWND d = nullptr, watch = nullptr, gap = nullptr, bootkey = nullptr, bootmenu = nullptr, rescue = nullptr; int y = 0; };
+struct ProtUi { HWND d = nullptr, watch = nullptr, gap = nullptr, bootkey = nullptr, bootmenu = nullptr, rescue = nullptr, shield = nullptr; int y = 0; };
 static HWND buildProtectDialog(DlgState& st, ProtUi& ui) {
     int W = 620, H = 470;
     ui.d = newDialog(g_main, T(S_PROTECT_TITLE), W, H, &st);
@@ -1017,12 +1019,15 @@ static HWND buildProtectDialog(DlgState& st, ProtUi& ui) {
     ui.y += 62;
     ui.rescue = addCtl(ui.d, L"BUTTON", T(S_RESCUE_ON), WS_TABSTOP | BS_AUTOCHECKBOX | BS_MULTILINE, 12, ui.y, W - 24, 34, 334);
     ui.y += 40;
+    ui.shield = addCtl(ui.d, L"BUTTON", T(S_SHIELD_ON), WS_TABSTOP | BS_AUTOCHECKBOX | BS_MULTILINE, 12, ui.y, W - 24, 34, 335);
+    ui.y += 40;
     addCtl(ui.d, L"STATIC", T(S_FOOTER), 0, 12, H - 76, W - 24, 20, -1);
     addCtl(ui.d, L"BUTTON", T(S_APPLY), WS_TABSTOP | BS_DEFPUSHBUTTON, W - 264, H - 44, 120, 30, IDOK);
     addCtl(ui.d, L"BUTTON", T(S_CLOSE), WS_TABSTOP, W - 136, H - 44, 120, 30, IDCANCEL);
     return ui.d;
 }
 static void loadProtect(ProtUi& ui) {
+    { std::wstring o; if (runEngine(L"shield status", o) == 0) SendMessageW(ui.shield, BM_SETCHECK, BST_CHECKED, 0); }
     { std::wstring o; if (runEngine(L"rescue status", o) == 0) SendMessageW(ui.rescue, BM_SETCHECK, BST_CHECKED, 0); }
     { std::wstring o; if (runEngine(L"boot-key status --tsv", o) == 0) SendMessageW(ui.bootkey, BM_SETCHECK, BST_CHECKED, 0);
       for (auto& l : splitLines(o)) { auto f = splitTab(l); if (f.size() >= 4 && _wcsicmp(f[3].c_str(), L"yes") == 0) SendMessageW(ui.bootmenu, BM_SETCHECK, BST_CHECKED, 0); } }
@@ -1032,6 +1037,7 @@ static void loadProtect(ProtUi& ui) {
 static void actProtect() {
     DlgState st; ProtUi ui; buildProtectDialog(st, ui); loadProtect(ui);
     bool wasOn = SendMessageW(ui.watch, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    bool wasShield = SendMessageW(ui.shield, BM_GETCHECK, 0, 0) == BST_CHECKED;
     bool wasRescue = SendMessageW(ui.rescue, BM_GETCHECK, 0, 0) == BST_CHECKED;
     bool wasKey = SendMessageW(ui.bootkey, BM_GETCHECK, 0, 0) == BST_CHECKED, wasMenu = SendMessageW(ui.bootmenu, BM_GETCHECK, 0, 0) == BST_CHECKED;
     st.onCommand = [&](HWND h, int id) {
@@ -1045,6 +1051,8 @@ static void actProtect() {
         if (key != wasKey || (key && menu != wasMenu)) { if (key && wasKey) { runEngine(L"boot-key off", o); } rc |= runEngine(key ? (menu ? L"boot-key on --menu 5" : L"boot-key on") : L"boot-key off", o); all += o; wasKey = key; wasMenu = menu; }
         bool rs = SendMessageW(ui.rescue, BM_GETCHECK, 0, 0) == BST_CHECKED;
         if (rs != wasRescue) { rc |= runEngine(rs ? L"rescue on" : L"rescue off", o); all += o; wasRescue = rs; }
+        bool sh = SendMessageW(ui.shield, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        if (sh != wasShield) { rc |= runEngine(sh ? L"shield on" : L"shield off", o); all += o; wasShield = sh; }
         appendLog(all);   // protect-apply
         msg(h, rc ? F(S_FAILED, rc) + L"\n" + all : std::wstring(T(S_SAVED)), rc ? MB_ICONERROR : MB_ICONINFORMATION);
         return false;
@@ -1350,6 +1358,7 @@ static int selftest(const std::wstring& logPath) {
               GetDlgItem(d, 330) == ui.watch && GetDlgItem(d, 331) == ui.gap && isRtl(d) == (lang == 1) && isRtl(ui.watch) == (lang == 1));
         check((std::wstring(L"0.5c: Protection dialog - boot hotkey + boot menu - ") + L_).c_str(), ui.bootkey && GetDlgItem(d, 332) == ui.bootkey && GetDlgItem(d, 333) == ui.bootmenu && text(ui.bootkey) == T(S_BOOTKEY_ON));
         check((std::wstring(L"0.5c: Protection dialog - boot-fail rescue - ") + L_).c_str(), ui.rescue && GetDlgItem(d, 334) == ui.rescue && text(ui.rescue) == T(S_RESCUE_ON) && isRtl(ui.rescue) == (lang == 1));
+        check((std::wstring(L"0.5c: Protection dialog - ransomware shield - ") + L_).c_str(), ui.shield && GetDlgItem(d, 335) == ui.shield && text(ui.shield) == T(S_SHIELD_ON));
         DestroyWindow(d);
     }
     for (int lang = 0; lang < 2; ++lang) {

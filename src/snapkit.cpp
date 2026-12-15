@@ -66,7 +66,7 @@
 #define SKF_WATCH    1   // pre-install / Windows Update auto snapshot watcher (no driver), rate-limited
 #define SKF_BOOTKEY  1   // boot hotkey / boot menu timeout for SnapKit Restore (bcdedit)
 #define SKF_RESCUE   1   // boot-fail auto rescue (3 failed starts -> SnapKit Restore)
-#define SKF_SHIELD   0   // ransomware shield: USN rate + entropy + canary files
+#define SKF_SHIELD   1   // ransomware shield: USN rate + entropy + canary files
 #define SKF_TELEGRAM 0   // Telegram alerts + PIN commands (own bot token, DPAPI)
 #define SKF_REPORT   0   // one-page health report PDF (EN + AR), written from scratch
 
