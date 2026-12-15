@@ -67,7 +67,7 @@ $r = Run $sk @('agent','run','--port','47611','--udp','47610','2'); Result 'a se
 # ---- discovery
 $r = Run $sk @('console','scan','--ports',$ports,'--tsv')
 $rows = @($r.out -split "`n" | Where-Object { $_ -match "^\d+`t" })
-Result 'scan (UDP discovery) finds both PCs, not paired yet' ($r.code -eq 0 -and $rows.Count -eq 2 -and $r.out -match "OFFICE-PC1`t127\.0\.0\.1`t47611`tnew" -and $r.out -match "OFFICE-PC2`t127\.0\.0\.1`t47621`tnew") "$($rows.Count) found"
+Result 'scan (UDP discovery) finds both PCs (LAN address preferred over 127.0.0.1), not paired yet' ($r.code -eq 0 -and $rows.Count -eq 2 -and $r.out -match "OFFICE-PC1`t[0-9.]+`t47611`tnew" -and $r.out -match "OFFICE-PC2`t[0-9.]+`t47621`tnew") "$($rows.Count) found"
 $r = Run $sk @('console','scan','--ports',$ports); Result 'scan (plain text) explains how to pair' ($r.out -match 'Allow an office console' -and $r.out -match 'console pair')
 
 # ---- pairing
@@ -95,7 +95,7 @@ Result 'on the wire: commands and answers encrypted (no "status", PC name, snaps
 $r = Run $sk @('console','pair','127.0.0.1:47611',$codeA); Result 'the code works only once (74 afterwards)' ($r.code -eq 74)
 $r = AsB { Run $sk @('agent','pair','--tsv') }; $codeB = (($r.out -split "`n")[0] -split "`t")[0]
 $r = Run $sk @('console','pair','OFFICE-PC2',$codeB,'--ports',$ports); Result 'pair a PC by its NAME (found by discovery)' ($r.code -eq 0 -and $r.out -match 'Paired with OFFICE-PC2')
-$r = Run $sk @('console','scan','--ports',$ports,'--tsv'); Result 'scan: both PCs now paired; addresses updated' ($r.out -match "OFFICE-PC1`t127\.0\.0\.1`t47611`tpaired" -and $r.out -match "OFFICE-PC2`t127\.0\.0\.1`t47621`tpaired")
+$r = Run $sk @('console','scan','--ports',$ports,'--tsv'); Result 'scan: both PCs now paired; addresses updated' ($r.out -match "OFFICE-PC1`t[0-9.]+`t47611`tpaired" -and $r.out -match "OFFICE-PC2`t[0-9.]+`t47621`tpaired")
 $craw = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$pd\console.dat"))
 Result 'console.dat is DPAPI-encrypted (no names, addresses or keys in clear)' ($craw -notmatch 'OFFICE' -and $craw -notmatch '127\.0\.0\.1' -and $craw -notmatch '4f46464943452d504331')
 $r = AsB { Run $sk @('agent','status','--tsv') }; Result 'agent status on OFFICE-PC2: 1 paired console, no code left' ($r.out -match "`t1`t" -and $r.out -match "`tnocode`t")
