@@ -59,6 +59,8 @@ enum Str {
     S_SHIELD_ON,
     S_RESCUE_ON,
     S_BOOTKEY_ON, S_BOOTMENU_ON,
+    // 0.6
+    S_CLONE, S_CLONE_INFO, S_CLONE_SRC, S_CLONE_DST, S_CLONE_CONFIRM,
     S_COUNT
 };
 struct StrRow { Str id; const wchar_t* en; const wchar_t* ar; };
@@ -253,6 +255,12 @@ static const StrRow STRINGS[] = {
     {S_RESCUE_ON, L"Open SnapKit Restore automatically when Windows fails to start (2 failed starts in a row)", L"فتح استعادة SnapKit تلقائياً عند فشل بدء ويندوز (مرتان متتاليتان)"},
     {S_BOOTKEY_ON, L"Boot hotkey: press F11 while the PC starts to open SnapKit Restore", L"مفتاح الإقلاع: اضغط F11 أثناء بدء التشغيل لفتح استعادة SnapKit"},
     {S_BOOTMENU_ON, L"Also show the boot menu with SnapKit Restore for 5 seconds at every start", L"إظهار قائمة الإقلاع مع استعادة SnapKit لمدة 5 ثوانٍ عند كل تشغيل"},
+    {S_CLONE, L"Clone disk...", L"نسخ القرص..."},
+    {S_CLONE_INFO, L"Copy a whole disk (Windows, EFI, recovery, data) to a new disk or SSD. Only used space is copied; the last partition grows to fill a bigger disk. The target disk is ERASED.",
+                   L"نسخ قرص كامل (ويندوز و EFI والاسترداد والبيانات) إلى قرص جديد أو SSD. يتم نسخ المساحة المستخدمة فقط ويتم توسيع القسم الأخير ليملأ القرص الأكبر. سيتم مسح القرص الهدف."},
+    {S_CLONE_SRC, L"Source disk number (see Disks):", L"رقم القرص المصدر (انظر الأقراص):"},
+    {S_CLONE_DST, L"Target disk number - it will be ERASED:", L"رقم القرص الهدف - سيتم مسحه:"},
+    {S_CLONE_CONFIRM, L"ALL DATA ON THE TARGET DISK WILL BE ERASED. Clone now?", L"سيتم مسح جميع البيانات على القرص الهدف. هل تريد النسخ الآن؟"},
 };
 static int g_lang = 0;                       // 0 English, 1 Arabic
 static const wchar_t* T(Str id) {
@@ -837,8 +845,8 @@ static HWND buildStoresDialog(DlgState& st, StoresUi& ui) {
     ui.d = newDialog(g_main, T(S_STORES_TITLE), W, H, &st);
     ui.list = addList(ui.d, 12, 12, W - 24, H - 110, {{S_COL_STORE, 300}, {S_COL_FREE, 90}, {S_COL_SNAPS, 80}, {S_COL_KIND, 70}, {S_COL_FOR, 90}, {S_DEFAULT_MARK, 80}});
     addCtl(ui.d, L"STATIC", T(S_FOOTER), 0, 12, H - 92, W - 24, 20, -1);
-    const std::pair<int, Str> btns[] = { {300, S_MOVE_STORE}, {301, S_ADD_NAS}, {302, S_PLAN}, {303, S_SPACE}, {304, S_DISKS}, {IDCANCEL, S_CLOSE} };
-    int x = 12, bw = (W - 24 - 5 * 8) / 6;
+    const std::pair<int, Str> btns[] = { {300, S_MOVE_STORE}, {301, S_ADD_NAS}, {302, S_PLAN}, {303, S_SPACE}, {304, S_DISKS}, {305, S_CLONE}, {IDCANCEL, S_CLOSE} };
+    int x = 12, bw = (W - 24 - 6 * 8) / 7;
     for (auto& b : btns) { addCtl(ui.d, L"BUTTON", T(b.second), WS_TABSTOP, x, H - 50, bw, 32, b.first); x += bw + 8; }
     return ui.d;
 }
@@ -884,6 +892,18 @@ static void actStores() {
             return false;
         } else if (id == 304) {
             std::wstring a; runEngine(L"disks", a); textDialog(h, T(S_DISKS), a + L"\n" + T(S_FOOTER)); return false;
+        } else if (id == 305) {   // 0.6: disk clone - plan (dry run) first, then the real clone after a yes
+            std::wstring dk, win; runEngine(L"disks", dk); runEngine(L"diskof C:", win);
+            while (!win.empty() && (win.back() == L'\n' || win.back() == L'\r' || win.back() == L' ')) win.pop_back();
+            std::vector<std::wstring> v;
+            if (formDialog(h, T(S_CLONE), T(S_CLONE_INFO), {{T(S_CLONE_SRC), false, win}, {T(S_CLONE_DST), false, L""}}, v) != IDOK || v.size() < 2 || v[0].empty() || v[1].empty()) return false;
+            std::wstring args = L"clone " + quoteArg(v[0]) + L" " + quoteArg(v[1]), plan;
+            HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
+            rc = runEngine(args + L" --dryrun", plan); SetCursor(old);
+            if (rc) { textDialog(h, T(S_CLONE), F(S_FAILED, rc) + L"\n" + plan); return false; }
+            if (msg(h, plan + L"\n\n" + T(S_CLONE_CONFIRM), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return false;
+            old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
+            rc = runEngine(args + L" --yes", o); SetCursor(old);
         }
         appendLog(o);
         msg(h, rc ? F(S_FAILED, rc) + L"\n" + o : std::wstring(T(S_DONE)) + L"\n" + o, rc ? MB_ICONERROR : MB_ICONINFORMATION);
@@ -1399,6 +1419,10 @@ static int selftest(const std::wstring& logPath) {
         check((std::wstring(L"0.5c: Protection dialog - Telegram alerts button - ") + L_).c_str(), ui.tg && GetDlgItem(d, 340) == ui.tg && text(ui.tg) == T(S_TELEGRAM) && *STRINGS[S_TG_TOKEN].ar && *STRINGS[S_TG_PIN].ar);
         check((std::wstring(L"0.5c: Protection dialog - health report PDF button - ") + L_).c_str(), ui.report && GetDlgItem(d, 341) == ui.report && text(ui.report) == T(S_REPORT));
         DestroyWindow(d);
+        { DlgState st2; StoresUi su; HWND sd = buildStoresDialog(st2, su); HWND cb = GetDlgItem(sd, 305);
+          check((std::wstring(L"0.6: Stores dialog - Clone disk button - ") + L_).c_str(),
+                cb && text(cb) == T(S_CLONE) && isRtl(sd) == (lang == 1) && *STRINGS[S_CLONE].ar && *STRINGS[S_CLONE_CONFIRM].ar && wcslen(T(S_CLONE_INFO)) > 20);
+          DestroyWindow(sd); }
     }
     for (int lang = 0; lang < 2; ++lang) {
         setLanguage(lang);

@@ -14,7 +14,8 @@ $T05C = @('audit','delta','diff','restdel','watch','bootkey','rescue','shield','
 $T05B_AFTER_SETUP = @('setup')
 $T05B_END = @('uninstall')
 # 0.6 features, same one-by-one rule (tests/t06_<name>.ps1, run at the very end)
-$T06 = @('deploy')
+$T06 = @('deploy','clone')
+$T06_NEED_SETUP = @('deploy')   # 0.6 tests that reuse the restore image built by section 7 (the others build their own disks)
 # CI test selection (saves Actions minutes; tests/ci-select.sh sets these from the commit message / changed files):
 #   SK_FULL=1          -> everything below (workflow_dispatch full=true, or [full] in the commit message)
 #   SK_ONLY=a,b        -> smoke check + only those feature test files + the sections they need
@@ -29,7 +30,7 @@ if (-not $FULL) {
 # core sections 4-6d (restore, rotation, 0.4 disks + rescue, 0.5a) build the disks/store state the 0.5b/0.5c tests use
 $NEED_CORE  = $FULL -or ($T05B.Count + $T05C.Count + $T05B_AFTER_SETUP.Count) -gt 0
 # section 7 (full setup) builds the restore image the 0.6 tests reuse; the uninstall test then leaves the PC clean for them
-$NEED_SETUP = $FULL -or $T05B_AFTER_SETUP.Count -gt 0 -or $T06.Count -gt 0 -or $ONLY -contains 'uninstall'
+$NEED_SETUP = $FULL -or $T05B_AFTER_SETUP.Count -gt 0 -or @($T06 | Where-Object { $T06_NEED_SETUP -contains $_ }).Count -gt 0 -or $ONLY -contains 'uninstall'
 if (-not $FULL) { $T05B_END = if ($NEED_SETUP) { @('uninstall') } else { @() } }
 $NEED_USB   = $FULL -or $ONLY -contains 'rescueusb'
 $mode = if ($FULL) { 'FULL suite' } else { "selective: only=[$($ONLY -join ',')] core=$NEED_CORE setup=$NEED_SETUP rescueusb=$NEED_USB (whole suite: [full] in the commit message or workflow_dispatch full=true)" }

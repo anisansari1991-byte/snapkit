@@ -69,6 +69,7 @@
 #define SKF_SHIELD   1   // ransomware shield: USN rate + entropy + canary files
 #define SKF_TELEGRAM 1   // Telegram alerts + PIN commands (own bot token, DPAPI)
 #define SKF_REPORT   1   // one-page health report PDF (EN + AR), written from scratch
+#define SKF_CLONE    1   // 0.6: disk clone HDD -> SSD (VSS, used blocks only, grow/shrink, new ids, bcdboot)
 
 static const char*    SK_MAGIC   = "SNAPKIT1";
 static const uint32_t SK_VERSION = 1;          // plain image (0.4)
@@ -4839,6 +4840,447 @@ static int cmdReport(const std::vector<std::wstring>& a) {
 #else
 static int cmdReport(const std::vector<std::wstring>&) { return 1; }
 #endif
+// ---------------------------------------------------------------- 0.6 feature 2: disk clone (HDD -> SSD), no driver
+// snapkit clone <srcdisk> <dstdisk> [--dryrun] [--yes] [--novss]
+//  - copies every partition (EFI, MSR, Windows, recovery, data) of the source disk to the target disk, same partition style
+//  - NTFS volumes with a drive letter are read from one VSS snapshot set; only clusters in use are copied (volume bitmap)
+//  - NTFS without a letter (recovery) is copied used-clusters-only from the live volume; anything else is copied raw
+//  - the Windows (or largest NTFS) partition grows to fill a larger target; partitions after it move to the end of the disk
+//  - a smaller target works when the used data fits below the new end of that partition; otherwise refused (exit 31 / 32)
+//  - target gets new disk / partition ids (both disks can stay connected); boot is rebuilt with bcdboot (UEFI or BIOS),
+//    the cloned Windows' MountedDevices entry for its system drive is pointed at the new partition, MBR boot code is copied
+//  exit: 0 ok, 1 cancelled, 11 target holds snapshots, 13 disk not found, 14 target holds the running Windows,
+//        30 same disk, 31 target too small for the used data, 32 shrink impossible (data near the end), 33 unsupported layout,
+//        34 read/write error, 35 data cloned but the boot fix failed
+struct ClPart {
+    uint64_t off = 0, len = 0, noff = 0, nlen = 0;
+    GUID type{}, id{}; uint64_t attrs = 0; std::wstring name;   // GPT
+    BYTE mbrType = 0; bool active = false;                      // MBR
+    std::wstring vol, letter, fs;                               // live volume (guid path with trailing slash), letter, file system
+    bool ntfs = false, windows = false, grow = false, viaVss = false;
+    uint32_t bps = 512, cs = 4096; uint64_t ntfsSectors = 0;    // NTFS geometry
+    uint64_t used = 0, lastUsedEnd = 0;                         // bytes in use, end of the highest used cluster (NTFS)
+    std::vector<uint8_t> bitmap;                                // NTFS volume bitmap used for the copy
+    std::wstring readDev;                                       // device the NTFS clusters are read from (shadow or live)
+    std::wstring newVol;                                        // target volume after the layout is written
+};
+static const GUID CL_ESP  = {0xC12A7328, 0xF81F, 0x11D2, {0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B}};
+static const GUID CL_LDMM = {0x5808C8AA, 0x7E8F, 0x42E0, {0x85, 0xD2, 0xE1, 0xE9, 0x04, 0x34, 0xCF, 0xB3}};
+static const GUID CL_LDMD = {0xAF9B60A0, 0x1431, 0x4F62, {0xBC, 0x68, 0x33, 0x11, 0x71, 0x4A, 0x69, 0xAD}};
+static const GUID CL_MSR  = {0xE3C9E316, 0x0B5C, 0x4DB8, {0x81, 0x7D, 0xF9, 0x2D, 0xF0, 0x02, 0x15, 0xAE}};
+static const uint64_t CL_MB = 1048576ull;
+static uint64_t clDown(uint64_t v, uint64_t a) { return v / a * a; }
+static uint64_t clUp(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
+static std::wstring clMb(uint64_t b) { wchar_t t[32]; swprintf(t, 32, L"%llu MB", (unsigned long long)(b / CL_MB)); return t; }
+static std::wstring guidText(const GUID& g) { wchar_t t[64]; StringFromGUID2(g, t, 64); return t; }
+static bool clDiskOpen(int n, bool write, HANDLE& h) {
+    wchar_t p[64]; swprintf(p, 64, L"\\\\.\\PhysicalDrive%d", n);
+    h = CreateFileW(p, GENERIC_READ | (write ? GENERIC_WRITE : 0), FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                    write ? (FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH) : 0, nullptr);
+    return h != INVALID_HANDLE_VALUE;
+}
+static std::vector<uint8_t> clLayout(HANDLE h) {
+    std::vector<uint8_t> b(256 * 1024); DWORD br = 0;
+    if (!DeviceIoControl(h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, nullptr, 0, b.data(), (DWORD)b.size(), &br, nullptr)) b.clear();
+    return b;
+}
+static bool clGeometry(HANDLE h, uint64_t& size, uint32_t& bps) {
+    DISK_GEOMETRY_EX g{}; DWORD br = 0;
+    if (!DeviceIoControl(h, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, nullptr, 0, &g, sizeof(g), &br, nullptr)) return false;
+    bps = g.Geometry.BytesPerSector ? g.Geometry.BytesPerSector : 512;
+    GET_LENGTH_INFORMATION li{}; size = DeviceIoControl(h, IOCTL_DISK_GET_LENGTH_INFO, nullptr, 0, &li, sizeof(li), &br, nullptr) ? (uint64_t)li.Length.QuadPart : (uint64_t)g.DiskSize.QuadPart;
+    return true;
+}
+// volume (guid path with trailing slash) that starts at byte `off` of disk `disk`
+static std::wstring clVolumeAt(int disk, uint64_t off) {
+    for (auto& v : enumVolumes()) {
+        HANDLE h = CreateFileW(rawVolumePath(v.guidPath).c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        std::vector<uint8_t> b(4096); DWORD br = 0; bool hit = false;
+        if (DeviceIoControl(h, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, nullptr, 0, b.data(), (DWORD)b.size(), &br, nullptr)) {
+            auto* e = (VOLUME_DISK_EXTENTS*)b.data();
+            hit = e->NumberOfDiskExtents == 1 && (int)e->Extents[0].DiskNumber == disk && (uint64_t)e->Extents[0].StartingOffset.QuadPart == off;
+        }
+        CloseHandle(h);
+        if (hit) return v.guidPath;
+    }
+    return L"";
+}
+static std::wstring clLetterOf(const std::wstring& vol) {
+    wchar_t paths[1024]; DWORD len = 0;
+    if (!vol.empty() && GetVolumePathNamesForVolumeNameW(vol.c_str(), paths, 1024, &len) && paths[0] && paths[1] == L':') return std::wstring(paths, 2);
+    return L"";
+}
+// NTFS geometry + bitmap of an open volume (live or shadow); false when it is not NTFS
+static bool clNtfsScan(HANDLE h, ClPart& p) {
+    NTFS_VOLUME_DATA_BUFFER d{}; DWORD br = 0;
+    if (!DeviceIoControl(h, FSCTL_GET_NTFS_VOLUME_DATA, nullptr, 0, &d, sizeof(d), &br, nullptr)) return false;
+    p.bps = d.BytesPerSector; p.cs = d.BytesPerCluster; p.ntfsSectors = (uint64_t)d.NumberSectors.QuadPart;
+    uint64_t total = (uint64_t)d.TotalClusters.QuadPart;
+    p.bitmap = tryVolumeBitmap(h, total);
+    if (p.bitmap.empty()) return false;
+    uint64_t n = 0, last = 0; bool any = false;
+    for (uint64_t c = 0; c < total; ++c) if (p.bitmap[(size_t)(c >> 3)] & (1u << (c & 7))) { ++n; last = c; any = true; }
+    p.used = n * p.cs; p.lastUsedEnd = any ? (last + 1) * p.cs : p.cs;
+    return true;
+}
+static bool clReadAt(HANDLE h, uint64_t off, void* buf, DWORD n) { return seekTo(h, off) && readAll(h, buf, n); }
+static bool clWriteAt(HANDLE h, uint64_t off, const void* buf, DWORD n) { return seekTo(h, off) && writeAll(h, buf, n); }
+static void clPrivileges() {
+    HANDLE tok; if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) return;
+    for (const wchar_t* n : {L"SeBackupPrivilege", L"SeRestorePrivilege"}) {
+        TOKEN_PRIVILEGES tp{}; tp.PrivilegeCount = 1; tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        if (LookupPrivilegeValueW(nullptr, n, &tp.Privileges[0].Luid)) AdjustTokenPrivileges(tok, FALSE, &tp, 0, nullptr, nullptr);
+    }
+    CloseHandle(tok);
+}
+// one VSS snapshot set for several drive letters; devices[i] = shadow device of roots[i]
+static bool clVssSet(const std::vector<std::wstring>& letters, Shadow& s, std::vector<std::wstring>& devices) {
+    HMODULE hv = LoadLibraryW(L"vssapi.dll");
+    PFN_CreateVBC pCreate = hv ? (PFN_CreateVBC)GetProcAddress(hv, "CreateVssBackupComponentsInternal") : nullptr;
+    pFreeProps = hv ? (PFN_FreeProps)GetProcAddress(hv, "VssFreeSnapshotPropertiesInternal") : nullptr;
+    if (!pCreate) { epr(L"ERROR: VSS is not available here%ls.\n", isWow64() ? L" (32-bit SnapKit on 64-bit Windows: use snapkit64)" : L""); return false; }
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED); (void)hr;
+    CoInitializeSecurity(nullptr, -1, nullptr, nullptr, RPC_C_AUTHN_LEVEL_PKT_PRIVACY, RPC_C_IMP_LEVEL_IDENTIFY, nullptr, EOAC_DYNAMIC_CLOAKING, nullptr);
+    auto fail = [&](const wchar_t* step, HRESULT h) { epr(L"ERROR: VSS %ls failed (HRESULT 0x%08lX)%ls\n", step, (unsigned long)h, isWow64() ? L" - use snapkit64 on 64-bit Windows" : L""); return false; };
+    if (FAILED(hr = pCreate(&s.bc))) return fail(L"CreateVssBackupComponents", hr);
+    if (FAILED(hr = s.bc->InitializeForBackup())) return fail(L"InitializeForBackup", hr);
+    if (FAILED(hr = s.bc->SetBackupState(false, false, VSS_BT_COPY, false))) return fail(L"SetBackupState", hr);
+    auto wait = [&](IVssAsync* a) -> HRESULT { if (!a) return S_OK; HRESULT w = a->Wait(), st = S_OK; if (SUCCEEDED(w)) a->QueryStatus(&st, nullptr); a->Release(); return FAILED(w) ? w : st; };
+    IVssAsync* a = nullptr;
+    if (FAILED(hr = s.bc->GatherWriterMetadata(&a)) || FAILED(hr = wait(a))) return fail(L"GatherWriterMetadata", hr);
+    VSS_ID setId; std::vector<VSS_ID> ids(letters.size());
+    if (FAILED(hr = s.bc->StartSnapshotSet(&setId))) return fail(L"StartSnapshotSet", hr);
+    for (size_t i = 0; i < letters.size(); ++i) {
+        std::wstring root = letters[i] + L"\\";
+        if (FAILED(hr = s.bc->AddToSnapshotSet((VSS_PWSZ)root.c_str(), GUID_NULL, &ids[i]))) return fail(L"AddToSnapshotSet", hr);
+    }
+    if (FAILED(hr = s.bc->PrepareForBackup(&a)) || FAILED(hr = wait(a))) return fail(L"PrepareForBackup", hr);
+    if (FAILED(hr = s.bc->DoSnapshotSet(&a)) || FAILED(hr = wait(a))) return fail(L"DoSnapshotSet", hr);
+    devices.clear();
+    for (auto& id : ids) {
+        VSS_SNAPSHOT_PROP p;
+        if (FAILED(hr = s.bc->GetSnapshotProperties(id, &p))) return fail(L"GetSnapshotProperties", hr);
+        devices.push_back(p.m_pwszSnapshotDeviceObject);
+        if (pFreeProps) pFreeProps(&p); else CoTaskMemFree(p.m_pwszSnapshotDeviceObject);
+    }
+    return true;
+}
+static wchar_t clFreeLetter(wchar_t after = L'F') {
+    DWORD m = GetLogicalDrives();
+    for (wchar_t c = L'Z'; c > after; --c) if (!(m & (1u << (c - L'A')))) return c;
+    return 0;
+}
+static std::wstring clMountTemp(const std::wstring& vol, bool& added) {
+    added = false; std::wstring l = clLetterOf(vol);
+    if (!l.empty()) return l;
+    wchar_t c = clFreeLetter(); if (!c) return L"";
+    std::wstring mp = std::wstring(1, c) + L":\\";
+    if (!SetVolumeMountPointW(mp.c_str(), vol.c_str())) return L"";
+    added = true; return mp.substr(0, 2);
+}
+static int clRun(const std::wstring& cmdline, std::wstring& out) {
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE}; HANDLE r, w;
+    if (!CreatePipe(&r, &w, &sa, 0)) return -1;
+    SetHandleInformation(r, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW si{}; si.cb = sizeof(si); si.dwFlags = STARTF_USESTDHANDLES; si.hStdOutput = w; si.hStdError = w; si.hStdInput = nullptr;
+    PROCESS_INFORMATION pi{}; std::wstring c = cmdline;
+    if (!CreateProcessW(nullptr, &c[0], nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) { CloseHandle(r); CloseHandle(w); return -1; }
+    CloseHandle(w);
+    std::string acc; char b[4096]; DWORD n;
+    while (ReadFile(r, b, sizeof(b), &n, nullptr) && n) acc.append(b, n);
+    WaitForSingleObject(pi.hProcess, 300000); DWORD code = 1; GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(r);
+    out.clear(); for (char ch : acc) out += (wchar_t)(unsigned char)ch;
+    return (int)code;
+}
+static void clClearFile(const std::wstring& f) { SetFileAttributesW(f.c_str(), FILE_ATTRIBUTE_NORMAL); DeleteFileW(f.c_str()); }
+
+static int cmdClone(int src, int dst, bool yes) {
+    bool dry = g_opt.dryRun;
+    pr(L"SnapKit disk clone%ls - %ls\n", dry ? L" (DRY RUN - nothing is written)" : L"", SK_CREDIT);
+    if (src < 0 || dst < 0) { epr(L"ERROR: give the source and target disk numbers (see 'snapkit disks').\n"); return 1; }
+    if (src == dst) { epr(L"ERROR: source and target are the same disk.\n"); return 30; }
+    DiskInfo si, di;
+    if (!queryDisk(src, si)) { epr(L"ERROR: disk %d not found.\n", src); return 13; }
+    if (!queryDisk(dst, di)) { epr(L"ERROR: disk %d not found.\n", dst); return 13; }
+    if (di.windows) { epr(L"ERROR: disk %d holds the running Windows - it cannot be the target.\n", dst); return 14; }
+    if (di.store)   { epr(L"ERROR: disk %d holds your snapshots - choose another target disk.\n", dst); return 11; }
+    HANDLE hs; if (!clDiskOpen(src, false, hs)) { epr(L"ERROR: cannot open disk %d (run as Administrator).\n", src); return 13; }
+    uint64_t ssize = 0, dsize = 0; uint32_t sbps = 512, dbps = 512;
+    clGeometry(hs, ssize, sbps);
+    { HANDLE hd; if (!clDiskOpen(dst, false, hd)) { CloseHandle(hs); epr(L"ERROR: cannot open disk %d.\n", dst); return 13; } clGeometry(hd, dsize, dbps); CloseHandle(hd); }
+    if (sbps != dbps) { CloseHandle(hs); epr(L"ERROR: sector sizes differ (source %u, target %u bytes) - a sector-exact clone is not possible.\n", sbps, dbps); return 33; }
+    std::vector<uint8_t> lay = clLayout(hs);
+    if (lay.empty()) { CloseHandle(hs); epr(L"ERROR: cannot read the partition table of disk %d.\n", src); return 34; }
+    auto* L = (DRIVE_LAYOUT_INFORMATION_EX*)lay.data();
+    bool gpt = L->PartitionStyle == PARTITION_STYLE_GPT;
+    if (L->PartitionStyle != PARTITION_STYLE_GPT && L->PartitionStyle != PARTITION_STYLE_MBR) { CloseHandle(hs); epr(L"ERROR: disk %d has no partition table.\n", src); return 33; }
+    std::vector<ClPart> parts;
+    for (DWORD i = 0; i < L->PartitionCount; ++i) {
+        auto& e = L->PartitionEntry[i];
+        if (e.PartitionLength.QuadPart <= 0) continue;
+        ClPart p; p.off = (uint64_t)e.StartingOffset.QuadPart; p.len = (uint64_t)e.PartitionLength.QuadPart;
+        if (gpt) {
+            p.type = e.Gpt.PartitionType; p.id = e.Gpt.PartitionId; p.attrs = e.Gpt.Attributes; p.name = std::wstring(e.Gpt.Name, wcsnlen(e.Gpt.Name, 36));
+            if (IsEqualGUID(p.type, CL_LDMM) || IsEqualGUID(p.type, CL_LDMD)) { CloseHandle(hs); epr(L"ERROR: disk %d is a dynamic disk - not supported.\n", src); return 33; }
+        } else {
+            if (e.Mbr.PartitionType == PARTITION_ENTRY_UNUSED) continue;
+            p.mbrType = e.Mbr.PartitionType; p.active = e.Mbr.BootIndicator != 0;
+            if (IsContainerPartition(p.mbrType) || p.mbrType == 0x42) { CloseHandle(hs); epr(L"ERROR: disk %d uses %ls - not supported yet (primary partitions only).\n", src, p.mbrType == 0x42 ? L"dynamic disk partitions" : L"an extended partition with logical drives"); return 33; }
+        }
+        parts.push_back(p);
+    }
+    std::sort(parts.begin(), parts.end(), [](const ClPart& a, const ClPart& b) { return a.off < b.off; });
+    if (parts.empty()) { CloseHandle(hs); epr(L"ERROR: disk %d has no partitions.\n", src); return 33; }
+    // volumes, file systems, used space (live estimate; the real copy re-reads it from the snapshot)
+    uint8_t* secBuf = (uint8_t*)bigAlloc(65536);
+    for (auto& p : parts) {
+        p.vol = clVolumeAt(src, p.off); p.letter = clLetterOf(p.vol);
+        if (clReadAt(hs, p.off, secBuf, sbps)) {
+            if (!memcmp(secBuf + 3, "-FVE-FS-", 8)) { CloseHandle(hs); epr(L"ERROR: partition at %ls is BitLocker-encrypted - suspend/decrypt BitLocker first.\n", clMb(p.off).c_str()); return 33; }
+            p.ntfs = !memcmp(secBuf + 3, "NTFS    ", 8);
+        }
+        if (!p.vol.empty()) { wchar_t fs[64] = {0}; if (GetVolumeInformationW(p.vol.c_str(), nullptr, 0, nullptr, nullptr, nullptr, fs, 64)) p.fs = fs; }
+        if (p.ntfs && !p.vol.empty()) {
+            HANDLE hv = CreateFileW(rawVolumePath(p.vol).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (hv == INVALID_HANDLE_VALUE || !clNtfsScan(hv, p)) p.ntfs = false;
+            if (hv != INVALID_HANDLE_VALUE) CloseHandle(hv);
+            p.windows = fileExists(p.vol + L"Windows\\System32\\config\\SYSTEM");
+        } else p.ntfs = false;              // NTFS that Windows has not mounted: copied raw
+        if (!p.ntfs) p.used = p.len;
+    }
+    // which partition grows / shrinks: the Windows one, else the largest NTFS, else the largest
+    int g = -1;
+    for (size_t i = 0; i < parts.size(); ++i) if (parts[i].windows) { g = (int)i; break; }
+    if (g < 0) for (size_t i = 0; i < parts.size(); ++i) if (parts[i].ntfs && (g < 0 || parts[i].len > parts[(size_t)g].len)) g = (int)i;
+    if (g < 0) for (size_t i = 0; i < parts.size(); ++i) if (g < 0 || parts[i].len > parts[(size_t)g].len) g = (int)i;
+    parts[(size_t)g].grow = true;
+    uint64_t gptTail = clUp(dbps + 16384, dbps);                                      // backup GPT header + entries
+    uint64_t dEnd = clDown(dsize > gptTail + CL_MB ? dsize - (gpt ? gptTail : 0) : 0, dbps);
+    if (!gpt) dEnd = std::min<uint64_t>(dEnd, clDown(0xFFFFFFFFull * dbps, dbps));   // MBR: 2 TB limit
+    auto plan = [&](std::wstring& why) -> int {
+        uint64_t need = 0; for (auto& p : parts) need += p.ntfs ? p.used : p.len;
+        uint64_t end = dEnd;
+        for (size_t i = parts.size(); i-- > (size_t)g + 1;) { auto& p = parts[i]; if (p.len > end) { end = 0; break; } p.noff = clDown(end - p.len, CL_MB); p.nlen = p.len; end = p.noff; }
+        for (size_t i = 0; i < (size_t)g; ++i) { parts[i].noff = parts[i].off; parts[i].nlen = parts[i].len; }
+        ClPart& G = parts[(size_t)g];
+        G.noff = G.off;
+        uint64_t before = g > 0 ? parts[(size_t)g - 1].off + parts[(size_t)g - 1].len : 0;
+        if (need + parts.front().off + CL_MB > dEnd) { why = L"the target (" + gb(dsize) + L") cannot hold the used data (" + gb(need) + L")"; return 31; }
+        if (end <= G.off || end < before) { why = L"the fixed partitions do not fit on the target"; return 31; }
+        G.nlen = end - G.off;
+        if (parts.size() == (size_t)g + 1) G.nlen = dEnd - G.off;
+        if (G.nlen < G.len) {
+            if (!G.ntfs) { why = L"the partition that would have to shrink is not NTFS"; return 32; }
+            uint64_t newSectors = G.nlen / G.bps - 1, newClusters = newSectors * G.bps / G.cs;
+            if (G.lastUsedEnd > newClusters * G.cs) {
+                wchar_t t[300]; swprintf(t, 300, L"used data reaches %ls into the partition but only %ls fit - defragment or shrink it in Disk Management first", clMb(G.lastUsedEnd).c_str(), clMb(newClusters * G.cs).c_str());
+                why = t; return 32;
+            }
+        }
+        return 0;
+    };
+    std::wstring why; int prc = plan(why);
+    pr(L"Source: disk %d %ls %ls %ls (%ls)   Target: disk %d %ls %ls\n", src, gb(ssize).c_str(), gpt ? L"GPT" : L"MBR", si.model.c_str(), si.letters.c_str(), dst, gb(dsize).c_str(), di.model.c_str());
+    pr(L"#  Source offset  Size        Kind               Drive  FS     Used        -> Target offset  Size        Action\n");
+    for (size_t i = 0; i < parts.size(); ++i) {
+        auto& p = parts[i];
+        std::wstring kind = gpt ? (IsEqualGUID(p.type, CL_ESP) ? L"EFI system" : IsEqualGUID(p.type, CL_MSR) ? L"MSR" :
+                                   (p.attrs & 0x8000000000000001ull) == 0x8000000000000001ull ? L"recovery/hidden" : p.windows ? L"Windows" : L"data")
+                                : (p.windows ? L"Windows" : p.active ? L"active (boot)" : L"primary");
+        if (!gpt && p.active && p.windows) kind = L"Windows (active)";
+        std::wstring act = !p.ntfs ? L"copy all" : (p.letter.empty() || g_opt.novss ? L"used blocks (live)" : L"used blocks (VSS)");
+        if (p.grow && p.nlen > p.len) act += L" + grow"; else if (p.grow && p.nlen && p.nlen < p.len) act += L" + shrink";
+        if (p.noff != p.off) act += L" (moved)";
+        pr(L"%-2zu %-13ls  %-10ls  %-17ls  %-5ls  %-5ls  %-10ls  -> %-13ls  %-10ls  %ls\n", i + 1, clMb(p.off).c_str(), clMb(p.len).c_str(), kind.c_str(),
+           p.letter.empty() ? L"-" : p.letter.c_str(), p.ntfs ? L"NTFS" : (p.fs.empty() ? L"-" : p.fs.c_str()), clMb(p.used).c_str(),
+           prc ? L"-" : clMb(p.noff).c_str(), prc ? L"-" : clMb(p.nlen).c_str(), act.c_str());
+    }
+    bool hasWin = false; for (auto& p : parts) hasWin |= p.windows;
+    pr(L"Boot fix: %ls\n", hasWin ? (gpt ? L"bcdboot /f UEFI on the copied EFI partition" : L"bcdboot /f BIOS on the active partition + MBR boot code") : L"none (no Windows on the source)");
+    if (prc) { CloseHandle(hs); epr(L"ERROR: cannot clone: %ls.\n", why.c_str()); return prc; }
+    if (dry) { CloseHandle(hs); pr(L"DRY RUN: plan OK, nothing was written. Run without --dryrun to clone (disk %d will be ERASED).\n", dst); return 0; }
+    if (!yes) {
+        pr(L"ALL DATA ON DISK %d WILL BE ERASED. Type ERASE to continue: ", dst);
+        char b[64] = {0}; DWORD n = 0; ReadFile(GetStdHandle(STD_INPUT_HANDLE), b, sizeof(b) - 1, &n, nullptr);
+        if (_strnicmp(b, "ERASE", 5) != 0) { CloseHandle(hs); pr(L"\nCancelled.\n"); return 1; }
+    }
+    DWORD t0 = GetTickCount();
+    // 1. snapshot every NTFS drive with a letter in one VSS set; others are read live
+    Shadow sh; std::vector<std::wstring> devs, lets; std::vector<size_t> who;
+    for (size_t i = 0; i < parts.size(); ++i) if (parts[i].ntfs && !parts[i].letter.empty() && !g_opt.novss) { lets.push_back(parts[i].letter); who.push_back(i); }
+    if (!lets.empty()) {
+        pr(L"Creating VSS snapshot of"); for (auto& l : lets) pr(L" %ls", l.c_str()); pr(L" ...\n");
+        if (!clVssSet(lets, sh, devs)) { CloseHandle(hs); vssFinish(sh); return 3; }
+        for (size_t k = 0; k < who.size(); ++k) { parts[who[k]].readDev = devs[k]; parts[who[k]].viaVss = true; }
+    }
+    std::vector<HANDLE> locks;
+    for (auto& p : parts) if (p.ntfs) {
+        if (p.readDev.empty()) {
+            p.readDev = rawVolumePath(p.vol);
+            if (g_opt.novss && !p.letter.empty()) {     // --novss: the drive must be lockable (not in use) for a consistent copy
+                HANDLE hl = CreateFileW(p.readDev.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+                DWORD br; if (hl == INVALID_HANDLE_VALUE || !DeviceIoControl(hl, FSCTL_LOCK_VOLUME, nullptr, 0, nullptr, 0, &br, nullptr)) {
+                    if (hl != INVALID_HANDLE_VALUE) CloseHandle(hl);
+                    for (auto x : locks) CloseHandle(x); vssFinish(sh); CloseHandle(hs);
+                    epr(L"ERROR: --novss: drive %ls is in use and cannot be locked - run without --novss (VSS).\n", p.letter.c_str()); return 34;
+                }
+                locks.push_back(hl);
+            }
+        }                                   // shadow device paths are used as they are
+        HANDLE hv = CreateFileW(p.readDev.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        bool ok = hv != INVALID_HANDLE_VALUE && clNtfsScan(hv, p);
+        if (hv != INVALID_HANDLE_VALUE) CloseHandle(hv);
+        if (!ok) { for (auto x : locks) CloseHandle(x); vssFinish(sh); CloseHandle(hs); epr(L"ERROR: cannot read the NTFS bitmap of %ls.\n", p.letter.empty() ? p.vol.c_str() : p.letter.c_str()); return 34; }
+    }
+    if ((prc = plan(why)) != 0) { for (auto x : locks) CloseHandle(x); vssFinish(sh); CloseHandle(hs); epr(L"ERROR: cannot clone: %ls.\n", why.c_str()); return prc; }
+    // 2. take the target offline and give it an empty partition table (data is written before the partitions exist)
+    std::vector<HANDLE> dlocks;
+    for (auto& v : enumVolumes()) {
+        if (diskNumberOf(v.guidPath) != dst) continue;
+        HANDLE hv = CreateFileW(rawVolumePath(v.guidPath).c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (hv == INVALID_HANDLE_VALUE) continue;
+        DWORD br; DeviceIoControl(hv, FSCTL_LOCK_VOLUME, nullptr, 0, nullptr, 0, &br, nullptr); DeviceIoControl(hv, FSCTL_DISMOUNT_VOLUME, nullptr, 0, nullptr, 0, &br, nullptr);
+        dlocks.push_back(hv);
+    }
+    HANDLE hd; if (!clDiskOpen(dst, true, hd)) { for (auto x : dlocks) CloseHandle(x); for (auto x : locks) CloseHandle(x); vssFinish(sh); CloseHandle(hs); epr(L"ERROR: cannot open disk %d for writing.\n", dst); return 34; }
+    DWORD br = 0;
+    DeviceIoControl(hd, IOCTL_DISK_DELETE_DRIVE_LAYOUT, nullptr, 0, nullptr, 0, &br, nullptr);
+    CREATE_DISK cd{}; GUID diskId{}; DWORD sig = 0;
+    CoCreateGuid(&diskId); { GUID t; CoCreateGuid(&t); sig = t.Data1 ? t.Data1 : 0x534B4331; }
+    if (gpt) { cd.PartitionStyle = PARTITION_STYLE_GPT; cd.Gpt.DiskId = diskId; cd.Gpt.MaxPartitionCount = 128; }
+    else { cd.PartitionStyle = PARTITION_STYLE_MBR; cd.Mbr.Signature = sig; }
+    auto bail = [&](const wchar_t* what) { DWORD e = GetLastError(); for (auto x : dlocks) CloseHandle(x); for (auto x : locks) CloseHandle(x); CloseHandle(hd); vssFinish(sh); CloseHandle(hs); epr(L"ERROR: %ls (code %lu).\n", what, e); return 34; };
+    if (!DeviceIoControl(hd, IOCTL_DISK_CREATE_DISK, &cd, sizeof(cd), nullptr, 0, &br, nullptr)) return bail(L"cannot initialise the target disk");
+    DeviceIoControl(hd, IOCTL_DISK_UPDATE_PROPERTIES, nullptr, 0, nullptr, 0, &br, nullptr);
+    for (auto x : dlocks) CloseHandle(x); dlocks.clear();
+    std::vector<uint8_t> dlay = clLayout(hd);
+    uint64_t usableStart = 0, usableLen = 0;
+    if (gpt && !dlay.empty()) { auto* DL = (DRIVE_LAYOUT_INFORMATION_EX*)dlay.data(); usableStart = (uint64_t)DL->Gpt.StartingUsableOffset.QuadPart; usableLen = (uint64_t)DL->Gpt.UsableLength.QuadPart; }
+    if (gpt && usableLen && parts.back().noff + parts.back().nlen > usableStart + usableLen) return bail(L"layout does not fit the usable GPT area");
+    // 3. copy the data
+    const DWORD CH = 4u << 20; uint8_t* buf = (uint8_t*)bigAlloc(CH);
+    uint64_t total = 0, done = 0, lastPct = 0; for (auto& p : parts) total += p.ntfs ? p.used : p.len;
+    auto progress = [&](uint64_t add) { done += add; uint64_t pct = total ? done * 100 / total : 100; if (pct >= lastPct + 10 || done == total) { lastPct = pct; pr(L"  %3llu%%  %ls of %ls\n", (unsigned long long)pct, clMb(done).c_str(), clMb(total).c_str()); } };
+    pr(L"Copying %ls ...\n", clMb(total).c_str());
+    for (auto& p : parts) {
+        if (!p.ntfs) {
+            for (uint64_t o = 0; o < p.len; o += CH) {
+                DWORD n = (DWORD)std::min<uint64_t>(CH, p.len - o);
+                if (!clReadAt(hs, p.off + o, buf, n)) return bail(L"read error on the source disk");
+                if (!clWriteAt(hd, p.noff + o, buf, n)) return bail(L"write error on the target disk");
+                progress(n);
+            }
+            continue;
+        }
+        HANDLE hv = CreateFileW(p.readDev.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (hv == INVALID_HANDLE_VALUE) return bail(L"cannot open the source volume");
+        uint64_t clusters = p.ntfsSectors * p.bps / p.cs, perChunk = CH / p.cs;
+        if (clusters > (uint64_t)p.bitmap.size() * 8) clusters = (uint64_t)p.bitmap.size() * 8;
+        auto isUsed = [&](uint64_t c) { return (p.bitmap[(size_t)(c >> 3)] >> (c & 7)) & 1; };
+        for (uint64_t c = 0; c < clusters;) {
+            if (!isUsed(c)) { ++c; continue; }
+            uint64_t e = c; while (e < clusters && isUsed(e) && e - c < perChunk) ++e;
+            DWORD n = (DWORD)((e - c) * p.cs);
+            if (!clReadAt(hv, c * p.cs, buf, n)) { CloseHandle(hv); return bail(L"read error on the source volume"); }
+            if (!clWriteAt(hd, p.noff + c * p.cs, buf, n)) { CloseHandle(hv); return bail(L"write error on the target disk"); }
+            progress(n); c = e;
+        }
+        // boot sector: shrink patches the sector count; the backup copy goes to the last sector of the volume
+        if (!clReadAt(hv, 0, secBuf, p.bps)) { CloseHandle(hv); return bail(L"read error (boot sector)"); }
+        CloseHandle(hv);
+        uint64_t nsec = p.ntfsSectors;
+        if (p.grow && p.nlen < p.len) { nsec = p.nlen / p.bps - 1; memcpy(secBuf + 0x28, &nsec, 8); }
+        if (!clWriteAt(hd, p.noff, secBuf, p.bps) || !clWriteAt(hd, p.noff + nsec * p.bps, secBuf, p.bps)) return bail(L"write error (boot sector)");
+    }
+    for (auto x : locks) CloseHandle(x); locks.clear();
+    vssFinish(sh);
+    // 4. write the partition table (new ids) and, for MBR, the source boot code
+    size_t cnt = gpt ? parts.size() : 4;
+    std::vector<uint8_t> nl(offsetof(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry) + cnt * sizeof(PARTITION_INFORMATION_EX), 0);
+    auto* N = (DRIVE_LAYOUT_INFORMATION_EX*)nl.data();
+    N->PartitionStyle = gpt ? PARTITION_STYLE_GPT : PARTITION_STYLE_MBR; N->PartitionCount = (DWORD)cnt;
+    if (gpt) { N->Gpt.DiskId = diskId; N->Gpt.StartingUsableOffset.QuadPart = (LONGLONG)usableStart; N->Gpt.UsableLength.QuadPart = (LONGLONG)usableLen; N->Gpt.MaxPartitionCount = 128; }
+    else N->Mbr.Signature = sig;
+    for (size_t i = 0; i < cnt; ++i) {
+        auto& e = N->PartitionEntry[i]; e.PartitionStyle = (PARTITION_STYLE)N->PartitionStyle; e.RewritePartition = TRUE; e.PartitionNumber = (DWORD)(i + 1);
+        if (i >= parts.size()) { e.Mbr.PartitionType = PARTITION_ENTRY_UNUSED; continue; }
+        auto& p = parts[i]; e.StartingOffset.QuadPart = (LONGLONG)p.noff; e.PartitionLength.QuadPart = (LONGLONG)p.nlen;
+        if (gpt) { e.Gpt.PartitionType = p.type; CoCreateGuid(&e.Gpt.PartitionId); p.id = e.Gpt.PartitionId; e.Gpt.Attributes = p.attrs; wcsncpy(e.Gpt.Name, p.name.c_str(), 35); }
+        else { e.Mbr.PartitionType = p.mbrType; e.Mbr.BootIndicator = p.active; e.Mbr.RecognizedPartition = TRUE; e.Mbr.HiddenSectors = (DWORD)(p.noff / dbps); }
+    }
+    if (!DeviceIoControl(hd, IOCTL_DISK_SET_DRIVE_LAYOUT_EX, nl.data(), (DWORD)nl.size(), nullptr, 0, &br, nullptr)) return bail(L"cannot write the partition table");
+    if (!gpt) {
+        uint8_t* s0 = buf; uint8_t* d0 = buf + 65536;
+        if (clReadAt(hs, 0, s0, dbps) && clReadAt(hd, 0, d0, dbps)) { memcpy(d0, s0, 440); if (clWriteAt(hd, 0, d0, dbps)) pr(L"MBR boot code copied from the source disk.\n"); }
+    }
+    DeviceIoControl(hd, IOCTL_DISK_UPDATE_PROPERTIES, nullptr, 0, nullptr, 0, &br, nullptr);
+    CloseHandle(hd); CloseHandle(hs);
+    // 5. wait for the new volumes, grow the file system
+    int rc = 0;
+    for (int t = 0; t < 40; ++t) {
+        bool all = true;
+        for (auto& p : parts) if ((p.ntfs || p.fs.size()) && p.newVol.empty()) { p.newVol = clVolumeAt(dst, p.noff); if (p.newVol.empty()) all = false; }
+        if (all) break;
+        Sleep(1000);
+    }
+    for (auto& p : parts) if (p.grow && p.ntfs && p.nlen > p.len && !p.newVol.empty()) {
+        HANDLE hv = CreateFileW(rawVolumePath(p.newVol).c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        LONGLONG ns = (LONGLONG)(p.nlen / p.bps) - 1; bool ok = false;   // the last sector keeps the backup boot sector
+        for (int k = 0; k < 2 && hv != INVALID_HANDLE_VALUE && !ok; ++k, ++ns) ok = DeviceIoControl(hv, FSCTL_EXTEND_VOLUME, &ns, sizeof(ns), nullptr, 0, &br, nullptr) != 0;
+        if (hv != INVALID_HANDLE_VALUE) CloseHandle(hv);
+        pr(ok ? L"File system grown to %ls.\n" : L"WARNING: could not grow the file system to %ls (use Disk Management: Extend Volume).\n", clMb(p.nlen).c_str());
+    }
+    // 6. boot fix
+    ClPart* W = nullptr; ClPart* S = nullptr;
+    for (auto& p : parts) { if (p.windows) W = &p; if (gpt ? IsEqualGUID(p.type, CL_ESP) : p.active) if (!S) S = &p; }
+    if (W && !W->newVol.empty()) {
+        bool aw = false, as = false;
+        std::wstring wl = clMountTemp(W->newVol, aw);
+        std::wstring sv = S ? (S->newVol.empty() ? clVolumeAt(dst, S->noff) : S->newVol) : L"";
+        std::wstring sl = sv.empty() ? L"" : clMountTemp(sv, as);
+        if (wl.empty() || sl.empty()) { epr(L"ERROR: boot fix: cannot reach the new %ls partition.\n", wl.empty() ? L"Windows" : (gpt ? L"EFI" : L"active")); rc = 35; }
+        else {
+            if (gpt) for (const wchar_t* f : {L"BCD", L"BCD.LOG", L"BCD.LOG1", L"BCD.LOG2"}) clClearFile(sl + L"\\EFI\\Microsoft\\Boot\\" + f);
+            else for (const wchar_t* f : {L"BCD", L"BCD.LOG", L"BCD.LOG1", L"BCD.LOG2"}) clClearFile(sl + L"\\Boot\\" + f);
+            wchar_t sys[MAX_PATH]; GetSystemDirectoryW(sys, MAX_PATH);
+            if (isWow64()) { GetWindowsDirectoryW(sys, MAX_PATH); wcscat(sys, L"\\Sysnative"); }   // 32-bit engine: the real System32
+            std::wstring bb = std::wstring(L"\"") + sys + L"\\bcdboot.exe\" " + wl + L"\\Windows /s " + sl;
+            std::wstring o; int b = -1;
+            for (const wchar_t* extra : {gpt ? L" /f UEFI /addlast" : L" /f BIOS", gpt ? L" /f UEFI" : L"", L""}) {
+                b = clRun(bb + extra, o);
+                pr(L"> bcdboot %ls\\Windows /s %ls%ls -> %d %ls\n", wl.c_str(), sl.c_str(), extra, b, o.c_str());
+                if (b == 0) break;
+            }
+            if (b != 0) { epr(L"ERROR: bcdboot failed - the data is cloned but the disk may not start.\n"); rc = 35; }
+            // the cloned Windows must find its system drive on the new partition (new ids)
+            clPrivileges();
+            std::wstring hive = wl + L"\\Windows\\System32\\config\\SYSTEM";
+            if (!W->letter.empty() && RegLoadKeyW(HKEY_LOCAL_MACHINE, L"SnapKitClone", hive.c_str()) == ERROR_SUCCESS) {
+                HKEY k; std::wstring name = L"\\DosDevices\\" + W->letter;
+                if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SnapKitClone\\MountedDevices", 0, KEY_READ | KEY_WRITE, &k) == ERROR_SUCCESS) {
+                    std::vector<uint8_t> v;
+                    if (gpt) { const char* m = "DMIO:ID:"; v.assign(m, m + 8); v.insert(v.end(), (uint8_t*)&W->id, (uint8_t*)&W->id + 16); }
+                    else { v.resize(12); memcpy(v.data(), &sig, 4); uint64_t o8 = W->noff; memcpy(v.data() + 4, &o8, 8); }
+                    LONG e = RegSetValueExW(k, name.c_str(), 0, REG_BINARY, v.data(), (DWORD)v.size());
+                    pr(e == ERROR_SUCCESS ? L"Cloned Windows: %ls points to the new partition.\n" : L"WARNING: could not update MountedDevices for %ls.\n", W->letter.c_str());
+                    RegCloseKey(k);
+                }
+                RegUnLoadKeyW(HKEY_LOCAL_MACHINE, L"SnapKitClone");
+            }
+        }
+        if (as) DeleteVolumeMountPointW((sl + L"\\").c_str());
+        if (aw) DeleteVolumeMountPointW((wl + L"\\").c_str());
+    }
+    pr(L"Target disk %d:\n", dst);
+    for (size_t i = 0; i < parts.size(); ++i) {
+        auto& p = parts[i];
+        pr(L"  %zu  %-10ls %-10ls %ls %ls\n", i + 1, clMb(p.noff).c_str(), clMb(p.nlen).c_str(), gpt ? guidText(p.id).c_str() : L"", clLetterOf(p.newVol).c_str());
+    }
+    pr(L"%ls in %lu s. %ls\n", rc ? L"Clone finished with a boot problem" : L"Clone finished", (GetTickCount() - t0) / 1000, SK_CREDIT);
+    return rc;
+}
 // built-in crypto self test (CI): SHA-256, PBKDF2 (CNG vs own), AES-GCM (NIST vectors + tamper), ECDSA, base32
 static int cmdSelftest() {
     int fails = 0;
@@ -4957,6 +5399,7 @@ L"  snapkit password set|clear|check|status [--password <current>] [--new <new>]
 L"  snapkit reset-request | reset-apply <code> [--new <password>]\n"
 L"  snapkit boot-key on [--key F11|F12] [--menu N] | off | status      (a key at start opens SnapKit Restore)\n"
 L"  snapkit rescue on | off | status | simulate N      (Windows fails to start twice -> SnapKit Restore opens)\n"
+L"  snapkit clone <srcdisk> <dstdisk> [--dryrun] [--yes] [--novss]   (copy a whole disk to a new disk / SSD; target is ERASED)\n"
 L"  snapkit report <file.pdf> [--lang en|ar]   (one-page health report: disks, snapshots, restores, audit, protection)\n"
 L"  snapkit telegram set --chat <id> [--pin P] (token: SK_TG_TOKEN) | test | on | off | status | clear   (alerts + /status /snapshot)\n"
 L"  snapkit shield on|off|status|threshold N|pause on|off|drives ..|protect-store|resume [pid]   (ransomware shield)\n"
@@ -5012,7 +5455,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--background") g_opt.background = true;
         else if (a == L"--notify") g_opt.notify = true;
         else if (a == L"--log") g_opt.logToFile = true;
-        else if (a == L"--dry-run") g_opt.dryRun = true;
+        else if (a == L"--dry-run" || a == L"--dryrun") g_opt.dryRun = true;
         else if (a == L"--keep-old") g_opt.keepOld = true;
         else if (a == L"--legacy-lznt1") g_opt.legacyLznt1 = true;
         else if (a == L"--apply") g_opt.apply = true;
@@ -5105,6 +5548,7 @@ static int dispatch(const std::wstring& cmd, std::vector<std::wstring>& poss, co
     if (SKF_SHIELD && cmd == L"shield") return cmdShield(poss);
     if (SKF_TELEGRAM && cmd == L"telegram") return cmdTelegram(poss);
     if (SKF_REPORT && cmd == L"report") return cmdReport(poss);
+    if (SKF_CLONE && cmd == L"clone") { if (poss.size() < 2) { usage(); return 1; } return cmdClone(_wtoi(pos.c_str()), _wtoi(arg(1).c_str()), yes); }
     if (SKF_RESTDEL && cmd == L"restore-deleted") return cmdRestoreDeleted(store, poss, yes);
     if (SKF_HEALTH && (cmd == L"health" || cmd == L"check")) return cmdHealth();
     if (cmd == L"about" || cmd == L"--version") { pr(L"SnapKit %ls\n%ls\n%ls\n", SK_VER, SK_CREDIT, ZSTD_NOTE); return 0; }
