@@ -54,6 +54,7 @@ enum Str {
     S_DIFF, S_DIFF_TITLE, S_DIFF_WITH, S_COL_CHANGE, S_COL_PATH, S_COL_OLDSIZE, S_COL_NEWSIZE, S_CH_ADDED, S_CH_CHANGED, S_CH_DELETED, S_DIFF_SUMMARY, S_RD_GO,
     S_RM_DELETED, S_RM_CHANGED, S_RD_TITLE, S_RD_NOTHING,
     S_PROTECT, S_PROTECT_TITLE, S_WATCH_ON, S_WATCH_GAP,
+    S_TELEGRAM, S_TG_TOKEN, S_TG_CHAT, S_TG_PIN, S_TG_TEST, S_TG_INFO, S_TG_CMDS,
     S_SHIELD_ON,
     S_RESCUE_ON,
     S_BOOTKEY_ON, S_BOOTMENU_ON,
@@ -238,6 +239,13 @@ static const StrRow STRINGS[] = {
     {S_PROTECT_TITLE, L"Protection - automatic safety features", L"الحماية - ميزات الأمان التلقائية"},
     {S_WATCH_ON, L"Take a snapshot before software installs and Windows Update installs", L"أخذ لقطة قبل تثبيت البرامج وتحديثات ويندوز"},
     {S_WATCH_GAP, L"At most one pre-install snapshot every (minutes):", L"لقطة واحدة قبل التثبيت كحد أقصى كل (دقائق):"},
+    {S_TELEGRAM, L"Telegram alerts...", L"تنبيهات تيليجرام..."},
+    {S_TG_TOKEN, L"Bot token (from @BotFather):", L"رمز البوت (من @BotFather):"},
+    {S_TG_CHAT, L"Your chat id:", L"معرّف المحادثة الخاص بك:"},
+    {S_TG_PIN, L"PIN for /status and /snapshot commands (4+ characters):", L"رمز PIN لأوامر /status و /snapshot (4 أحرف أو أكثر):"},
+    {S_TG_TEST, L"Send test", L"إرسال اختبار"},
+    {S_TG_INFO, L"Alerts: snapshot failed, low space, disk health, ransomware. The token is stored encrypted (Windows DPAPI).", L"التنبيهات: فشل اللقطة، المساحة المنخفضة، صحة القرص، برامج الفدية. يُحفظ الرمز مشفراً (Windows DPAPI)."},
+    {S_TG_CMDS, L"Allow Telegram commands (/status, /snapshot with PIN)", L"السماح بأوامر تيليجرام (/status و /snapshot مع PIN)"},
     {S_SHIELD_ON, L"Ransomware shield: watch for mass encryption, lock good snapshots, pause the attacker", L"درع برامج الفدية: مراقبة التشفير الجماعي وقفل اللقطات السليمة وإيقاف المهاجم"},
     {S_RESCUE_ON, L"Open SnapKit Restore automatically when Windows fails to start (2 failed starts in a row)", L"فتح استعادة SnapKit تلقائياً عند فشل بدء ويندوز (مرتان متتاليتان)"},
     {S_BOOTKEY_ON, L"Boot hotkey: press F11 while the PC starts to open SnapKit Restore", L"مفتاح الإقلاع: اضغط F11 أثناء بدء التشغيل لفتح استعادة SnapKit"},
@@ -1005,8 +1013,21 @@ static void actSettings() {
     };
     runModal(g_main, ui.d, st);
 }
+static void actTelegram(HWND owner) {
+    std::vector<std::wstring> v;
+    int r = formDialog(owner, T(S_TELEGRAM), T(S_TG_INFO), {{T(S_TG_TOKEN), true, L""}, {T(S_TG_CHAT), false, L""}, {T(S_TG_PIN), true, L""}}, v, {{350, T(S_TG_TEST)}});
+    if (v.size() < 3) return;
+    std::wstring o; int rc = 0;
+    if (r == IDOK || (r == 350 && !v[0].empty())) {
+        EnvList env{{L"SK_TG_TOKEN", hexPw(v[0])}}; if (!v[2].empty()) env.push_back({L"SK_TG_PIN", hexPw(v[2])});
+        rc = runEngine(L"telegram set --chat " + quoteArg(v[1]), o, env);
+        if (rc == 0 && !v[2].empty()) { std::wstring o2; runEngine(L"telegram on", o2); o += o2; }
+    }
+    if (r == 350 && rc == 0) { std::wstring o2; rc = runEngine(L"telegram test", o2); o += o2; }
+    if (r == IDOK || r == 350) msg(owner, rc ? F(S_FAILED, rc) + L"\n" + o : std::wstring(T(S_DONE)) + L"\n" + o, rc ? MB_ICONERROR : MB_ICONINFORMATION);
+}
 // ---- 0.5c: Protection dialog (install watcher; later features add their rows here)
-struct ProtUi { HWND d = nullptr, watch = nullptr, gap = nullptr, bootkey = nullptr, bootmenu = nullptr, rescue = nullptr, shield = nullptr; int y = 0; };
+struct ProtUi { HWND d = nullptr, watch = nullptr, gap = nullptr, bootkey = nullptr, bootmenu = nullptr, rescue = nullptr, shield = nullptr, tg = nullptr; int y = 0; };
 static HWND buildProtectDialog(DlgState& st, ProtUi& ui) {
     int W = 620, H = 470;
     ui.d = newDialog(g_main, T(S_PROTECT_TITLE), W, H, &st);
@@ -1021,6 +1042,7 @@ static HWND buildProtectDialog(DlgState& st, ProtUi& ui) {
     ui.y += 40;
     ui.shield = addCtl(ui.d, L"BUTTON", T(S_SHIELD_ON), WS_TABSTOP | BS_AUTOCHECKBOX | BS_MULTILINE, 12, ui.y, W - 24, 34, 335);
     ui.y += 40;
+    ui.tg = addCtl(ui.d, L"BUTTON", T(S_TELEGRAM), WS_TABSTOP, 12, ui.y, 200, 30, 340);
     addCtl(ui.d, L"STATIC", T(S_FOOTER), 0, 12, H - 76, W - 24, 20, -1);
     addCtl(ui.d, L"BUTTON", T(S_APPLY), WS_TABSTOP | BS_DEFPUSHBUTTON, W - 264, H - 44, 120, 30, IDOK);
     addCtl(ui.d, L"BUTTON", T(S_CLOSE), WS_TABSTOP, W - 136, H - 44, 120, 30, IDCANCEL);
@@ -1041,6 +1063,7 @@ static void actProtect() {
     bool wasRescue = SendMessageW(ui.rescue, BM_GETCHECK, 0, 0) == BST_CHECKED;
     bool wasKey = SendMessageW(ui.bootkey, BM_GETCHECK, 0, 0) == BST_CHECKED, wasMenu = SendMessageW(ui.bootmenu, BM_GETCHECK, 0, 0) == BST_CHECKED;
     st.onCommand = [&](HWND h, int id) {
+        if (id == 340) { actTelegram(h); return false; }
         if (id != IDOK) return id == IDCANCEL;
         std::wstring o, all; int rc = 0;
         int n = GetWindowTextLengthW(ui.gap); std::wstring g(n + 1, 0); GetWindowTextW(ui.gap, &g[0], n + 1); g.resize(n);
@@ -1359,6 +1382,7 @@ static int selftest(const std::wstring& logPath) {
         check((std::wstring(L"0.5c: Protection dialog - boot hotkey + boot menu - ") + L_).c_str(), ui.bootkey && GetDlgItem(d, 332) == ui.bootkey && GetDlgItem(d, 333) == ui.bootmenu && text(ui.bootkey) == T(S_BOOTKEY_ON));
         check((std::wstring(L"0.5c: Protection dialog - boot-fail rescue - ") + L_).c_str(), ui.rescue && GetDlgItem(d, 334) == ui.rescue && text(ui.rescue) == T(S_RESCUE_ON) && isRtl(ui.rescue) == (lang == 1));
         check((std::wstring(L"0.5c: Protection dialog - ransomware shield - ") + L_).c_str(), ui.shield && GetDlgItem(d, 335) == ui.shield && text(ui.shield) == T(S_SHIELD_ON));
+        check((std::wstring(L"0.5c: Protection dialog - Telegram alerts button - ") + L_).c_str(), ui.tg && GetDlgItem(d, 340) == ui.tg && text(ui.tg) == T(S_TELEGRAM) && *STRINGS[S_TG_TOKEN].ar && *STRINGS[S_TG_PIN].ar);
         DestroyWindow(d);
     }
     for (int lang = 0; lang < 2; ++lang) {
