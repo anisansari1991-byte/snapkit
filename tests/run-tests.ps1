@@ -500,4 +500,5 @@ $results | ForEach-Object { Log $_ }
 $results | Set-Content "$logs\summary.txt"
 $fails = ($results | Where-Object { $_ -like 'FAIL*' }).Count
 Log "Failures: $fails of $($results.Count)"
+if ($fails -gt 0) { Write-Host "::error::$fails test(s) failed"; exit 1 }
 exit 0

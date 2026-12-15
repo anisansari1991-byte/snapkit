@@ -7,6 +7,7 @@
 #   changed tests/t05b_X.ps1 / t05c_X / t06_X   -> that test
 #   nothing matched                             -> build + Windows smoke check only
 # workflow_dispatch: input full=true -> whole suite; input only=a,b -> those tests.
+# MSGS is the HEAD commit message only (github.event.head_commit.message).
 # usage: ci-select.sh  (reads EVENT, MSGS, BEFORE, AFTER, IN_FULL, IN_ONLY from the environment)
 cd "$(dirname "$0")/.."
 list() { grep -E "^\\\$$1 = @\(" tests/run-tests.ps1 | head -1 | sed -E "s/.*@\((.*)\).*/\1/; s/'//g; s/,/ /g"; }
@@ -29,8 +30,9 @@ else
       0.6)  add "${T06[$((n-1))]}";;
     esac
   done < <(echo "$MSGS" | grep -oiE '(^|[^0-9.])(0\.5b|0\.5c|0\.6) feature [0-9]+' | sed -E 's/^[^0-9]*//; s/ feature / /I')
-  if [ -n "$BEFORE" ] && ! echo "$BEFORE" | grep -qE '^0+$' && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
-    add $(git diff --name-only "$BEFORE" "$AFTER" | sed -nE 's#^tests/t0(5b|5c|6)_([A-Za-z0-9-]+)\.ps1$#\2#p')
+  # test files changed by the head commit only (not the whole push range)
+  if git cat-file -e "$AFTER~1^{commit}" 2>/dev/null; then
+    add $(git diff --name-only "$AFTER~1" "$AFTER" | sed -nE 's#^tests/t0(5b|5c|6)_([A-Za-z0-9-]+)\.ps1$#\2#p')
   fi
 fi
 names=$(echo $names | tr ' ' ',')

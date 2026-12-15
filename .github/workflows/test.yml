@@ -4,8 +4,10 @@ name: snapkit-test
 # and the tests never use the old binaries committed in bin/.
 #
 # Saving Actions minutes (2026-12-15): a push runs the build + Linux unit test, a short Windows smoke check, and only
-# the test file(s) of the feature the commit is about (tests/ci-select.sh: "0.6 feature N: ..." in the message,
-# a [test:name,name] tag, or a changed tests/t0*_<name>.ps1). Docs-only pushes (*.md) run nothing.
+# the test file(s) of the feature the HEAD commit is about (tests/ci-select.sh: "0.6 feature N: ..." in the head commit
+# message, a [test:name,name] tag in it, or a tests/t0*_<name>.ps1 changed by the head commit). Older commits in the
+# same push are ignored (a first push of a whole history must not select every feature). Docs-only pushes run nothing.
+# The test job fails when the summary shows Failures > 0.
 # Whole suite: add [full] to the commit message, or Actions -> snapkit-test -> Run workflow with full = true.
 on:
   push:
@@ -39,7 +41,7 @@ jobs:
         id: select
         env:
           EVENT: ${{ github.event_name }}
-          MSGS: ${{ join(github.event.commits.*.message, '\n') }}
+          MSGS: ${{ github.event.head_commit.message }}
           BEFORE: ${{ github.event.before }}
           AFTER: ${{ github.sha }}
           IN_FULL: ${{ inputs.full }}
