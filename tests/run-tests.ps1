@@ -15,6 +15,24 @@ $T05B_AFTER_SETUP = @('setup')
 $T05B_END = @('uninstall')
 # 0.6 features, same one-by-one rule (tests/t06_<name>.ps1, run at the very end)
 $T06 = @('deploy')
+# CI test selection (saves Actions minutes; tests/ci-select.sh sets these from the commit message / changed files):
+#   SK_FULL=1          -> everything below (workflow_dispatch full=true, or [full] in the commit message)
+#   SK_ONLY=a,b        -> smoke check + only those feature test files + the sections they need
+#   neither            -> smoke check only (exe starts, credit, test disks, create/list/verify, GUI start/close)
+# Running the script by hand with neither variable set and no CI (GITHUB_ACTIONS unset) runs everything, as before.
+$FULL = ($env:SK_FULL -eq '1') -or (-not $env:GITHUB_ACTIONS -and -not $env:SK_ONLY)
+$ONLY = @(($env:SK_ONLY -split '[,; ]+') | Where-Object { $_ })
+if (-not $FULL) {
+    $T05B = @($T05B | Where-Object { $ONLY -contains $_ }); $T05C = @($T05C | Where-Object { $ONLY -contains $_ })
+    $T06 = @($T06 | Where-Object { $ONLY -contains $_ }); $T05B_AFTER_SETUP = @($T05B_AFTER_SETUP | Where-Object { $ONLY -contains $_ })
+}
+# core sections 4-6d (restore, rotation, 0.4 disks + rescue, 0.5a) build the disks/store state the 0.5b/0.5c tests use
+$NEED_CORE  = $FULL -or ($T05B.Count + $T05C.Count + $T05B_AFTER_SETUP.Count) -gt 0
+# section 7 (full setup) builds the restore image the 0.6 tests reuse; the uninstall test then leaves the PC clean for them
+$NEED_SETUP = $FULL -or $T05B_AFTER_SETUP.Count -gt 0 -or $T06.Count -gt 0 -or $ONLY -contains 'uninstall'
+if (-not $FULL) { $T05B_END = if ($NEED_SETUP) { @('uninstall') } else { @() } }
+$NEED_USB   = $FULL -or $ONLY -contains 'rescueusb'
+$mode = if ($FULL) { 'FULL suite' } else { "selective: only=[$($ONLY -join ',')] core=$NEED_CORE setup=$NEED_SETUP rescueusb=$NEED_USB (whole suite: [full] in the commit message or workflow_dispatch full=true)" }
 if (-not (Test-Path (Join-Path $bin 'snapkit64.exe'))) { Write-Host "==> FAIL : no build in $bin (run build.sh)"; Write-Host "Failures: 1 of 1"; exit 1 }
 
 function Log($m) { $line = '[' + (Get-Date).ToString('HH:mm:ss') + '] ' + $m; Write-Host $line; Add-Content "$logs\all.log" $line }
@@ -61,7 +79,10 @@ Log "Winre.wim in System32\Recovery: $winre"
 Get-PSDrive -PSProvider FileSystem | ForEach-Object { Log "Drive $($_.Name): free $([math]::Round($_.Free/1GB,1)) GB" }
 $vdir = if (Test-Path 'D:\') { 'D:\sktest' } else { 'C:\sktest' }
 New-Item -ItemType Directory -Force $vdir | Out-Null
+Log "Test mode: $mode"
 Result 'exe starts (usage)' ((Run $sk @()).out -match 'snapkit')
+$r = Run $sk @('about'); Result 'credit shown (about)' ($r.out -match 'Developed by Anis Ansari' -and $r.out -match 'anis.ansari1991@gmail.com')
+Result 'exe properties: company Anis Ansari' ((Get-Item $sk).VersionInfo.CompanyName -eq 'Anis Ansari')
 
 # ---------------------------------------------------------------- 2. test disks
 $okT = NewVhd "$vdir\data.vhdx" 6144 'DATA' 'T'
@@ -84,6 +105,25 @@ $r = Run $sk @('list','--store','auto');      Result 'list shows snapshot' ($r.c
 $r = Run $sk @('verify','1','--store','auto'); Result 'verify #1' ($r.code -eq 0)
 Get-ChildItem 'S:\' -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { Log "store: $($_.FullName) $([math]::Round($_.Length/1MB,1)) MB" }
 
+# helpers used by several sections and feature test files
+function SnapNum($out, $pattern) { $n = $null; foreach ($l in ($out -split "`n")) { if ($l -match $pattern -and $l -match '^\s*(\d+)\s') { $n = $Matches[1] } }; return $n }
+function NewBlankVhd($path, $mb) {
+    DiskPart @("create vdisk file=`"$path`" maximum=$mb type=expandable", "attach vdisk") | Out-Null
+    Start-Sleep 2
+    return (Get-Disk | Where-Object { $_.Location -eq $path } | Select-Object -First 1).Number
+}
+function ReattachVhd($path, $letter) {
+    DiskPart @("select vdisk file=`"$path`"", "attach vdisk") | Out-Null
+    Start-Sleep 2
+    if (-not (Test-Path "${letter}:\")) {
+        $dn = (Get-Disk | Where-Object { $_.Location -eq $path } | Select-Object -First 1).Number
+        $pp = Get-Partition -DiskNumber $dn -ErrorAction SilentlyContinue | Where-Object { $_.Type -ne 'Reserved' -and $_.Size -gt 100MB } | Select-Object -First 1
+        if ($pp) { $pp | Set-Partition -NewDriveLetter $letter -ErrorAction SilentlyContinue }
+        Start-Sleep 1
+    }
+    return (Test-Path "${letter}:\")
+}
+if ($NEED_CORE) {   # ---- core sections 4-6d (skipped in a selective run that needs none of their state)
 # ---------------------------------------------------------------- 4. damage, then restore
 Get-ChildItem 'T:\files\dll' | Select-Object -First 300 | Remove-Item -Force
 Remove-Item 'T:\files\rand\r1*.bin' -Force
@@ -117,14 +157,6 @@ Log "INFO: snapkit32 create on 64-bit Windows exit=$($r.code) (VSS from WoW64 is
 
 
 # ---------------------------------------------------------------- 6b. 0.4: multi-drive, other-drive store, new-disk rescue
-function SnapNum($out, $pattern) { $n = $null; foreach ($l in ($out -split "`n")) { if ($l -match $pattern -and $l -match '^\s*(\d+)\s') { $n = $Matches[1] } }; return $n }
-function NewBlankVhd($path, $mb) {
-    DiskPart @("create vdisk file=`"$path`" maximum=$mb type=expandable", "attach vdisk") | Out-Null
-    Start-Sleep 2
-    return (Get-Disk | Where-Object { $_.Location -eq $path } | Select-Object -First 1).Number
-}
-$r = Run $sk @('about'); Result 'credit shown (about)' ($r.out -match 'Developed by Anis Ansari' -and $r.out -match 'anis.ansari1991@gmail.com')
-Result 'exe properties: company Anis Ansari' ((Get-Item $sk).VersionInfo.CompanyName -eq 'Anis Ansari')
 $okV = NewVhd "$vdir\data2.vhdx" 2048 'DATA2' 'V'
 New-Item -ItemType Directory -Force 'V:\f' | Out-Null
 Get-ChildItem "$env:WINDIR\System32\*.exe" | Select-Object -First 150 | Copy-Item -Destination 'V:\f' -ErrorAction SilentlyContinue
@@ -305,23 +337,13 @@ foreach ($lbl in 'encsnap','x86novss','rot2') { $r = Run $sk @('list'); $n = Sna
 
 # ---------------------------------------------------------------- 6d. 0.5b features (one file per feature)
 # the 0.4 test disks were detached after section 6b; the store / move / NAS tests need them again (V: data2, E: ext, K: fat)
-function ReattachVhd($path, $letter) {
-    DiskPart @("select vdisk file=`"$path`"", "attach vdisk") | Out-Null
-    Start-Sleep 2
-    if (-not (Test-Path "${letter}:\")) {
-        $dn = (Get-Disk | Where-Object { $_.Location -eq $path } | Select-Object -First 1).Number
-        $pp = Get-Partition -DiskNumber $dn -ErrorAction SilentlyContinue | Where-Object { $_.Type -ne 'Reserved' -and $_.Size -gt 100MB } | Select-Object -First 1
-        if ($pp) { $pp | Set-Partition -NewDriveLetter $letter -ErrorAction SilentlyContinue }
-        Start-Sleep 1
-    }
-    return (Test-Path "${letter}:\")
-}
 $re1 = ReattachVhd "$vdir\data2.vhdx" 'V'; $re2 = ReattachVhd "$vdir\ext.vhdx" 'E'; $re3 = ReattachVhd "$vdir\fat.vhdx" 'K'
 $okRe = $re1 -and $re2 -and $re3
 Result '0.5b: test disks V: E: K: attached again' $okRe
 foreach ($t in $T05B) { $f = Join-Path $PSScriptRoot "t05b_$t.ps1"; if (Test-Path $f) { . $f } else { Result "0.5b test file t05b_$t.ps1" $false } }
 foreach ($t in $T05C) { $f = Join-Path $PSScriptRoot "t05c_$t.ps1"; if (Test-Path $f) { . $f } else { Result "0.5c test file t05c_$t.ps1" $false } }
 foreach ($f in 'ext','fat','data2') { DiskPart @("select vdisk file=`"$vdir\$f.vhdx`"", "detach vdisk") | Out-Null }
+}   # ---- end of core sections 4-6d
 
 # --- GUI
 $gui = Join-Path $bin 'SnapKit.exe'
@@ -379,6 +401,7 @@ Remove-Item Env:SK_GUI_TRACE -ErrorAction SilentlyContinue
 if (Test-Path "$logs\gui-trace.txt") { Get-Content "$logs\gui-trace.txt" | ForEach-Object { Log "  trace: $_" } }
 
 # ---------------------------------------------------------------- 7. full setup on a fresh disk
+if ($NEED_SETUP) {
 DiskPart @("select vdisk file=`"$vdir\store.vhdx`"", "detach vdisk") | Out-Null   # avoid two SNAPSTORE volumes
 $okU = NewVhd "$vdir\sys.vhdx" 8192 'SYSDATA' 'Y'
 New-Item -ItemType Directory -Force 'Y:\data' | Out-Null
@@ -436,8 +459,10 @@ if ($vol) {
 Run 'reagentc.exe' @('/info') | Out-Null
 
 foreach ($t in $T05B_AFTER_SETUP) { . (Join-Path $PSScriptRoot "t05b_$t.ps1") }
+}   # ---- end of section 7
 
 # ---------------------------------------------------------------- 8. Rescue USB (on a 20 GB virtual disk standing in for a USB HDD)
+if ($NEED_USB) {
 $skp = "$env:ProgramFiles\SnapKit\snapkit64.exe"
 $dC = (Get-Partition -DriveLetter C).DiskNumber
 $r = Run $skp @('checkdisk',"$dC",'--usb'); Result 'make-rescue safety: Windows disk refused' ($r.code -eq 14)
@@ -464,6 +489,7 @@ if ($rv -and $rv.DriveLetter) {
     Result 'rescue USB: SNAPDATA store part' ($sv -and $sv.DriveLetter -and (Test-Path "$($sv.DriveLetter):\snapkit\snapkit.store"))
     $r = Run $skp @('stores'); Result 'SNAPDATA is the default store' ($r.out -match 'default')
 } else { Result 'rescue USB volume SKRESCUE' $false }
+}   # ---- end of section 8
 
 foreach ($t in $T05B_END) { . (Join-Path $PSScriptRoot "t05b_$t.ps1") }
 foreach ($t in $T06) { $f = Join-Path $PSScriptRoot "t06_$t.ps1"; if (Test-Path $f) { . $f } else { Result "0.6 test file t06_$t.ps1" $false } }

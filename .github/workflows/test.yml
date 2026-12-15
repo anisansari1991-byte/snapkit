@@ -1,15 +1,51 @@
 name: snapkit-test
 # Builds SnapKit FROM SOURCE with free mingw-w64 (32 + 64 bit) on Linux, hands the throw-away binaries to the
-# Windows job as a 1-day artifact, and runs every test against them. Nothing is signed, zipped or released here,
+# Windows job as a 1-day artifact, and runs tests against them. Nothing is signed, zipped or released here,
 # and the tests never use the old binaries committed in bin/.
+#
+# Saving Actions minutes (2026-12-15): a push runs the build + Linux unit test, a short Windows smoke check, and only
+# the test file(s) of the feature the commit is about (tests/ci-select.sh: "0.6 feature N: ..." in the message,
+# a [test:name,name] tag, or a changed tests/t0*_<name>.ps1). Docs-only pushes (*.md) run nothing.
+# Whole suite: add [full] to the commit message, or Actions -> snapkit-test -> Run workflow with full = true.
 on:
   push:
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
   workflow_dispatch:
+    inputs:
+      full:
+        description: 'Run the whole test suite (about 30 Windows minutes)'
+        type: boolean
+        default: false
+      only:
+        description: 'Or only these tests, comma separated (e.g. deploy,report)'
+        type: string
+        default: ''
+concurrency:
+  group: snapkit-test-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      full: ${{ steps.select.outputs.full }}
+      only: ${{ steps.select.outputs.only }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 30
+      - name: Choose tests for this push
+        id: select
+        env:
+          EVENT: ${{ github.event_name }}
+          MSGS: ${{ join(github.event.commits.*.message, '\n') }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+          IN_FULL: ${{ inputs.full }}
+          IN_ONLY: ${{ inputs.only }}
+        run: |
+          bash tests/ci-select.sh | tee -a "$GITHUB_OUTPUT"
       - name: Install mingw-w64 (free)
         timeout-minutes: 15
         run: |
@@ -33,6 +69,9 @@ jobs:
     needs: build
     runs-on: windows-latest
     timeout-minutes: 90
+    env:
+      SK_FULL: ${{ needs.build.outputs.full }}
+      SK_ONLY: ${{ needs.build.outputs.only }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4

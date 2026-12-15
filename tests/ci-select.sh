@@ -1,0 +1,38 @@
+#!/bin/bash
+# CI test selection (saves GitHub Actions minutes). Prints "full=0|1" and "only=<names>" for $GITHUB_OUTPUT.
+# Rules (push):
+#   [full] in any pushed commit message         -> whole suite
+#   [test:a,b] tag                              -> those tests (t05b_a / t05c_a / t06_a ... names)
+#   "0.5b|0.5c|0.6 feature N[ fix|test fix]: "  -> that feature's test file
+#   changed tests/t05b_X.ps1 / t05c_X / t06_X   -> that test
+#   nothing matched                             -> build + Windows smoke check only
+# workflow_dispatch: input full=true -> whole suite; input only=a,b -> those tests.
+# usage: ci-select.sh  (reads EVENT, MSGS, BEFORE, AFTER, IN_FULL, IN_ONLY from the environment)
+cd "$(dirname "$0")/.."
+list() { grep -E "^\\\$$1 = @\(" tests/run-tests.ps1 | head -1 | sed -E "s/.*@\((.*)\).*/\1/; s/'//g; s/,/ /g"; }
+T05B_NUM=(x zstd exclude incremental gfs verify background storemap move nas health)   # 0.5b F1..F10 (PLAN.md table)
+read -ra T05C <<< "$(list T05C)"
+read -ra T06 <<< "$(list T06)"
+full=0; names=""
+add() { for n in "$@"; do [ -n "$n" ] && case " $names " in *" $n "*) ;; *) names="$names $n";; esac; done; }
+if [ "$EVENT" = "workflow_dispatch" ]; then
+  [ "$IN_FULL" = "true" ] && full=1
+  add $(echo "$IN_ONLY" | tr ',;' '  ')
+else
+  echo "$MSGS" | grep -qiF '[full]' && full=1
+  for t in $(echo "$MSGS" | grep -oiE '\[test:[^]]*\]' | sed -E 's/^\[test://I; s/\]$//' | tr ',;' '  '); do add "$t"; done
+  while read -r ver n; do
+    [ -z "$ver" ] && continue
+    case "$ver" in
+      0.5b) add "${T05B_NUM[$n]}";;
+      0.5c) add "${T05C[$((n-1))]}";;
+      0.6)  add "${T06[$((n-1))]}";;
+    esac
+  done < <(echo "$MSGS" | grep -oiE '(^|[^0-9.])(0\.5b|0\.5c|0\.6) feature [0-9]+' | sed -E 's/^[^0-9]*//; s/ feature / /I')
+  if [ -n "$BEFORE" ] && ! echo "$BEFORE" | grep -qE '^0+$' && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+    add $(git diff --name-only "$BEFORE" "$AFTER" | sed -nE 's#^tests/t0(5b|5c|6)_([A-Za-z0-9-]+)\.ps1$#\2#p')
+  fi
+fi
+names=$(echo $names | tr ' ' ',')
+echo "full=$full"
+echo "only=$names"
