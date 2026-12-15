@@ -28,7 +28,7 @@ foreach ($e in $bg64, $bg32) {
 # ---- 2. headless selftest: every screen, both languages, three screen sizes (64 + 32-bit)
 foreach ($e in $bg64, $bg32) {
     $f = "$logs\skboot-selftest-$(Split-Path $e -LeafBase).txt"
-    $rc = BgRun $e @('--selftest', "`"$f`"") 300
+    $rc = BgRun $e @('--selftest', "`"$f`"") 120
     $t = BgLog $f
     Result "boot screen $(Split-Path $e -Leaf) --selftest: all screens + controls, fit 640x480..1024x768, credit (0 failures)" ($rc -eq 0 -and $t -match '\b0 failure')
     Result "boot screen $(Split-Path $e -Leaf): Arabic layout right-to-left on every screen" ($t -match 'arabic available: yes' -and $t -match 'PASS  AR 800x600 home: layout direction right-to-left' -and $t -match 'PASS  AR 640x480 rescue: layout direction right-to-left' -and $t -match 'PASS  AR 800x600 confirm: Arabic text shown' -and $t -match 'PASS  every Arabic letter has a glyph')
@@ -89,12 +89,12 @@ if ($okV) {
     $dam = BgHash "${BL}:\"
     # wrong password: refused, drive untouched
     $f = "$logs\skboot-auto-wrongpw.txt"
-    $rc = BgRun $bg64 @('--auto', "restore:${num}:wrong-password", '--log', "`"$f`"") 300; $t = BgLog $f
+    $rc = BgRun $bg64 @('--auto', "restore:${num}:wrong-password", '--log', "`"$f`"") 150; $t = BgLog $f
     Result 'boot screen: wrong restore password refused, nothing restored' ($rc -eq 20 -and $t -match 'PASSWORD check refused' -and -not ($t -match 'JOB ') -and ((Compare-Object $dam (BgHash "${BL}:\")).Count -eq 0))
     # right password: Restore my PC -> password -> pick -> confirm -> progress -> done
     $f = "$logs\skboot-auto-restore.txt"
     $t0 = Get-Date
-    $rc = BgRun $bg64 @('--auto', "restore:${num}:$pw", '--log', "`"$f`"") 900; $t = BgLog $f
+    $rc = BgRun $bg64 @('--auto', "restore:${num}:$pw", '--log', "`"$f`"") 420; $t = BgLog $f
     $pcts = @([regex]::Matches($t, 'PROGRESS (\d+) \|') | ForEach-Object { [int]$_.Groups[1].Value })
     $up = $true; for ($i = 1; $i -lt $pcts.Count; $i++) { if ($pcts[$i] -lt $pcts[$i-1]) { $up = $false } }
     Result 'boot screen: password accepted, screens home -> password -> pick -> confirm -> progress -> done' ($rc -eq 0 -and $t -match 'PASSWORD check accepted' -and $t -match 'SCREEN pick' -and $t -match 'SCREEN confirm' -and $t -match 'SCREEN progress' -and $t -match 'SCREEN done' -and $t -match 'RESULT 0') ("{0:N0}s" -f ((Get-Date)-$t0).TotalSeconds)
@@ -108,14 +108,14 @@ if ($okV) {
     Remove-Item "${BL}:\files\docs\d3*.txt" -Force
     'kept new' | Set-Content "${BL}:\files\docs\d4.txt"
     $f = "$logs\skboot-auto-deleted-ar.txt"
-    $rc = BgRun $bg64 @('--lang', 'ar', '--auto', "deleted:${num}:$pw", '--log', "`"$f`"") 600; $t = BgLog $f
+    $rc = BgRun $bg64 @('--lang', 'ar', '--auto', "deleted:${num}:$pw", '--log', "`"$f`"") 240; $t = BgLog $f
     Result 'boot screen (Arabic): bring back deleted files - preview then copy back' ($rc -eq 0 -and $t -match 'SCREEN delpreview ar' -and $t -match 'items=11' -and $t -match 'RESULT 0' -and $t -match 'SCREEN done ar')
     Result 'boot screen: deleted files back, existing file not overwritten' ((Test-Path "${BL}:\files\docs\d3.txt") -and (Test-Path "${BL}:\files\docs\d39.txt") -and ((Get-Content "${BL}:\files\docs\d4.txt") -eq 'kept new'))
     # copy files to another drive
     $dest = if (Test-Path 'D:\') { 'D:' } else { 'C:' }
     Get-ChildItem "$dest\SnapKit copy *" -Directory -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
     $f = "$logs\skboot-auto-copy.txt"
-    $rc = BgRun $bg64 @('--auto', "copy:${num}:${pw}:$dest\Users\Tester\Documents", '--log', "`"$f`"") 600; $t = BgLog $f
+    $rc = BgRun $bg64 @('--auto', "copy:${num}:${pw}:$dest\Users\Tester\Documents", '--log', "`"$f`"") 240; $t = BgLog $f
     $cd = Get-ChildItem "$dest\SnapKit copy *" -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
     $okC = $cd -and (Test-Path "$($cd.FullName)\Documents\notes.txt") -and ((Get-ChildItem "$($cd.FullName)\Documents\Letters" -File).Count -eq 12) -and ((Get-FileHash "$($cd.FullName)\Documents\Letters\l5.txt").Hash -eq (Get-FileHash "${BL}:\Users\Tester\Documents\Letters\l5.txt").Hash)
     Result 'boot screen: user folders offered in plain words (Tester - Desktop / Documents ..., Public skipped)' ($t -match 'folder \\Users\\Tester\\Documents = Tester' -and $t -match 'folder \\Users\\Tester\\Desktop' -and -not ($t -match 'folder \\Users\\Public'))

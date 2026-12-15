@@ -268,8 +268,11 @@ static int runCmd(const std::wstring& cmdline, std::wstring& out, const EnvList&
 }
 static int runEngine(const std::wstring& args, std::wstring& out, const EnvList& env = {}) {
     std::wstring exe = enginePath();
-    if (!fileExists(exe)) { out = L"engine not found: " + exe; return -1; }
-    return runCmd(quoteArg(exe) + L" " + args, out, env, [](const std::string&) {});
+    if (!fileExists(exe)) { out = L"engine not found: " + exe; logLine(L"ENGINE missing " + exe); return -1; }
+    logLine(L"ENGINE " + args);
+    int rc = runCmd(quoteArg(exe) + L" " + args, out, env, [](const std::string&) {});
+    logLine(L"ENGINE exit " + std::to_wstring(rc));
+    return rc;
 }
 
 // ---------------------------------------------------------------- state
@@ -313,6 +316,7 @@ static const COLORREF C_BG = RGB(244, 246, 249), C_TEXT = RGB(28, 32, 38), C_MUT
 static HBRUSH g_bgBrush;
 
 static int Sx(int v) { return (int)(v * g_s + 0.5); }
+static void focus(HWND h) { if (h && g_auto.empty()) SetFocus(h); }    // the test hook never moves the keyboard focus
 static DWORD rtlEx() { return g_lang ? WS_EX_LAYOUTRTL : 0; }
 static EnvList pwEnv() { EnvList e; if (!g_pwHex.empty()) e.push_back({L"SK_PASSWORD", g_pwHex}); return e; }
 
@@ -515,7 +519,7 @@ static void layoutPassword() {
     HWND e = edit(m, Sx(124), std::min(Sx(420), g_cw - 2 * m), Sx(36), ID_EDIT, true);
     label(g_pwFails ? T(T_PW_WRONG) : L"", m, Sx(170), g_cw - 2 * m, Sx(28), ID_WARN, g_fNorm);
     navRow(true, T(T_OK));
-    SetFocus(e);
+    focus(e);
 }
 static void layoutPick() {
     std::wstring sub = g_warn.empty() ? T(T_PICK_TEXT) : g_warn;
@@ -525,7 +529,7 @@ static void layoutPick() {
     fillSnapList(l);
     navRow(true, T(T_NEXT));
     int w = Sx(170); button(T(T_REFRESH), (g_cw - w) / 2, navY(), w, Sx(46), ID_REFRESH);
-    SetFocus(l);
+    focus(l);
 }
 static void layoutConfirm() {
     frame(T(T_CONF_TITLE), L"");
@@ -533,7 +537,7 @@ static void layoutConfirm() {
     std::wstring d = niceDate(g_sel.date);
     label(F(T_CONF_TEXT, g_sel.drive.c_str(), d.c_str(), g_sel.drive.c_str()), m, Sx(74), g_cw - 2 * m, navY() - Sx(90), ID_INFO, g_fNorm);
     navRow(true, T(T_RESTORE_NOW));
-    SetFocus(item(ID_BACK));          // the safe button has the keyboard focus
+    focus(item(ID_BACK));             // the safe button has the keyboard focus
 }
 static void layoutProgress() {
     frame(g_progTitle, T(T_PROG_NOTE));
@@ -549,7 +553,7 @@ static void layoutDone() {
     int w = Sx(220), h = Sx(46), y = navY();
     button(T(T_HOME), m, y, w, h, ID_BACK);
     if (restart) button(T(T_RESTART_NOW), g_cw - m - w, y, w, h, ID_RESTART);
-    SetFocus(item(restart ? ID_RESTART : ID_BACK));
+    focus(item(restart ? ID_RESTART : ID_BACK));
 }
 static void layoutFail() {
     frame(T(T_FAIL_TITLE), g_lastCode == 20 ? T(T_FAIL_PW) : F(T_FAIL_TEXT, g_lastCode));
@@ -591,7 +595,7 @@ static void layoutCopy() {
     if (g_targets.empty()) SendMessageW(l2, LB_ADDSTRING, 0, (LPARAM)T(T_NO_TARGET));
     navRow(true, T(T_COPY_NOW));
     int w = Sx(170); button(T(T_REFRESH), (g_cw - w) / 2, navY(), w, Sx(46), ID_REFRESH);
-    SetFocus(l1);
+    focus(l1);
 }
 static void layoutHwfix() {
     frame(T(T_HW_TITLE), L"");
@@ -649,7 +653,7 @@ static void show(Screen s) {
     case SC_RESCUE: layoutRescue(); break;
     default: break;
     }
-    if (g_screen == SC_HOME) SetFocus(item(ID_BIG_RESTORE));
+    if (g_screen == SC_HOME) focus(item(ID_BIG_RESTORE));
     InvalidateRect(g_main, nullptr, TRUE);
     logLine(L"SCREEN " + std::wstring(SCREEN_NAME[s]) + (g_lang ? L" ar" : L" en"));
 }
@@ -950,9 +954,11 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 }
 
 // ---------------------------------------------------------------- test hook: clicks through the real screens
-static void click(int id) { HWND b = item(id); if (b && IsWindowEnabled(b)) SendMessageW(g_main, WM_COMMAND, MAKEWPARAM(id, BN_CLICKED), (LPARAM)b); }
+static void click(int id) { HWND b = item(id); logLine(L"AUTO click " + std::to_wstring(id) + (b ? L"" : L" (missing)")); if (b && IsWindowEnabled(b)) SendMessageW(g_main, WM_COMMAND, MAKEWPARAM(id, BN_CLICKED), (LPARAM)b); }
 static void autoFinish(int code) { logLine(L"AUTO end " + std::to_wstring(code)); g_exitCode = code; KillTimer(g_main, 3); DestroyWindow(g_main); }
+static volatile LONG g_ticks = 0;
 void autoTick() {
+    if (InterlockedIncrement(&g_ticks) <= 3) logLine(L"AUTO tick on " + std::wstring(SCREEN_NAME[g_screen]));
     if (g_busy || !g_main) return;
     static Screen last = SC_COUNT; static int same = 0;
     if (g_screen == last) { if (++same > 600) { logLine(L"AUTO stuck on " + std::wstring(SCREEN_NAME[g_screen])); autoFinish(98); return; } } else { last = g_screen; same = 0; }
@@ -991,6 +997,19 @@ void autoTick() {
     }
 }
 
+// test hook watchdog: a hung screen ends the run quickly (exit 96) instead of waiting for the test's time limit
+static DWORD WINAPI watchdog(LPVOID) {
+    int bad = 0; LONG lastTicks = -1; int still = 0;
+    for (;;) {
+        Sleep(2000);
+        DWORD_PTR r = 0;
+        if (!SendMessageTimeoutW(g_main, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 3000, &r)) ++bad; else bad = 0;
+        LONG t = g_ticks; if (t == lastTicks && !g_busy) ++still; else still = 0; lastTicks = t;
+        if (bad >= 10 || still >= 30) { logLine(bad >= 10 ? L"WATCHDOG screen not responding (UI thread blocked)" : L"WATCHDOG no timer ticks for 60 s"); ExitProcess(96); }
+    }
+    return 0;
+}
+
 // ---------------------------------------------------------------- self test (headless)
 static int selftest() {
     int fails = 0;
@@ -1011,7 +1030,7 @@ static int selftest() {
     g_folders = { {L"Anis  \u2013  Desktop", L"\\Users\\Anis\\Desktop"}, {L"All files of Anis", L"\\Users\\Anis"} };
     g_targets.clear(); g_hwWin = { L"E:  Windows 10 Pro 64-bit (build 19045)" };
     g_delList = { L"C:\\Users\\Anis\\Documents\\report.docx" }; g_delFiles = 1; g_delDirs = 0;
-    g_details = L"engine output line 1\nline 2"; g_doneText = L"Done text"; g_progTitle = L"Restoring drive C:"; g_lastCode = 7;
+    g_flow = FL_RESTORE; g_details = L"engine output line 1\nline 2"; g_doneText = L"Done text"; g_progTitle = L"Restoring drive C:"; g_lastCode = 7;
     struct Want { Screen s; std::vector<int> ids; };
     std::vector<Want> wants = {
         {SC_HOME, {ID_TITLE, ID_SUB, ID_CREDIT, ID_BIG_RESTORE, ID_BIG_FILES, ID_BIG_HWFIX, ID_BIG_RESCUE, ID_LANG, ID_RESTART, ID_SHUTDOWN, ID_CMD}},
@@ -1174,7 +1193,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
     }
     ShowWindow(g_main, g_boot ? SW_SHOWMAXIMIZED : (g_auto.empty() ? SW_SHOWNORMAL : SW_SHOWNOACTIVATE));
     UpdateWindow(g_main);
-    if (!g_auto.empty()) SetTimer(g_main, 3, 100, nullptr);
+    if (!g_auto.empty()) { SetTimer(g_main, 3, 100, nullptr); HANDLE t = CreateThread(nullptr, 0, watchdog, nullptr, 0, nullptr); if (t) CloseHandle(t); logLine(L"AUTO timer + watchdog started"); }
     if (g_boot) logLine(L"boot screen started");
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
