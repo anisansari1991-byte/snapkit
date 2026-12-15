@@ -1,6 +1,37 @@
 # SnapKit 0.5b
 Developed by Anis Ansari - anis.ansari1991@gmail.com
 
+## New in 0.6: Office console - all SnapKit PCs of the office in one place (LAN only)
+
+One PC (the office console) sees and manages every SnapKit PC on the office network. No internet, no cloud, no server.
+
+In the app: main window -> "Office PCs..."
+1. On each PC once: "Office PCs..." -> "This PC: allow a console". It shows a pairing code (like ABCD-EFGH) for 10 minutes.
+2. On the console PC: "Find PCs" -> select the PC -> "Add selected PC..." -> type that code. (Or "Add PC (code)" with its name or address.)
+3. The list then shows every PC: name, address, online/offline, last snapshot, number of snapshots, shield on/off,
+   disk health, alerts and what it is working on. Buttons: Take snapshot now, View snapshots, Restore... (asks for a
+   yes and the restore password of THAT PC), Alerts and health, Health report (PDF), Remove PC, Refresh.
+
+Command line (for scripts):
+```
+snapkit agent on | off | status | pair | unpair [console|all]        (this PC; setup turns the agent on)
+snapkit console scan | pair <name|address> <code> | list | status [pc] [--tsv]
+snapkit console snapshot <pc> [C: ...] | snapshots <pc> | restore <pc> <#> [--target X:] [--yes]   (password: --password / SK_PASSWORD / typed)
+snapkit console alerts <pc> [N] | health <pc> | report <pc> <file.pdf> [--lang ar] | remove <pc>
+```
+How it is protected:
+- The agent runs inside a light boot task ("SnapKit LAN Agent", SYSTEM, idle priority, no driver). Discovery: UDP 47610.
+  Commands: TCP 47611. Setup adds Windows Firewall rules for these ports on Private + Domain networks only (never
+  Public), for the local subnet only.
+- Pairing: the code is shown only on that PC, works once, for 10 minutes, 5 tries. It never crosses the network: both
+  PCs prove it with HMAC-SHA256 over PBKDF2 (100,000 rounds) and fresh random numbers, then keep the same 32-byte key,
+  encrypted with Windows DPAPI.
+- Every command: new random numbers from both PCs -> a fresh session key -> AES-256-GCM (Windows CNG) on every message.
+  A message from a PC without the key, or a changed / replayed message, is refused before anything runs.
+- A remote restore always needs the restore password of that PC (a PC without one refuses remote restore). The Windows
+  drive cannot be restored while Windows runs: that PC then opens SnapKit Restore at its next restart.
+- Every pairing, refused code, remote snapshot and restore is written to the audit log of that PC.
+
 ## New in 0.6: encrypted copy to your OWN Google Drive (optional)
 
 SnapKit can keep an encrypted copy (AES-256-GCM, Windows CNG) of your snapshots in your own Google Drive. Nothing is paid and

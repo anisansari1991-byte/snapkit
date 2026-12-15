@@ -76,6 +76,7 @@
 #define SKF_CLONE    1   // 0.6: disk clone HDD -> SSD (VSS, used blocks only, grow/shrink, new ids, bcdboot)
 #define SKF_HWFIX    1   // 0.6: restore to different hardware (boot-start storage drivers, DISM drivers, MountedDevices, bcdboot)
 #define SKF_DATASHIFT 1  // 0.6: data shift wizard (user folders + app data old user -> new user, never overwrite; software list + winget)
+#define SKF_LAN      1   // 0.6: LAN console (agent in a light boot task: UDP discovery + paired, AES-256-GCM encrypted commands; console scan / status / snapshot / restore)
 #define SKF_CLOUD    1   // 0.6: encrypted copy to the customer's own Google Drive (OAuth installed app, resumable upload, AES-256-GCM)
 
 static const char*    SK_MAGIC   = "SNAPKIT1";
@@ -7486,6 +7487,686 @@ static void cloudAfterSnapshot(const std::vector<std::wstring>& drives) {
 static int cmdCloud(const std::vector<std::wstring>&, const std::wstring&, int, bool) { return 1; }
 static void cloudAfterSnapshot(const std::vector<std::wstring>&) {}
 #endif
+
+// ---------------------------------------------------------------- 0.6 feature 6: LAN console (one PC sees and manages every SnapKit PC on the office LAN)
+// Agent: "snapkit agent run" inside the light boot task "SnapKit LAN Agent" (SYSTEM, idle priority, no driver, one
+// thread, sleeps in select()). It answers discovery on UDP 47610 and encrypted commands on TCP 47611. No internet,
+// no cloud, no server.
+// Pairing: "snapkit agent pair" (GUI: Office console -> "Allow an office console") shows a one-time code on THAT PC
+// (8 letters, 10 minutes, 5 tries). The console types it once ("snapkit console pair <pc> <code>"). Both sides mix the
+// code with random nonces from both sides + a salt (PBKDF2-HMAC-SHA256, 100k) and prove it with HMAC; then both keep the
+// same 32-byte key (HMAC of the transcript), DPAPI-encrypted. The code itself never crosses the network.
+// Every command: a new connection, fresh nonces from both sides -> session key = HMAC-SHA256(K, transcript) -> every
+// frame AES-256-GCM (Windows CNG) with a per-direction counter nonce: frames cannot be read, changed, replayed or
+// moved to another connection; a wrong key is refused before any command runs.
+// Firewall (setup / "agent on"): inbound rules for the agent ports, Private + Domain profiles only (never Public),
+// remote addresses = local subnet only.
+#if SKF_LAN
+static const wchar_t* LAN_TASK = L"SnapKit LAN Agent";
+static const wchar_t* LAN_FW = L"SnapKit LAN Agent";
+static const int LAN_UDP = 47610, LAN_TCP = 47611, LAN_PAIR_ITERS = 100000;
+static std::wstring lanDir() { wchar_t b[MAX_PATH] = {0}; return GetEnvironmentVariableW(L"SK_LAN_DIR", b, MAX_PATH) ? std::wstring(b) : pdDir(); }
+static std::wstring lanName() {
+    wchar_t b[128] = {0}; if (GetEnvironmentVariableW(L"SK_LAN_NAME", b, 128)) return b;
+    DWORD n = 128; GetComputerNameW(b, &n); return b;
+}
+static std::wstring lanAgentPath() { return lanDir() + L"\\agent.dat"; }
+static std::wstring lanConsolePath() { return lanDir() + L"\\console.dat"; }
+static bool lanSave(const std::wstring& path, const ClCfg& c) { CreateDirectoryW(pdDir().c_str(), nullptr); CreateDirectoryW(lanDir().c_str(), nullptr); return clSaveKv(path, c); }
+static std::string lanHexS(const std::wstring& w) { std::string u = toUtf8(w); return u.empty() ? "-" : hexOf((const uint8_t*)u.data(), u.size()); }
+static std::wstring lanUnhexS(const std::string& h) { std::vector<uint8_t> b; if (h == "-" || !skc::hexDec(h, b)) return L""; return fromUtf8(std::string(b.begin(), b.end())); }
+static std::string lanRand(size_t n) { std::vector<uint8_t> b(n); skc::randomBytes(b.data(), n); return hexOf(b.data(), n); }
+static std::vector<std::string> lanSplit(const std::string& s, char sep) {
+    std::vector<std::string> v; size_t st = 0;
+    while (true) { size_t e = s.find(sep, st); if (e == std::string::npos) { v.push_back(s.substr(st)); break; } v.push_back(s.substr(st, e - st)); st = e + 1; }
+    return v;
+}
+static bool lanHex(const std::string& s, size_t bytes) { if (s.size() != bytes * 2) return false; for (char c : s) if (!isxdigit((unsigned char)c)) return false; return true; }
+static std::string lanNormCode(const std::wstring& w) {   // "abcd-efgh" -> "ABCDEFGH" (0->O 1->I 8->B like base32Dec)
+    std::string r;
+    for (wchar_t c : w) { if (c == L'-' || c == L' ') continue; char u = (char)towupper(c); if (u == '0') u = 'O'; if (u == '1') u = 'I'; if (u == '8') u = 'B'; r += u; }
+    return r;
+}
+static void lanMac(const uint8_t k[32], const std::string& label, const std::string& data, uint8_t out[32]) { std::string m = label + "|" + data; skc::hmacSha256(k, 32, m.data(), m.size(), out); }
+static std::string lanVer() { return toUtf8(SK_VER); }
+
+// ---- framing (u32 little-endian length + bytes) and the encrypted session
+static bool lanSendAll(SOCKET s, const char* p, size_t n) { while (n) { int k = send(s, p, (int)std::min<size_t>(n, 65536), 0); if (k <= 0) return false; p += k; n -= (size_t)k; } return true; }
+static bool lanRecvAll(SOCKET s, char* p, size_t n) { while (n) { int k = recv(s, p, (int)std::min<size_t>(n, 65536), 0); if (k <= 0) return false; p += k; n -= (size_t)k; } return true; }
+static bool lanSendFrame(SOCKET s, const std::string& b) { uint32_t n = (uint32_t)b.size(); return lanSendAll(s, (const char*)&n, 4) && (n == 0 || lanSendAll(s, b.data(), n)); }
+static bool lanRecvFrame(SOCKET s, std::string& b, uint32_t maxLen) {
+    uint32_t n = 0; if (!lanRecvAll(s, (char*)&n, 4) || n > maxLen) return false;
+    b.assign(n, '\0'); return n == 0 || lanRecvAll(s, &b[0], n);
+}
+struct LanSess { uint8_t key[32]; uint64_t sent = 0, got = 0; bool agent = false; };
+static void lanNonce(bool fromAgent, uint64_t ctr, uint8_t n[12]) { memcpy(n, fromAgent ? "A2C:" : "C2A:", 4); memcpy(n + 4, &ctr, 8); }
+static bool lanSeal(LanSess& s, const std::string& plain, std::string& out) {
+    skc::Gcm g; if (!g.setKey(s.key)) return false;
+    uint8_t n[12], tag[16]; lanNonce(s.agent, s.sent++, n);
+    out = plain.empty() ? std::string(" ") : plain;
+    if (!g.encrypt(n, "SKLAN1", 6, (uint8_t*)&out[0], out.size(), tag)) return false;
+    out.append((const char*)tag, 16); return true;
+}
+static bool lanOpen(LanSess& s, const std::string& in, std::string& plain) {
+    if (in.size() < 17) return false;
+    skc::Gcm g; if (!g.setKey(s.key)) return false;
+    uint8_t n[12]; lanNonce(!s.agent, s.got, n);
+    plain = in.substr(0, in.size() - 16);
+    if (!g.decrypt(n, "SKLAN1", 6, (uint8_t*)&plain[0], plain.size(), (const uint8_t*)in.data() + in.size() - 16)) { plain.clear(); return false; }
+    ++s.got; return true;
+}
+static void lanSessKey(const uint8_t K[32], const std::string& cid, const std::string& aid, const std::string& nc, const std::string& na, uint8_t out[32]) {
+    lanMac(K, "SKLAN1-SESSION", cid + "|" + aid + "|" + nc + "|" + na, out);
+}
+static void lanTimeouts(SOCKET s, DWORD ms) { setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&ms, sizeof(ms)); setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&ms, sizeof(ms)); }
+static bool lanWsa() { static bool ok = false; if (!ok) { WSADATA w; ok = WSAStartup(MAKEWORD(2, 2), &w) == 0; } return ok; }
+
+// ---- agent side ------------------------------------------------------------------------------------------------
+static std::string lanAgentId(ClCfg& c) {
+    if (!lanHex(c.get("id"), 16)) { c.v["id"] = lanRand(16); lanSave(lanAgentPath(), c); }
+    return c.get("id");
+}
+static std::wstring lanExe() { wchar_t e[MAX_PATH]; GetModuleFileNameW(nullptr, e, MAX_PATH); return e; }
+// run SnapKit itself (same exe) with arguments; an optional restore password goes by environment only
+static int lanSelf(const std::wstring& args, std::string& out, const std::wstring& pw = L"") {
+    if (!pw.empty()) { std::string u = toUtf8(pw); SetEnvironmentVariableW(L"SK_PASSWORD", (L"hex:" + fromUtf8(hexOf((const uint8_t*)u.data(), u.size()))).c_str()); }
+    int rc = runProcess(L"\"" + lanExe() + L"\" " + args, &out);
+    SetEnvironmentVariableW(L"SK_PASSWORD", nullptr);
+    return rc;
+}
+struct LanJob { HANDLE h = nullptr; std::wstring what, by; int rc = -1; uint64_t when = 0; };
+static LanJob g_lanJob;
+static void lanJobPoll() {
+    if (!g_lanJob.h) return;
+    if (WaitForSingleObject(g_lanJob.h, 0) != WAIT_OBJECT_0) return;
+    DWORD c = 1; GetExitCodeProcess(g_lanJob.h, &c); CloseHandle(g_lanJob.h); g_lanJob.h = nullptr; g_lanJob.rc = (int)c;
+    auditWrite(L"console", c == 0 ? L"ok" : L"fail(" + std::to_wstring(c) + L")", g_lanJob.what + L" finished (from " + g_lanJob.by + L")");
+}
+static bool lanJobStart(const std::wstring& args, const std::wstring& what, const std::wstring& by, const std::wstring& pw) {
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE lg = CreateFileW((lanDir() + L"\\console-job.log").c_str(), GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, 0, nullptr);
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+    STARTUPINFOW si{}; si.cb = sizeof(si); si.dwFlags = STARTF_USESTDHANDLES; si.hStdOutput = lg; si.hStdError = lg; si.hStdInput = nul;
+    PROCESS_INFORMATION pi{};
+    std::wstring cmd = L"\"" + lanExe() + L"\" " + args;
+    if (!pw.empty()) { std::string u = toUtf8(pw); SetEnvironmentVariableW(L"SK_PASSWORD", (L"hex:" + fromUtf8(hexOf((const uint8_t*)u.data(), u.size()))).c_str()); }
+    BOOL ok = CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, TRUE, CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS, nullptr, nullptr, &si, &pi);
+    SetEnvironmentVariableW(L"SK_PASSWORD", nullptr);
+    if (lg != INVALID_HANDLE_VALUE) CloseHandle(lg);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    if (!ok) return false;
+    CloseHandle(pi.hThread);
+    g_lanJob.h = pi.hProcess; g_lanJob.what = what; g_lanJob.by = by; g_lanJob.rc = -1; g_lanJob.when = nowFt();
+    auditWrite(L"console", L"ok", what + L" started (from " + by + L")");
+    return true;
+}
+static std::wstring lanOsName() {
+    HKEY k; wchar_t b[256] = {0}; DWORD n = sizeof(b) - 2, t = 0; std::wstring r = L"Windows";
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", 0, KEY_READ | KEY_WOW64_64KEY, &k) == ERROR_SUCCESS) {
+        if (RegQueryValueExW(k, L"ProductName", nullptr, &t, (BYTE*)b, &n) == ERROR_SUCCESS) r = b;
+        RegCloseKey(k);
+    }
+    BOOL wow = FALSE; IsWow64Process(GetCurrentProcess(), &wow);
+#ifdef _WIN64
+    r += L" 64-bit";
+#else
+    r += wow ? L" 64-bit" : L" 32-bit";
+#endif
+    return r;
+}
+static std::vector<std::string> lanTail(const std::wstring& path, size_t n) {
+    std::vector<uint8_t> b; std::vector<std::string> v;
+    if (!readBytes(path, b, 4u << 20)) return v;
+    std::string s(b.begin(), b.end());
+    for (auto& l : lanSplit(s, '\n')) { std::string x = l; while (!x.empty() && (x.back() == '\r' || x.back() == ' ')) x.pop_back(); if (!x.empty()) v.push_back(x); }
+    if (v.size() > n) v.erase(v.begin(), v.end() - (long)n);
+    return v;
+}
+static std::string g_lanHealth; static DWORD g_lanHealthAt = 0;
+static std::string lanStatus() {
+    std::string o, list; auto add = [&](const char* k, const std::wstring& v) { std::wstring c = v; for (auto& ch : c) if (ch == L'\t' || ch == L'\r' || ch == L'\n') ch = L' '; o += std::string(k) + "\t" + toUtf8(c) + "\n"; };
+    add("name", lanName()); add("ver", SK_VER); add("os", lanOsName());
+    lanSelf(L"list --tsv", list);
+    size_t count = 0; std::wstring last;
+    for (auto& l : lanSplit(list, '\n')) { auto f = lanSplit(l, '\t'); if (f.size() >= 5 && !f[0].empty() && isdigit((unsigned char)f[0][0])) { ++count; last = fromUtf8(f[1] + "  " + f[2] + "  " + f[4]); } }
+    add("snapshots", std::to_wstring(count)); add("last", last);
+    std::string tmp;
+    add("shield", lower(setting(L"shield", L"off")) == L"on" ? L"on" : L"off");
+    add("watch", lower(setting(L"watch", L"off")) == L"on" ? L"on" : L"off");
+    add("rescue", lanSelf(L"rescue status", tmp) == 0 ? L"on" : L"off");
+    add("password", lanSelf(L"password status", tmp) == 0 ? L"set" : L"none");
+    if (g_lanHealth.empty() || GetTickCount() - g_lanHealthAt > 600000) {   // SMART is read at most every 10 minutes
+        std::string h; lanSelf(L"health --tsv", h);
+        int worst = -1; static const char* N[] = {"OK", "UNKNOWN", "WARNING", "FAILING"};
+        for (auto& l : lanSplit(h, '\n')) { auto f = lanSplit(l, '\t'); if (f.size() >= 2) for (int i = 0; i < 4; ++i) if (f[1] == N[i] && i > worst) worst = i; }
+        g_lanHealth = worst < 0 ? "UNKNOWN" : N[worst]; g_lanHealthAt = GetTickCount();
+    }
+    add("health", fromUtf8(g_lanHealth));
+    auto al = lanTail(pdDir() + L"\\alerts.log", 100000);
+    add("alerts", std::to_wstring(al.size())); add("lastalert", al.empty() ? L"" : fromUtf8(al.back()));
+    lanJobPoll();
+    if (g_lanJob.h) add("job", L"running: " + g_lanJob.what);
+    else if (g_lanJob.rc >= 0) add("job", (g_lanJob.rc == 0 ? L"done: " : L"FAILED (" + std::to_wstring(g_lanJob.rc) + L"): ") + g_lanJob.what);
+    else add("job", L"idle");
+    return o;
+}
+static bool lanDriveArg(const std::string& s) { return s.size() == 2 && isalpha((unsigned char)s[0]) && s[1] == ':'; }
+static bool lanSafePath(const std::string& s) { return !s.empty() && s.size() < 260 && s.find('"') == std::string::npos && s.find('\n') == std::string::npos; }
+// one command from a paired console; returns "<rc>\n<body>"
+static std::string lanDo(const std::vector<std::string>& a, const std::wstring& by) {
+    std::string cmd = a.empty() ? "" : a[0], out;
+    auto res = [](int rc, const std::string& body) { return std::to_string(rc) + "\n" + body; };
+    if (cmd == "ping") return res(0, "pong " + lanVer());
+    if (cmd == "status") return res(0, lanStatus());
+    if (cmd == "list") { int rc = lanSelf(L"list --tsv", out); return res(rc, out); }
+    if (cmd == "alerts") {
+        size_t n = a.size() > 1 ? (size_t)std::max(1, atoi(a[1].c_str())) : 50; std::string b;
+        for (auto& l : lanTail(pdDir() + L"\\alerts.log", n)) b += l + "\n";
+        return res(0, b);
+    }
+    if (cmd == "health") { int rc = lanSelf(L"health", out); return res(rc == 32 || rc == 33 ? 0 : rc, out); }
+    if (cmd == "report") {
+        std::wstring f = lanDir() + L"\\console-report-" + fromUtf8(lanRand(4)) + L".pdf";
+        int rc = lanSelf(L"report \"" + f + L"\" --lang " + (a.size() > 1 && a[1] == "ar" ? L"ar" : L"en"), out);
+        std::vector<uint8_t> b; bool ok = rc == 0 && readBytes(f, b, 16u << 20); DeleteFileW(f.c_str());
+        return ok ? res(0, std::string(b.begin(), b.end())) : res(rc ? rc : 9, out);
+    }
+    lanJobPoll();
+    if (cmd == "snapshot" || cmd == "restore") {
+        if (g_lanJob.h) return res(75, toUtf8(L"This PC is busy: " + g_lanJob.what + L" is still running."));
+    }
+    if (cmd == "snapshot") {   // snapshot [drives...] [--store <s>]
+        std::wstring drives, store;
+        for (size_t i = 1; i < a.size(); ++i) {
+            if (a[i] == "--store" && i + 1 < a.size()) { if (!lanSafePath(a[i + 1])) return res(1, "bad store"); store = fromUtf8(a[++i]); }
+            else if (lanDriveArg(a[i])) drives += (drives.empty() ? L"" : L" ") + fromUtf8(a[i]);
+            else return res(1, "bad drive " + a[i]);
+        }
+        std::wstring args = L"create " + (drives.empty() ? std::wstring(L"auto") : drives) + L" --tag manual --background --desc \"Office console\"" + (store.empty() ? L"" : L" --store \"" + store + L"\"");
+        if (!lanJobStart(args, L"snapshot " + (drives.empty() ? std::wstring(L"auto") : drives), by, L"")) return res(9, "could not start the snapshot");
+        return res(0, "started");
+    }
+    if (cmd == "restore") {    // restore <#> <password-hex> [target]
+        if (a.size() < 3 || a[1].empty() || a[1].find_first_not_of("0123456789") != std::string::npos) return res(1, "usage: restore <#> <password> [target]");
+        std::wstring pw = lanUnhexS(a[2]);
+        if (lanSelf(L"password status", out) != 0) { auditWrite(L"console", L"fail(75)", L"restore " + fromUtf8(a[1]) + L" refused: no restore password (from " + by + L")");
+            return res(75, "No restore password is set on this PC. Set one on that PC first - a remote restore always needs it."); }
+        out.clear();
+        if (pw.empty() || lanSelf(L"password check", out, pw) != 0) { auditWrite(L"console", L"fail(20)", L"restore " + fromUtf8(a[1]) + L" wrong password (from " + by + L")"); return res(20, "Wrong restore password."); }
+        std::string list; lanSelf(L"list --tsv", list); std::string drive;
+        for (auto& l : lanSplit(list, '\n')) { auto f = lanSplit(l, '\t'); if (f.size() >= 3 && f[0] == a[1]) drive = f[2]; }
+        if (drive.empty()) return res(6, "No snapshot #" + a[1] + " on this PC.");
+        wchar_t win[MAX_PATH] = {0}; GetWindowsDirectoryW(win, MAX_PATH);
+        std::string target = a.size() > 3 ? a[3] : "";
+        if (!target.empty() && !lanDriveArg(target)) return res(1, "bad target");
+        if (_wcsnicmp(fromUtf8(target.empty() ? drive : target).c_str(), win, 2) == 0) {
+            int rc = lanSelf(L"restore-at-boot", out);
+            auditWrite(L"console", rc == 0 ? L"ok" : L"fail(" + std::to_wstring(rc) + L")", L"restore " + fromUtf8(a[1]) + L" (Windows drive) -> restore at next start (from " + by + L")");
+            return res(rc, rc == 0 ? "The Windows drive cannot be restored while Windows runs. That PC now opens SnapKit Restore at its next restart (the restore password is asked there).\n" + out : out);
+        }
+        std::wstring args = L"restore " + fromUtf8(a[1]) + L" --yes" + (target.empty() ? L"" : L" --target " + fromUtf8(target));
+        if (!lanJobStart(args, L"restore #" + fromUtf8(a[1]) + L" (" + fromUtf8(target.empty() ? drive : target) + L")", by, pw)) return res(9, "could not start the restore");
+        SecureZeroMemory(&pw[0], pw.size() * sizeof(wchar_t));
+        return res(0, "started");
+    }
+    return res(1, "unknown command");
+}
+static void lanServe(SOCKET c, const std::string& ip) {
+    lanTimeouts(c, 20000);
+    std::string f; if (!lanRecvFrame(c, f, 4096)) return;
+    auto t = lanSplit(f, ' ');
+    if (t.size() < 2 || t[0] != "SKLAN1") return;
+    ClCfg cfg; clLoadKv(lanAgentPath(), cfg); std::string aid = lanAgentId(cfg);
+    if (t[1] == "PAIR" && t.size() >= 5 && lanHex(t[2], 16) && lanHex(t[3], 32)) {
+        std::wstring cname = lanUnhexS(t[4]);
+        std::string code = cfg.get("code"); uint64_t exp = _strtoui64(cfg.get("code_exp").c_str(), nullptr, 10);
+        if (code.empty() || nowFt() > exp) { lanSendFrame(c, "SKLAN1 ERR nocode"); return; }
+        std::string na = lanRand(32), salt = lanRand(16);
+        if (!lanSendFrame(c, "SKLAN1 PCHAL " + aid + " " + na + " " + salt + " " + lanHexS(lanName()))) return;
+        std::string g; if (!lanRecvFrame(c, g, 4096)) return;
+        auto p = lanSplit(g, ' ');
+        std::string tr = t[2] + "|" + aid + "|" + t[3] + "|" + na + "|" + salt;
+        uint8_t kp[32], want[32], got[32] = {0}; std::vector<uint8_t> gb2;
+        skc::pbkdf2(code.data(), code.size(), (const uint8_t*)tr.data(), tr.size(), LAN_PAIR_ITERS, kp, 32);
+        lanMac(kp, "SKLAN1-PAIR-C", tr, want);
+        bool ok = p.size() >= 3 && p[0] == "SKLAN1" && p[1] == "PPROOF" && skc::hexDec(p[2], gb2) && gb2.size() == 32;
+        if (ok) { memcpy(got, gb2.data(), 32); ok = skc::ctEqual(want, got, 32); }
+        ClCfg cur; clLoadKv(lanAgentPath(), cur);   // re-read: the admin may have made a new code meanwhile
+        if (!ok) {
+            int tries = atoi(cur.get("code_tries").c_str()) + 1;
+            if (tries >= 5) { cur.v.erase("code"); cur.v.erase("code_exp"); cur.v.erase("code_tries"); } else cur.v["code_tries"] = std::to_string(tries);
+            lanSave(lanAgentPath(), cur);
+            auditWrite(L"console", L"fail(73)", L"pairing with a wrong code from " + cname + L" (" + fromUtf8(ip) + L")" + (tries >= 5 ? L" - code cancelled after 5 tries" : L""));
+            lanSendFrame(c, "SKLAN1 ERR badcode"); SecureZeroMemory(kp, 32); Sleep(1000); return;
+        }
+        uint8_t K[32], proofA[32]; lanMac(kp, "SKLAN1-KEY", tr, K); lanMac(kp, "SKLAN1-PAIR-A", tr, proofA);
+        cur.v.erase("code"); cur.v.erase("code_exp"); cur.v.erase("code_tries");
+        cur.v["c." + t[2]] = hexOf(K, 32) + "|" + t[4] + "|" + std::to_string(nowFt());
+        lanSave(lanAgentPath(), cur);
+        lanSendFrame(c, "SKLAN1 POK " + hexOf(proofA, 32) + " " + lanHexS(lanName()));
+        auditWrite(L"console", L"ok", L"paired with office console " + cname + L" (" + fromUtf8(ip) + L")");
+        SecureZeroMemory(kp, 32); SecureZeroMemory(K, 32);
+        return;
+    }
+    if (t[1] == "HELLO" && t.size() >= 4 && lanHex(t[2], 16) && lanHex(t[3], 32)) {
+        std::string e = cfg.get(("c." + t[2]).c_str());
+        auto ev = lanSplit(e, '|'); std::vector<uint8_t> K;
+        if (e.empty() || !skc::hexDec(ev[0], K) || K.size() != 32) { lanSendFrame(c, "SKLAN1 ERR unpaired"); return; }
+        std::wstring by = (ev.size() > 1 ? lanUnhexS(ev[1]) : L"?") + L" " + fromUtf8(ip);
+        std::string na = lanRand(32);
+        if (!lanSendFrame(c, "SKLAN1 CHAL " + aid + " " + na)) return;
+        LanSess s; s.agent = true; lanSessKey(K.data(), t[2], aid, t[3], na, s.key);
+        std::string ef, req;
+        if (!lanRecvFrame(c, ef, 1u << 20)) return;
+        if (!lanOpen(s, ef, req)) { auditWrite(L"console", L"fail(72)", L"refused a command that was not made with the pairing key (" + fromUtf8(ip) + L")"); Sleep(1000); return; }
+        auto args = lanSplit(req, '\n');
+        std::string resp;
+        if (!args.empty() && args[0] == "unpair") {
+            ClCfg cur; clLoadKv(lanAgentPath(), cur); cur.v.erase("c." + t[2]); lanSave(lanAgentPath(), cur);
+            auditWrite(L"console", L"ok", L"unpaired by office console " + by);
+            resp = "0\nunpaired";
+        } else resp = lanDo(args, by);
+        std::string out; if (lanSeal(s, resp, out)) lanSendFrame(c, out);
+        SecureZeroMemory(s.key, 32); SecureZeroMemory(K.data(), K.size());
+        return;
+    }
+    lanSendFrame(c, "SKLAN1 ERR what");
+}
+static int lanAgentRun(int tcpPort, int udpPort, int forSeconds) {
+    std::wstring mxName = L"Global\\SnapKitLanAgent-" + std::to_wstring(tcpPort);
+    HANDLE mx = CreateMutexW(adminSa(), TRUE, mxName.c_str());
+    if (mx && GetLastError() == ERROR_ALREADY_EXISTS) { pr(L"The LAN agent is already running (port %d).\n", tcpPort); CloseHandle(mx); return 0; }
+    SetPriorityClass(GetCurrentProcess(), IDLE_PRIORITY_CLASS);
+    if (!lanWsa()) { epr(L"ERROR: Winsock\n"); return 1; }
+    { ClCfg c; clLoadKv(lanAgentPath(), c); lanAgentId(c); }
+    SOCKET u = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP), l = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    BOOL one = TRUE;
+    setsockopt(u, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char*)&one, sizeof(one)); setsockopt(l, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char*)&one, sizeof(one));
+    sockaddr_in a{}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_ANY);
+    a.sin_port = htons((u_short)udpPort); bool okU = bind(u, (sockaddr*)&a, sizeof(a)) == 0;
+    a.sin_port = htons((u_short)tcpPort); bool okT = bind(l, (sockaddr*)&a, sizeof(a)) == 0 && listen(l, 8) == 0;
+    if (!okU || !okT) { epr(L"ERROR: cannot listen on UDP %d / TCP %d (another program uses it?)\n", udpPort, tcpPort); closesocket(u); closesocket(l); if (mx) CloseHandle(mx); return 1; }
+    pr(L"SnapKit LAN agent \"%ls\" listening: discovery UDP %d, commands TCP %d (encrypted, paired consoles only).\n", lanName().c_str(), udpPort, tcpPort);
+    DWORD start = GetTickCount(); int served = 0;
+    while (!(forSeconds > 0 && (GetTickCount() - start) / 1000 >= (DWORD)forSeconds)) {
+        fd_set rs; FD_ZERO(&rs); FD_SET(u, &rs); FD_SET(l, &rs);
+        timeval tv{1, 0};
+        int n = select(0, &rs, nullptr, nullptr, &tv);
+        lanJobPoll();
+        if (n <= 0) continue;
+        if (FD_ISSET(u, &rs)) {
+            char b[512]; sockaddr_in from{}; int fl = sizeof(from);
+            int k = recvfrom(u, b, sizeof(b) - 1, 0, (sockaddr*)&from, &fl);
+            if (k > 0) {
+                std::string m(b, (size_t)k); auto t = lanSplit(m, ' ');
+                if (t.size() >= 3 && t[0] == "SKLAN1" && t[1] == "DISCOVER" && t[2].size() <= 64) {
+                    ClCfg c; clLoadKv(lanAgentPath(), c);
+                    std::string r = "SKLAN1 HERE " + t[2] + " " + lanAgentId(c) + " " + std::to_string(tcpPort) + " " + lanHexS(lanName()) + " " + lanVer();
+                    sendto(u, r.data(), (int)r.size(), 0, (sockaddr*)&from, fl);
+                }
+            }
+        }
+        if (FD_ISSET(l, &rs)) {
+            sockaddr_in from{}; int fl = sizeof(from);
+            SOCKET c = accept(l, (sockaddr*)&from, &fl);
+            if (c != INVALID_SOCKET) { char ip[64] = {0}; inet_ntop(AF_INET, &from.sin_addr, ip, sizeof(ip)); lanServe(c, ip); shutdown(c, SD_SEND); closesocket(c); ++served; }
+        }
+    }
+    closesocket(u); closesocket(l);
+    if (mx) { ReleaseMutex(mx); CloseHandle(mx); }
+    pr(L"LAN agent stopped (%d connection(s)).\n", served);
+    return 0;
+}
+
+// ---- console side ----------------------------------------------------------------------------------------------
+struct LanPeer { std::string id, key; std::wstring name; std::string ip; int port = LAN_TCP; };
+static std::string lanConsoleId(ClCfg& c) {
+    if (!lanHex(c.get("id"), 16)) { c.v["id"] = lanRand(16); lanSave(lanConsolePath(), c); }
+    return c.get("id");
+}
+static std::vector<LanPeer> lanPeers(const ClCfg& c) {
+    std::vector<LanPeer> v;
+    for (auto& kv : c.v) {
+        if (kv.first.compare(0, 2, "a.") != 0) continue;
+        auto f = lanSplit(kv.second, '|'); if (f.size() < 4) continue;
+        LanPeer p; p.id = kv.first.substr(2); p.key = f[0]; p.name = lanUnhexS(f[1]); p.ip = f[2]; p.port = atoi(f[3].c_str()); v.push_back(p);
+    }
+    std::sort(v.begin(), v.end(), [](const LanPeer& a, const LanPeer& b) { return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0 || (_wcsicmp(a.name.c_str(), b.name.c_str()) == 0 && a.port < b.port); });
+    return v;
+}
+static void lanPutPeer(ClCfg& c, const LanPeer& p) { c.v["a." + p.id] = p.key + "|" + lanHexS(p.name) + "|" + p.ip + "|" + std::to_string(p.port); }
+static int lanConnect(const std::string& ip, int port, SOCKET& s, std::wstring& why) {
+    if (!lanWsa()) { why = L"Winsock"; return 71; }
+    s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons((u_short)port);
+    std::string cip = ip;
+    { wchar_t via[64] = {0};   // tests: SK_LAN_VIA=host:port sends every connection through a relay (tamper / capture checks)
+      if (GetEnvironmentVariableW(L"SK_LAN_VIA", via, 64)) { std::string v = toUtf8(via); size_t q = v.find(':'); if (q != std::string::npos) { cip = v.substr(0, q); a.sin_port = htons((u_short)atoi(v.substr(q + 1).c_str())); } } }
+    if (inet_pton(AF_INET, cip.c_str(), &a.sin_addr) != 1) { closesocket(s); why = L"bad address " + fromUtf8(ip); return 71; }
+    u_long nb = 1; ioctlsocket(s, FIONBIO, &nb);
+    connect(s, (sockaddr*)&a, sizeof(a));
+    fd_set ws, es; FD_ZERO(&ws); FD_ZERO(&es); FD_SET(s, &ws); FD_SET(s, &es); timeval tv{3, 0};
+    int n = select(0, nullptr, &ws, &es, &tv);
+    if (n <= 0 || FD_ISSET(s, &es)) { closesocket(s); why = L"cannot reach " + fromUtf8(ip) + L":" + std::to_wstring(port) + L" (PC off, agent off, or firewall)"; return 71; }
+    nb = 0; ioctlsocket(s, FIONBIO, &nb); lanTimeouts(s, 120000);
+    return 0;
+}
+// one encrypted command to a paired PC; returns the remote result code, or 70 (not paired there) / 71 (cannot reach) / 72 (wrong key)
+static int lanCall(const std::string& cid, const LanPeer& p, const std::vector<std::string>& req, std::string& body, std::wstring& why) {
+    body.clear(); SOCKET s; if (int rc = lanConnect(p.ip, p.port, s, why)) return rc;
+    std::string nc = lanRand(32), f;
+    int rc = 72;
+    if (lanSendFrame(s, "SKLAN1 HELLO " + cid + " " + nc) && lanRecvFrame(s, f, 4096)) {
+        auto t = lanSplit(f, ' ');
+        if (t.size() >= 3 && t[1] == "ERR" && t[2] == "unpaired") { rc = 70; why = L"that PC does not know this console any more - pair it again"; }
+        else if (t.size() >= 4 && t[0] == "SKLAN1" && t[1] == "CHAL" && t[2] == p.id && lanHex(t[3], 32)) {
+            std::vector<uint8_t> K; skc::hexDec(p.key, K);
+            LanSess ss; if (K.size() == 32) lanSessKey(K.data(), cid, p.id, nc, t[3], ss.key);
+            std::string r; for (size_t i = 0; i < req.size(); ++i) r += (i ? "\n" : "") + req[i];
+            std::string e, in, plain;
+            if (lanSeal(ss, r, e) && lanSendFrame(s, e) && lanRecvFrame(s, in, 64u << 20)) {
+                if (lanOpen(ss, in, plain)) { size_t nl = plain.find('\n'); rc = atoi(plain.substr(0, nl).c_str()); body = nl == std::string::npos ? "" : plain.substr(nl + 1); }
+                else why = L"the answer was not made with the pairing key (refused)";
+            } else why = L"that PC refused the command: the pairing key does not match - pair it again";
+            SecureZeroMemory(ss.key, 32);
+        } else if (t.size() >= 3 && t[1] == "CHAL") why = L"a different PC answers at " + fromUtf8(p.ip) + L" - scan again";
+        else why = L"not a SnapKit agent at " + fromUtf8(p.ip);
+    } else { rc = 71; why = L"connection to " + fromUtf8(p.ip) + L" was closed"; }
+    closesocket(s);
+    return rc;
+}
+struct LanFound { std::string id, ip; int port = LAN_TCP; std::wstring name; std::string ver; };
+static std::vector<LanFound> lanDiscover(const std::vector<int>& ports, const std::vector<std::string>& extra, int waitMs) {
+    std::vector<LanFound> out; if (!lanWsa()) return out;
+    SOCKET u = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP); BOOL one = TRUE; setsockopt(u, SOL_SOCKET, SO_BROADCAST, (const char*)&one, sizeof(one));
+    sockaddr_in me{}; me.sin_family = AF_INET; bind(u, (sockaddr*)&me, sizeof(me));
+    std::vector<uint32_t> targets = { htonl(INADDR_BROADCAST), htonl(INADDR_LOOPBACK) };
+    { INTERFACE_INFO ii[32]; DWORD got = 0;      // directed broadcast of every LAN adapter (x.y.z.255 for a /24)
+      if (WSAIoctl(u, SIO_GET_INTERFACE_LIST, nullptr, 0, ii, sizeof(ii), &got, nullptr, nullptr) == 0)
+          for (DWORD i = 0; i < got / sizeof(INTERFACE_INFO); ++i) {
+              if (!(ii[i].iiFlags & IFF_UP) || (ii[i].iiFlags & IFF_LOOPBACK) || !(ii[i].iiFlags & IFF_BROADCAST)) continue;
+              uint32_t ad = ii[i].iiAddress.AddressIn.sin_addr.s_addr, mk = ii[i].iiNetmask.AddressIn.sin_addr.s_addr;
+              targets.push_back(ad | ~mk);
+          } }
+    for (auto& e : extra) { in_addr x; if (inet_pton(AF_INET, e.c_str(), &x) == 1) targets.push_back(x.s_addr); }
+    std::string nonce = lanRand(8), msg = "SKLAN1 DISCOVER " + nonce;
+    for (int round = 0; round < 2; ++round)
+        for (auto t : targets) for (int p : ports) { sockaddr_in d{}; d.sin_family = AF_INET; d.sin_port = htons((u_short)p); d.sin_addr.s_addr = t; sendto(u, msg.data(), (int)msg.size(), 0, (sockaddr*)&d, sizeof(d)); }
+    DWORD t0 = GetTickCount();
+    while ((int)(GetTickCount() - t0) < waitMs) {
+        fd_set rs; FD_ZERO(&rs); FD_SET(u, &rs); timeval tv{0, 200000};
+        if (select(0, &rs, nullptr, nullptr, &tv) <= 0) continue;
+        char b[600]; sockaddr_in from{}; int fl = sizeof(from);
+        int k = recvfrom(u, b, sizeof(b) - 1, 0, (sockaddr*)&from, &fl); if (k <= 0) continue;
+        auto t = lanSplit(std::string(b, (size_t)k), ' ');
+        if (t.size() < 7 || t[0] != "SKLAN1" || t[1] != "HERE" || t[2] != nonce || !lanHex(t[3], 16)) continue;
+        char ip[64] = {0}; inet_ntop(AF_INET, &from.sin_addr, ip, sizeof(ip));
+        LanFound f; f.id = t[3]; f.port = atoi(t[4].c_str()); f.name = lanUnhexS(t[5]); f.ver = t[6]; f.ip = ip;
+        bool dup = false;
+        for (auto& o : out) if (o.id == f.id && o.port == f.port) { dup = true; if (o.ip.compare(0, 4, "127.") == 0 && f.ip.compare(0, 4, "127.") != 0) o.ip = f.ip; }
+        if (!dup) out.push_back(f);
+    }
+    closesocket(u);
+    std::sort(out.begin(), out.end(), [](const LanFound& a, const LanFound& b) { return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0 || (_wcsicmp(a.name.c_str(), b.name.c_str()) == 0 && a.port < b.port); });
+    return out;
+}
+static std::vector<int> lanPortsArg(const std::vector<std::wstring>& a) {
+    std::vector<int> v;
+    for (size_t i = 0; i + 1 < a.size(); ++i) if (a[i] == L"--ports") for (auto& p : lanSplit(toUtf8(a[i + 1]), ',')) if (atoi(p.c_str()) > 0) v.push_back(atoi(p.c_str()));
+    wchar_t e[128] = {0}; if (v.empty() && GetEnvironmentVariableW(L"SK_LAN_PORTS", e, 128)) for (auto& p : lanSplit(toUtf8(e), ',')) if (atoi(p.c_str()) > 0) v.push_back(atoi(p.c_str()));
+    if (v.empty()) v.push_back(_wtoi(setting(L"lanudp", std::to_wstring(LAN_UDP)).c_str()));
+    return v;
+}
+static std::wstring lanOpt(const std::vector<std::wstring>& a, const wchar_t* name) { for (size_t i = 0; i + 1 < a.size(); ++i) if (a[i] == name) return a[i + 1]; return L""; }
+static std::vector<std::wstring> lanPos(const std::vector<std::wstring>& a) {   // positional args without --opt value pairs
+    std::vector<std::wstring> v;
+    for (size_t i = 0; i < a.size(); ++i) { if (a[i] == L"--ports" || a[i] == L"--to" || a[i] == L"--port" || a[i] == L"--udp" || a[i] == L"--minutes") { ++i; continue; } v.push_back(a[i]); }
+    return v;
+}
+// pick a paired PC by list number, name, IP, IP:port or id prefix
+static int lanPick(const std::vector<LanPeer>& v, const std::wstring& w) {
+    std::string s = toUtf8(w);
+    if (!s.empty() && s[0] == '#') s = s.substr(1);
+    if (!s.empty() && s.find_first_not_of("0123456789") == std::string::npos && s.size() < 4) { int i = atoi(s.c_str()); return i >= 1 && i <= (int)v.size() ? i - 1 : -1; }
+    int hit = -1, n = 0;
+    for (size_t i = 0; i < v.size(); ++i) {
+        std::string ipport = v[i].ip + ":" + std::to_string(v[i].port);
+        if (_wcsicmp(v[i].name.c_str(), w.c_str()) == 0 || s == ipport || (s.size() >= 6 && v[i].id.compare(0, s.size(), s) == 0)) return (int)i;
+        if (s == v[i].ip) { hit = (int)i; ++n; }
+    }
+    return n == 1 ? hit : -1;
+}
+static std::map<std::string, std::string> lanKv(const std::string& body) {
+    std::map<std::string, std::string> m;
+    for (auto& l : lanSplit(body, '\n')) { size_t t = l.find('\t'); if (t != std::string::npos) { std::string v = l.substr(t + 1); while (!v.empty() && v.back() == '\r') v.pop_back(); m[l.substr(0, t)] = v; } }
+    return m;
+}
+static int cmdConsole(const std::vector<std::wstring>& a, const std::wstring& storeOpt, const std::wstring& target, bool yes) {
+    std::wstring sub = a.empty() ? L"status" : lower(a[0]);
+    ClCfg c; clLoadKv(lanConsolePath(), c);
+    std::string cid = lanConsoleId(c);
+    auto peers = lanPeers(c);
+    auto pos = lanPos(a);
+    std::wstring why;
+    if (sub == L"scan") {
+        std::vector<std::string> extra; std::wstring to = g_opt.dsTo; if (!to.empty()) extra.push_back(toUtf8(to));
+        auto f = lanDiscover(lanPortsArg(a), extra, 2500);
+        bool changed = false;
+        if (!g_opt.tsv) pr(L"SnapKit PCs found on the LAN:\n  #  Name                 Address              Paired  Version\n");
+        for (size_t i = 0; i < f.size(); ++i) {
+            bool paired = false;
+            for (auto& p : peers) if (p.id == f[i].id) { paired = true; if (p.ip != f[i].ip || p.port != f[i].port || p.name != f[i].name) { LanPeer q = p; q.ip = f[i].ip; q.port = f[i].port; q.name = f[i].name; lanPutPeer(c, q); changed = true; } }
+            if (g_opt.tsv) pr(L"%zu\t%ls\t%ls\t%d\t%ls\t%ls\t%ls\n", i + 1, f[i].name.c_str(), fromUtf8(f[i].ip).c_str(), f[i].port, paired ? L"paired" : L"new", fromUtf8(f[i].ver).c_str(), fromUtf8(f[i].id).c_str());
+            else pr(L"%3zu  %-20ls %-20ls %-7ls %ls\n", i + 1, f[i].name.c_str(), (fromUtf8(f[i].ip) + L":" + std::to_wstring(f[i].port)).c_str(), paired ? L"yes" : L"no", fromUtf8(f[i].ver).c_str());
+        }
+        if (changed) lanSave(lanConsolePath(), c);
+        if (!g_opt.tsv) pr(f.empty() ? L"No SnapKit PC answered. Is the LAN agent on there ('snapkit agent on')?\n" : L"%zu PC(s). Pair a new one: on that PC press \"Allow an office console\" (or 'snapkit agent pair'), then 'snapkit console pair <name|address> <code>'.\n", f.size());
+        return 0;
+    }
+    if (sub == L"pair") {
+        if (pos.size() < 3) { epr(L"usage: snapkit console pair <name|address[:port]> <code>\n"); return 1; }
+        std::string where = toUtf8(pos[1]), ip = where; int port = LAN_TCP; std::wstring name;
+        size_t colon = where.find(':'); if (colon != std::string::npos) { ip = where.substr(0, colon); port = atoi(where.substr(colon + 1).c_str()); }
+        in_addr x; if (!lanWsa()) return 71;
+        if (inet_pton(AF_INET, ip.c_str(), &x) != 1) {     // a name: find it with a scan first
+            auto f = lanDiscover(lanPortsArg(a), {}, 2500); int hits = 0;
+            for (auto& e : f) if (_wcsicmp(e.name.c_str(), pos[1].c_str()) == 0) { ip = e.ip; port = e.port; ++hits; }
+            if (hits != 1) { epr(hits ? L"ERROR: more than one PC is called %ls - use its address.\n" : L"ERROR: no SnapKit PC called %ls answered ('snapkit console scan').\n", pos[1].c_str()); return 71; }
+        }
+        std::string code = lanNormCode(pos[2]);
+        if (code.size() != 8) { epr(L"ERROR: the pairing code has 8 letters/digits (like ABCD-EFGH), shown on that PC.\n"); return 73; }
+        SOCKET s; if (int rc = lanConnect(ip, port, s, why)) { epr(L"ERROR: %ls\n", why.c_str()); return rc; }
+        std::string nc = lanRand(32), f; int rc = 72;
+        if (lanSendFrame(s, "SKLAN1 PAIR " + cid + " " + nc + " " + lanHexS(lanName())) && lanRecvFrame(s, f, 4096)) {
+            auto t = lanSplit(f, ' ');
+            if (t.size() >= 3 && t[1] == "ERR") { rc = 74; why = L"no pairing code is active on that PC - press \"Allow an office console\" there (or 'snapkit agent pair') and try within 10 minutes"; }
+            else if (t.size() >= 6 && t[1] == "PCHAL" && lanHex(t[2], 16) && lanHex(t[3], 32) && lanHex(t[4], 16)) {
+                std::string tr = cid + "|" + t[2] + "|" + nc + "|" + t[3] + "|" + t[4];
+                uint8_t kp[32], proof[32], wantA[32], K[32];
+                skc::pbkdf2(code.data(), code.size(), (const uint8_t*)tr.data(), tr.size(), LAN_PAIR_ITERS, kp, 32);
+                lanMac(kp, "SKLAN1-PAIR-C", tr, proof); lanMac(kp, "SKLAN1-PAIR-A", tr, wantA); lanMac(kp, "SKLAN1-KEY", tr, K);
+                std::string g;
+                if (lanSendFrame(s, "SKLAN1 PPROOF " + hexOf(proof, 32)) && lanRecvFrame(s, g, 4096)) {
+                    auto q = lanSplit(g, ' '); std::vector<uint8_t> pa;
+                    if (q.size() >= 3 && q[1] == "POK" && skc::hexDec(q[2], pa) && pa.size() == 32 && skc::ctEqual(pa.data(), wantA, 32)) {
+                        LanPeer p; p.id = t[2]; p.key = hexOf(K, 32); p.name = lanUnhexS(t[5]); p.ip = ip; p.port = port; name = p.name;
+                        lanPutPeer(c, p); rc = lanSave(lanConsolePath(), c) ? 0 : 1;
+                    } else if (q.size() >= 3 && q[2] == "badcode") { rc = 73; why = L"wrong pairing code (after 5 wrong tries the code is cancelled on that PC)"; }
+                    else why = L"that PC did not prove the code";
+                } else { rc = 71; why = L"connection closed"; }
+                SecureZeroMemory(kp, 32); SecureZeroMemory(K, 32);
+            } else why = L"not a SnapKit agent";
+        } else { rc = 71; why = L"connection closed"; }
+        closesocket(s);
+        if (rc) { epr(L"ERROR: %ls\n", why.c_str()); return rc; }
+        pr(L"Paired with %ls (%ls:%d). A shared key is stored encrypted on both PCs; everything between them is encrypted (AES-256-GCM).\n", name.c_str(), fromUtf8(ip).c_str(), port);
+        auditWrite(L"console", L"ok", L"paired with " + name + L" (" + fromUtf8(ip) + L")");
+        return 0;
+    }
+    if (sub == L"list") {
+        if (!g_opt.tsv) pr(peers.empty() ? L"No PCs paired yet ('snapkit console scan', then 'snapkit console pair').\n" : L"  #  Name                 Address\n");
+        for (size_t i = 0; i < peers.size(); ++i)
+            pr(g_opt.tsv ? L"%zu\t%ls\t%ls\t%d\t%ls\n" : L"%3zu  %-20ls %ls:%d\n", i + 1, peers[i].name.c_str(), fromUtf8(peers[i].ip).c_str(), peers[i].port, fromUtf8(peers[i].id).c_str());
+        return 0;
+    }
+    if (sub == L"status") {   // every paired PC (or one): live status over the encrypted channel
+        std::vector<size_t> which;
+        if (pos.size() >= 2) { int i = lanPick(peers, pos[1]); if (i < 0) { epr(L"ERROR: no paired PC %ls ('snapkit console list').\n", pos[1].c_str()); return 70; } which.push_back((size_t)i); }
+        else for (size_t i = 0; i < peers.size(); ++i) which.push_back(i);
+        if (!g_opt.tsv) pr(peers.empty() ? L"No PCs paired yet ('snapkit console scan', then 'snapkit console pair').\n" : L"");
+        int worst = 0;
+        for (size_t i : which) {
+            std::string body; int rc = lanCall(cid, peers[i], {"status"}, body, why);
+            auto m = lanKv(body);
+            std::wstring st = rc == 0 ? L"online" : rc == 71 ? L"offline" : rc == 70 ? L"unpaired" : L"refused";
+            if (rc) worst = rc;
+            auto g = [&](const char* k) { auto it = m.find(k); return it == m.end() ? std::wstring() : fromUtf8(it->second); };
+            if (g_opt.tsv) pr(L"%zu\t%ls\t%ls\t%d\t%ls\t%ls\t%ls\t%ls\t%ls\t%ls\t%ls\t%ls\t%ls\t%ls\t%ls\t%ls\t%ls\n", i + 1, peers[i].name.c_str(), fromUtf8(peers[i].ip).c_str(), peers[i].port, st.c_str(),
+                              g("snapshots").c_str(), g("last").c_str(), g("shield").c_str(), g("rescue").c_str(), g("watch").c_str(), g("health").c_str(), g("alerts").c_str(),
+                              g("lastalert").c_str(), g("password").c_str(), g("job").c_str(), g("ver").c_str(), g("os").c_str());
+            else {
+                pr(L"#%zu %ls (%ls:%d): %ls\n", i + 1, peers[i].name.c_str(), fromUtf8(peers[i].ip).c_str(), peers[i].port, rc == 0 ? L"ONLINE" : (st + L" - " + why).c_str());
+                if (rc == 0) pr(L"    %ls, SnapKit %ls\n    Snapshots: %ls, last: %ls\n    Shield: %ls  Boot-fail rescue: %ls  Install watcher: %ls  Restore password: %ls\n    Disk health: %ls  Alerts: %ls%ls\n    Job: %ls\n",
+                                g("os").c_str(), g("ver").c_str(), g("snapshots").c_str(), g("last").empty() ? L"none" : g("last").c_str(), g("shield").c_str(), g("rescue").c_str(), g("watch").c_str(),
+                                g("password").c_str(), g("health").c_str(), g("alerts").c_str(), g("lastalert").empty() ? L"" : (L" (last: " + g("lastalert") + L")").c_str(), g("job").c_str());
+            }
+        }
+        return which.size() == 1 ? worst : 0;
+    }
+    // ---- commands for one PC
+    if (sub == L"remove" || sub == L"snapshot" || sub == L"snapshots" || sub == L"restore" || sub == L"alerts" || sub == L"health" || sub == L"report") {
+        if (pos.size() < 2) { epr(L"usage: snapkit console %ls <pc> ...\n", sub.c_str()); return 1; }
+        int i = lanPick(peers, pos[1]); if (i < 0) { epr(L"ERROR: no paired PC %ls ('snapkit console list').\n", pos[1].c_str()); return 70; }
+        const LanPeer& p = peers[(size_t)i];
+        std::vector<std::string> req; std::string body; int rc;
+        if (sub == L"remove") {
+            rc = lanCall(cid, p, {"unpair"}, body, why);
+            c.v.erase("a." + p.id); lanSave(lanConsolePath(), c);
+            pr(L"%ls removed from this console%ls.\n", p.name.c_str(), rc == 0 ? L" (and that PC forgot this console)" : L" (that PC was not reachable: remove the console there with 'snapkit agent unpair')");
+            auditWrite(L"console", L"ok", L"removed " + p.name);
+            return 0;
+        }
+        if (sub == L"snapshot") { req = {"snapshot"}; for (size_t k = 2; k < pos.size(); ++k) req.push_back(toUtf8(pos[k])); if (!storeOpt.empty()) { req.push_back("--store"); req.push_back(toUtf8(storeOpt)); } }
+        else if (sub == L"snapshots") req = {"list"};
+        else if (sub == L"alerts") req = {"alerts", pos.size() > 2 ? toUtf8(pos[2]) : "50"};
+        else if (sub == L"health") req = {"health"};
+        else if (sub == L"report") { if (pos.size() < 3) { epr(L"usage: snapkit console report <pc> <file.pdf> [--lang en|ar]\n"); return 1; } req = {"report", lower(g_opt.lang) == L"ar" ? "ar" : "en"}; }
+        else {   // restore <pc> <#> [--target X:] - needs that PC's restore password
+            if (pos.size() < 3) { epr(L"usage: snapkit console restore <pc> <#> [--target X:] [--yes]   (that PC's restore password: --password, SK_PASSWORD or typed)\n"); return 1; }
+            std::wstring pw;
+            if (!getPassword(pw, L"Restore password of that PC: ")) { epr(L"ERROR: a remote restore needs that PC's restore password (--password, SK_PASSWORD, or typed).\n"); return 20; }
+            if (!yes) {
+                pr(L"Restore snapshot #%ls on %ls? Files on that drive go back to the snapshot. Type YES: ", pos[2].c_str(), p.name.c_str());
+                wchar_t ans[16] = {0}; if (!stdinIsConsole() || !fgetws(ans, 16, stdin) || _wcsnicmp(ans, L"YES", 3) != 0) { pr(L"Cancelled (use --yes in scripts).\n"); return 1; }
+            }
+            req = {"restore", toUtf8(pos[2]), lanHexS(pw)}; if (!target.empty()) req.push_back(toUtf8(target));
+            SecureZeroMemory(&pw[0], pw.size() * sizeof(wchar_t));
+        }
+        rc = lanCall(cid, p, req, body, why);
+        if (rc == 70 || rc == 71 || (rc == 72 && body.empty())) { epr(L"ERROR: %ls\n", why.c_str()); return rc; }
+        if (sub == L"report" && rc == 0) {
+            if (!writeBytes(pos[2], body.data(), body.size())) { epr(L"ERROR: cannot write %ls\n", pos[2].c_str()); return 9; }
+            pr(L"Health report of %ls saved: %ls (%zu bytes)\n", p.name.c_str(), pos[2].c_str(), body.size());
+            return 0;
+        }
+        std::wstring w = fromUtf8(body);
+        if (sub == L"snapshots" && !g_opt.tsv && rc == 0) {
+            pr(L"Snapshots on %ls:\n #  Date              Drive  Label\n", p.name.c_str());
+            for (auto& l : lanSplit(body, '\n')) { auto f = lanSplit(l, '\t'); if (f.size() >= 5) pr(L"%2ls  %ls  %-5ls  %ls\n", fromUtf8(f[0]).c_str(), fromUtf8(f[1]).c_str(), fromUtf8(f[2]).c_str(), fromUtf8(f[4]).c_str()); }
+        } else if ((sub == L"snapshot" || sub == L"restore") && rc == 0 && body == "started")
+            pr(L"%ls started on %ls. Follow it with 'snapkit console status %ls'.\n", sub == L"snapshot" ? L"Snapshot" : L"Restore", p.name.c_str(), pos[1].c_str());
+        else pr(rc ? L"%ls: %ls\n" : L"%ls%ls", rc ? p.name.c_str() : L"", w.c_str());
+        if (sub != L"snapshots" && sub != L"alerts" && sub != L"health") auditWrite(L"console", rc == 0 ? L"ok" : L"fail(" + std::to_wstring(rc) + L")", sub + L" on " + p.name + (sub == L"restore" ? L" #" + pos[2] : L""));
+        return rc;
+    }
+    epr(L"usage: snapkit console scan [--ports P,..] [--to IP] | pair <pc|address[:port]> <code> | list | status [pc] [--tsv]\n"
+        L"       | snapshot <pc> [C: ..] | snapshots <pc> | restore <pc> <#> [--target X:] [--yes] | alerts <pc> [N] | health <pc> | report <pc> <file.pdf> [--lang ar] | remove <pc>\n");
+    return 1;
+}
+static int lanFirewall(bool add, int tcpPort, int udpPort) {
+    wchar_t sys[MAX_PATH]; GetSystemDirectoryW(sys, MAX_PATH);
+    std::wstring netsh = L"\"" + std::wstring(sys) + L"\\netsh.exe\" advfirewall firewall ";
+    std::string o; runProcess(netsh + L"delete rule name=\"" + LAN_FW + L"\"", &o);
+    if (!add) return 0;
+    int rc = 0;
+    for (int udp = 0; udp < 2; ++udp) {
+        o.clear();
+        rc |= runProcess(netsh + L"add rule name=\"" + LAN_FW + L"\" dir=in action=allow protocol=" + (udp ? L"UDP" : L"TCP") + L" localport=" + std::to_wstring(udp ? udpPort : tcpPort) +
+                         L" remoteip=localsubnet profile=private,domain program=\"" + lanExe() + L"\" enable=yes description=\"SnapKit LAN console agent - Developed by Anis Ansari\"", &o);
+    }
+    return rc;
+}
+static int cmdAgent(const std::vector<std::wstring>& a) {
+    std::wstring sub = a.empty() ? L"status" : lower(a[0]);
+    int tcp = _wtoi(lanOpt(a, L"--port").c_str()), udp = _wtoi(lanOpt(a, L"--udp").c_str());
+    if (tcp <= 0) tcp = _wtoi(setting(L"lanport", std::to_wstring(LAN_TCP)).c_str());
+    if (udp <= 0) udp = _wtoi(setting(L"lanudp", std::to_wstring(LAN_UDP)).c_str());
+    wchar_t sys[MAX_PATH]; GetSystemDirectoryW(sys, MAX_PATH);
+    std::wstring schtasks = L"\"" + std::wstring(sys) + L"\\schtasks.exe\"";
+    auto pos = lanPos(a);
+    if (sub == L"run") return lanAgentRun(tcp, udp, pos.size() >= 2 ? _wtoi(pos[1].c_str()) : 0);
+    if (sub == L"pair") {
+        int mins = _wtoi(lanOpt(a, L"--minutes").c_str()); if (mins <= 0 || mins > 60) mins = 10;
+        uint8_t r[5]; skc::randomBytes(r, 5); std::string code = skc::base32Enc(r, 5);
+        ClCfg c; clLoadKv(lanAgentPath(), c); lanAgentId(c);
+        c.v["code"] = code; c.v["code_exp"] = std::to_string(nowFt() + (uint64_t)mins * 60 * 10000000ull); c.v.erase("code_tries");
+        if (!lanSave(lanAgentPath(), c)) { epr(L"ERROR: cannot save the pairing code.\n"); return 1; }
+        std::wstring shown = fromUtf8(code.substr(0, 4) + "-" + code.substr(4));
+        if (g_opt.tsv) pr(L"%ls\t%d\t%ls\n", shown.c_str(), mins, lanName().c_str());
+        else pr(L"Pairing code for this PC (%ls):\n\n    %ls\n\nType it on the office console PC within %d minutes (Office console -> Add PC). It works once.\nPAIR-CODE: %ls\n", lanName().c_str(), shown.c_str(), mins, shown.c_str());
+        auditWrite(L"console", L"ok", L"pairing code made on this PC");
+        return 0;
+    }
+    if (sub == L"unpair") {
+        ClCfg c; clLoadKv(lanAgentPath(), c);
+        std::wstring who = pos.size() >= 2 ? pos[1] : L"all"; int n = 0;
+        for (auto it = c.v.begin(); it != c.v.end();) {
+            if (it->first.compare(0, 2, "c.") == 0) { auto f = lanSplit(it->second, '|'); std::wstring nm = f.size() > 1 ? lanUnhexS(f[1]) : L"";
+                if (_wcsicmp(who.c_str(), L"all") == 0 || _wcsicmp(who.c_str(), nm.c_str()) == 0) { it = c.v.erase(it); ++n; continue; } }
+            ++it;
+        }
+        c.v.erase("code"); c.v.erase("code_exp"); lanSave(lanAgentPath(), c);
+        pr(L"%d office console(s) removed from this PC.\n", n);
+        auditWrite(L"console", L"ok", L"agent unpair " + who);
+        return n || _wcsicmp(who.c_str(), L"all") == 0 ? 0 : 70;
+    }
+    if (sub == L"firewall") { bool add = pos.size() < 2 || lower(pos[1]) != L"remove"; int rc = lanFirewall(add, tcp, udp); pr(add ? L"Firewall: SnapKit LAN agent allowed on Private + Domain networks (local subnet only).\n" : L"Firewall rules removed.\n"); return rc ? 4 : 0; }
+    if (sub == L"on") {
+        std::wstring args = L"agent run --quiet" + (tcp != LAN_TCP ? L" --port " + std::to_wstring(tcp) : L"") + (udp != LAN_UDP ? L" --udp " + std::to_wstring(udp) : L"");
+        if (int rc = createTask(LAN_TASK, L"<BootTrigger><Enabled>true</Enabled></BootTrigger>", args, true)) return rc;
+        int fw = lanFirewall(true, tcp, udp);
+        std::string out; runProcess(schtasks + L" /run /tn \"" + std::wstring(LAN_TASK) + L"\"", &out);
+        saveSetting(L"lanagent", L"on");
+        pr(L"LAN agent ON (starts with Windows, low priority). Firewall: Private + Domain networks only%ls.\n", fw ? L" (FAILED to add the rule)" : L"");
+        return fw ? 4 : 0;
+    }
+    if (sub == L"off") {
+        std::string out; runProcess(schtasks + L" /end /tn \"" + std::wstring(LAN_TASK) + L"\"", &out); runProcess(schtasks + L" /delete /f /tn \"" + std::wstring(LAN_TASK) + L"\"", &out);
+        lanFirewall(false, tcp, udp); saveSetting(L"lanagent", L"off");
+        pr(L"LAN agent OFF (task + firewall rules removed). Pairings are kept.\n");
+        return 0;
+    }
+    if (sub == L"status") {
+        ClCfg c; clLoadKv(lanAgentPath(), c);
+        std::vector<std::wstring> cons;
+        for (auto& kv : c.v) if (kv.first.compare(0, 2, "c.") == 0) { auto f = lanSplit(kv.second, '|'); cons.push_back(f.size() > 1 ? lanUnhexS(f[1]) : L"?"); }
+        bool code = !c.get("code").empty() && nowFt() < _strtoui64(c.get("code_exp").c_str(), nullptr, 10);
+        std::wstring on = setting(L"lanagent", L"off");
+        if (g_opt.tsv) { std::wstring l; for (auto& x : cons) l += (l.empty() ? L"" : L",") + x; pr(L"%ls\t%zu\t%ls\t%ls\t%d\t%d\t%ls\n", on.c_str(), cons.size(), l.c_str(), code ? L"code" : L"nocode", tcp, udp, lanName().c_str()); }
+        else {
+            pr(L"LAN agent: %ls   (this PC: %ls, TCP %d, UDP %d)\nPaired office consoles: %zu\n", on == L"on" ? L"ON" : L"off", lanName().c_str(), tcp, udp, cons.size());
+            for (auto& x : cons) pr(L"  - %ls\n", x.c_str());
+            if (code) pr(L"A pairing code is active.\n");
+        }
+        return on == L"on" ? 0 : 1;
+    }
+    epr(L"usage: snapkit agent on | off | status [--tsv] | pair [--minutes N] | unpair [console|all] | firewall [remove] | run [--port P] [--udp U] [seconds]\n");
+    return 1;
+}
+#else
+static int cmdConsole(const std::vector<std::wstring>&, const std::wstring&, const std::wstring&, bool) { return 1; }
+static int cmdAgent(const std::vector<std::wstring>&) { return 1; }
+#endif
 // built-in crypto self test (CI): SHA-256, PBKDF2 (CNG vs own), AES-GCM (NIST vectors + tamper), ECDSA, base32
 static int cmdSelftest() {
     int fails = 0;
@@ -7612,6 +8293,9 @@ L"                  | --list-apps [--tsv] | --winget [--dryrun] [--yes]   (user 
 L"  snapkit report <file.pdf> [--lang en|ar]   (one-page health report: disks, snapshots, restores, audit, protection)\n"
 L"  snapkit cloud connect [--client-id ID] [--device] | status | password | upload <#|latest> [--max-wait s] | list | download <#> [--store X:]\n"
 L"                  | prune [--keep N] [--dry-run] | delete <#> | keep N | auto on|off | metered allow|pause | disconnect   (encrypted copy to YOUR Google Drive)\n"
+L"  snapkit console scan | pair <pc> <code> | list | status [pc] [--tsv] | snapshot <pc> [C:] | snapshots <pc> | restore <pc> <#> [--target X:]\n"
+L"                  | alerts <pc> | health <pc> | report <pc> <file.pdf> | remove <pc>   (office console: every SnapKit PC on the LAN, encrypted)\n"
+L"  snapkit agent on | off | status | pair | unpair [console|all] | run   (this PC in the office console: pairing code, UDP 47610 + TCP 47611)\n"
 L"  snapkit telegram set --chat <id> [--pin P] (token: SK_TG_TOKEN) | test | on | off | status | clear   (alerts + /status /snapshot)\n"
 L"  snapkit shield on|off|status|threshold N|pause on|off|drives ..|protect-store|resume [pid]   (ransomware shield)\n"
 L"  snapkit watch on|off|status|gap <min>|drives <C: D:|auto>|store <store|default>   (pre-install / Windows Update snapshot)\n"
@@ -7771,6 +8455,8 @@ static int dispatch(const std::wstring& cmd, std::vector<std::wstring>& poss, co
     if (SKF_TELEGRAM && cmd == L"telegram") return cmdTelegram(poss);
     if (SKF_REPORT && cmd == L"report") return cmdReport(poss);
     if (SKF_CLOUD && cmd == L"cloud") return cmdCloud(poss, store, keep, yes);
+    if (SKF_LAN && cmd == L"console") return cmdConsole(poss, store, target, yes);
+    if (SKF_LAN && cmd == L"agent") return cmdAgent(poss);
     if (SKF_CLONE && cmd == L"clone") { if (poss.size() < 2) { usage(); return 1; } return cmdClone(_wtoi(pos.c_str()), _wtoi(arg(1).c_str()), yes); }
     if (SKF_DATASHIFT && cmd == L"datashift") { if (pos.empty()) { usage(); return 1; } return cmdDatashift(pos, store, yes); }
     if (SKF_HWFIX && cmd == L"hwfix") { if (pos.empty()) { usage(); return 1; } return cmdHwfix(pos, yes); }

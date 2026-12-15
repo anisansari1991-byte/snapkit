@@ -69,6 +69,11 @@ enum Str {
     S_CL_STEP2, S_CL_KEEPN, S_CL_AUTO_CHK, S_CL_METERED_CHK, S_CL_SAVE, S_CL_COPIES, S_CL_COL_PC, S_CL_COL_HERE, S_CL_YES, S_CL_NO, S_CL_INC,
     S_CL_DOWNLOAD, S_CL_DL_DONE, S_CL_DEL_CONFIRM, S_CL_SELECT, S_CL_ST_ON, S_CL_ST_OFF, S_CL_ST_PW_CLOUD, S_CL_ST_PW_RESTORE, S_CL_ST_PW_NONE, S_CL_NEED_ID,
     S_CL_REFRESH_LIST,
+    S_CONSOLE, S_LC_TITLE, S_LC_INFO, S_LC_COL_ADDR, S_LC_COL_STATE, S_LC_COL_LAST, S_LC_COL_PROT, S_LC_COL_ALERTS, S_LC_COL_JOB,
+    S_LC_ONLINE, S_LC_OFFLINE, S_LC_UNPAIRED, S_LC_REFUSED, S_LC_PROT_ON, S_LC_PROT_OFF, S_LC_FIND, S_LC_ADD, S_LC_SNAP, S_LC_VIEW, S_LC_RESTORE,
+    S_LC_ALERTS, S_LC_REPORT, S_LC_REMOVE, S_LC_ALLOW, S_LC_ADD_WHERE, S_LC_ADD_CODE, S_LC_ADD_HELP, S_LC_FOUND, S_LC_PAIRED_COL, S_LC_PAIR_SEL,
+    S_LC_NONE_FOUND, S_LC_SELECT, S_LC_SNAP_CONFIRM, S_LC_STARTED, S_LC_SNAPS_TITLE, S_LC_RESTORE_SEL, S_LC_RESTORE_CONFIRM, S_LC_RESTORE_PW,
+    S_LC_PICK_SNAP, S_LC_REMOVE_CONFIRM, S_LC_ALLOW_ON, S_LC_CODE, S_LC_YES, S_LC_NEW,
     S_COUNT
 };
 struct StrRow { Str id; const wchar_t* en; const wchar_t* ar; };
@@ -338,6 +343,55 @@ static const StrRow STRINGS[] = {
     {S_CL_ST_PW_NONE, L"Set a cloud password (step 2) - without it the copies open only on this PC.", L"عيّن كلمة مرور السحابة (الخطوة 2) - بدونها تُفتح النسخ على هذا الجهاز فقط."},
     {S_CL_NEED_ID, L"Enter the Client ID and Client secret first (press \"How do I get this key?\").", L"أدخل Client ID و Client secret أولاً (اضغط \"كيف أحصل على هذا المفتاح؟\")."},
     {S_CL_REFRESH_LIST, L"Refresh list", L"تحديث القائمة"},
+    {S_CONSOLE, L"Office PCs...", L"أجهزة المكتب..."},
+    {S_LC_TITLE, L"Office console - all SnapKit PCs", L"وحدة تحكم المكتب - كل أجهزة SnapKit"},
+    {S_LC_INFO, L"See and manage every SnapKit PC in this office from here. It works only inside your office network; nothing goes to the internet, and everything between the PCs is encrypted.",
+     L"شاهد وأدر كل أجهزة SnapKit في هذا المكتب من هنا. يعمل فقط داخل شبكة مكتبك؛ لا شيء يذهب إلى الإنترنت، وكل ما بين الأجهزة مشفّر."},
+    {S_LC_COL_ADDR, L"Address", L"العنوان"},
+    {S_LC_COL_STATE, L"Status", L"الحالة"},
+    {S_LC_COL_LAST, L"Last snapshot", L"آخر لقطة"},
+    {S_LC_COL_PROT, L"Protection", L"الحماية"},
+    {S_LC_COL_ALERTS, L"Alerts", L"التنبيهات"},
+    {S_LC_COL_JOB, L"Working on", L"قيد التنفيذ"},
+    {S_LC_ONLINE, L"Online", L"متصل"},
+    {S_LC_OFFLINE, L"Offline", L"غير متصل"},
+    {S_LC_UNPAIRED, L"Add it again", L"أضفه مرة أخرى"},
+    {S_LC_REFUSED, L"Refused - add it again", L"مرفوض - أضفه مرة أخرى"},
+    {S_LC_PROT_ON, L"Shield on", L"الدرع مفعّل"},
+    {S_LC_PROT_OFF, L"Shield off", L"الدرع متوقف"},
+    {S_LC_FIND, L"Find PCs", L"البحث عن الأجهزة"},
+    {S_LC_ADD, L"Add PC (code)", L"إضافة جهاز (رمز)"},
+    {S_LC_SNAP, L"Take snapshot now", L"التقاط لقطة الآن"},
+    {S_LC_VIEW, L"View snapshots", L"عرض اللقطات"},
+    {S_LC_RESTORE, L"Restore...", L"استعادة..."},
+    {S_LC_ALERTS, L"Alerts and health", L"التنبيهات والصحة"},
+    {S_LC_REPORT, L"Health report (PDF)", L"تقرير الصحة (PDF)"},
+    {S_LC_REMOVE, L"Remove PC", L"إزالة الجهاز"},
+    {S_LC_ALLOW, L"This PC: allow a console", L"هذا الجهاز: السماح لوحدة تحكم"},
+    {S_LC_ADD_WHERE, L"PC name or address (see Find PCs):", L"اسم الجهاز أو عنوانه (انظر البحث عن الأجهزة):"},
+    {S_LC_ADD_CODE, L"Pairing code shown on that PC (like ABCD-EFGH):", L"رمز الإقران الظاهر على ذلك الجهاز (مثل ABCD-EFGH):"},
+    {S_LC_ADD_HELP, L"On the other PC open SnapKit > Office PCs > This PC: allow a console. It shows a code for 10 minutes. Type that code here.",
+     L"على الجهاز الآخر افتح SnapKit > أجهزة المكتب > هذا الجهاز: السماح لوحدة تحكم. سيظهر رمز لمدة 10 دقائق. اكتب ذلك الرمز هنا."},
+    {S_LC_FOUND, L"SnapKit PCs found in this office", L"أجهزة SnapKit الموجودة في هذا المكتب"},
+    {S_LC_PAIRED_COL, L"Added", L"مُضاف"},
+    {S_LC_PAIR_SEL, L"Add selected PC...", L"إضافة الجهاز المحدد..."},
+    {S_LC_NONE_FOUND, L"No SnapKit PC answered. On the other PCs SnapKit must be installed and allowed (Office PCs > This PC: allow a console).", L"لم يرد أي جهاز SnapKit. يجب تثبيت SnapKit على الأجهزة الأخرى والسماح لها (أجهزة المكتب > هذا الجهاز: السماح لوحدة تحكم)."},
+    {S_LC_SELECT, L"Select a PC in the list first.", L"اختر جهازاً من القائمة أولاً."},
+    {S_LC_SNAP_CONFIRM, L"Take a snapshot on %ls now? It runs in the background at low priority.", L"هل تريد التقاط لقطة على %ls الآن؟ تعمل في الخلفية بأولوية منخفضة."},
+    {S_LC_STARTED, L"Started on %ls. Press Refresh to follow it.", L"بدأ على %ls. اضغط تحديث للمتابعة."},
+    {S_LC_SNAPS_TITLE, L"Snapshots on %ls", L"اللقطات على %ls"},
+    {S_LC_RESTORE_SEL, L"Restore selected...", L"استعادة المحدد..."},
+    {S_LC_RESTORE_CONFIRM, L"Restore snapshot #%ls on %ls?\n\nAll files on that drive go back to the time of the snapshot. Newer files on that drive are lost. Make sure nobody is working on that PC.",
+     L"هل تريد استعادة اللقطة رقم %ls على %ls؟\n\nستعود كل الملفات على ذلك القرص إلى وقت اللقطة. ستُفقد الملفات الأحدث على ذلك القرص. تأكد من أن لا أحد يعمل على ذلك الجهاز."},
+    {S_LC_RESTORE_PW, L"Restore password of %ls:", L"كلمة مرور الاستعادة لـ %ls:"},
+    {S_LC_PICK_SNAP, L"Select a snapshot first.", L"اختر لقطة أولاً."},
+    {S_LC_REMOVE_CONFIRM, L"Remove %ls from this console? That PC also forgets this console.", L"هل تريد إزالة %ls من وحدة التحكم هذه؟ سينسى ذلك الجهاز وحدة التحكم أيضاً."},
+    {S_LC_ALLOW_ON, L"The office agent is off on this PC. Turn it on now? It starts with Windows, uses very little power and answers only inside the office network.",
+     L"وكيل المكتب متوقف على هذا الجهاز. هل تريد تشغيله الآن؟ يبدأ مع ويندوز، ويستهلك القليل جداً، ويرد فقط داخل شبكة المكتب."},
+    {S_LC_CODE, L"Pairing code for this PC:\n\n        %ls\n\nOn the office console PC press Add PC and type this code within 10 minutes. It works only once.",
+     L"رمز الإقران لهذا الجهاز:\n\n        %ls\n\nعلى جهاز وحدة التحكم اضغط إضافة جهاز واكتب هذا الرمز خلال 10 دقائق. يعمل مرة واحدة فقط."},
+    {S_LC_YES, L"Yes", L"نعم"},
+    {S_LC_NEW, L"No", L"لا"},
 };
 static int g_lang = 0;                       // 0 English, 1 Arabic
 static const wchar_t* T(Str id) {
@@ -450,7 +504,7 @@ static std::vector<std::wstring> splitTab(const std::wstring& s) {
 
 // ---------------------------------------------------------------- main window state
 enum { ID_LIST = 100, ID_LOG, ID_STATUS, ID_BTN0 = 200 };
-static const Str BUTTONS[] = { S_REFRESH, S_CREATE, S_VERIFY, S_RESTORE, S_BROWSE, S_DELETE, S_LABEL, S_LOCK, S_PASSWORD, S_STORES, S_SETTINGS, S_HEALTH, S_DIFF, S_AUDIT, S_PROTECT, S_DATASHIFT, S_ABOUT, S_LANG };
+static const Str BUTTONS[] = { S_REFRESH, S_CREATE, S_VERIFY, S_RESTORE, S_BROWSE, S_DELETE, S_LABEL, S_LOCK, S_PASSWORD, S_STORES, S_SETTINGS, S_HEALTH, S_DIFF, S_AUDIT, S_PROTECT, S_DATASHIFT, S_CONSOLE, S_ABOUT, S_LANG };
 static const int NBUTTONS = sizeof(BUTTONS) / sizeof(BUTTONS[0]);
 static HWND g_main, g_list, g_log, g_status, g_btn[NBUTTONS];
 static HFONT g_font, g_mono;
@@ -1499,6 +1553,145 @@ static void actDatashift() {
     };
     runModal(g_main, ui.d, st);
 }
+// ---- 0.6 F6: Office console (engine: console ... / agent ...) - every SnapKit PC on the office LAN
+struct LcPc { std::wstring name, addr, state; };
+// rows from 'console status --tsv': # name ip port state snapshots last shield rescue watch health alerts lastalert password job ver os
+static std::vector<std::vector<std::wstring>> consoleRows(const std::wstring& tsv, std::vector<LcPc>* pcs = nullptr) {
+    std::vector<std::vector<std::wstring>> rows; if (pcs) pcs->clear();
+    for (auto& l : splitLines(tsv)) {
+        auto f = splitTab(l); if (f.size() < 15 || f[0].empty() || !iswdigit(f[0][0])) continue;
+        std::wstring st = f[4] == L"online" ? T(S_LC_ONLINE) : f[4] == L"offline" ? T(S_LC_OFFLINE) : f[4] == L"unpaired" ? T(S_LC_UNPAIRED) : T(S_LC_REFUSED);
+        bool on = f[4] == L"online";
+        rows.push_back({f[1], f[2], st, on ? f[6] : L"", on ? f[5] : L"", on ? std::wstring(T(f[7] == L"on" ? S_LC_PROT_ON : S_LC_PROT_OFF)) : L"", on ? healthText(f[10]) : L"", on ? f[11] : L"", on ? f[14] : L""});
+        if (pcs) pcs->push_back({f[1], f[2] + L":" + f[3], f[4]});
+    }
+    return rows;
+}
+static std::wstring consoleArgs(const std::wstring& what, const std::wstring& pc, const std::wstring& extra = L"") { return L"console " + what + L" " + quoteArg(pc) + (extra.empty() ? L"" : L" " + extra); }
+struct LcUi { HWND d = nullptr, list = nullptr, credit = nullptr; std::vector<LcPc> pcs; };
+static HWND buildConsoleDialog(DlgState& st, LcUi& ui) {
+    int W = 1000, H = 560;
+    ui.d = newDialog(g_main, T(S_LC_TITLE), W, H, &st);
+    addCtl(ui.d, L"STATIC", T(S_LC_INFO), 0, 12, 10, W - 24, 36, -1);
+    ui.list = addList(ui.d, 12, 50, W - 24, H - 190, {{S_CL_COL_PC, 140}, {S_LC_COL_ADDR, 110}, {S_LC_COL_STATE, 90}, {S_LC_COL_LAST, 190}, {S_COL_SNAPS, 75}, {S_LC_COL_PROT, 95}, {S_COL_HEALTH, 110}, {S_LC_COL_ALERTS, 60}, {S_LC_COL_JOB, 100}});
+    const std::pair<int, Str> row1[] = { {400, S_LC_FIND}, {401, S_LC_ADD}, {402, S_REFRESH}, {409, S_LC_ALLOW} };
+    const std::pair<int, Str> row2[] = { {403, S_LC_SNAP}, {404, S_LC_VIEW}, {405, S_LC_RESTORE}, {406, S_LC_ALERTS}, {407, S_LC_REPORT}, {408, S_LC_REMOVE}, {IDCANCEL, S_CLOSE} };
+    int x = 12, bw = (W - 24 - 3 * 8) / 4;
+    for (auto& b : row1) { addCtl(ui.d, L"BUTTON", T(b.second), WS_TABSTOP, x, H - 132, bw, 32, b.first); x += bw + 8; }
+    x = 12; bw = (W - 24 - 6 * 8) / 7;
+    for (auto& b : row2) { addCtl(ui.d, L"BUTTON", T(b.second), WS_TABSTOP, x, H - 92, bw, 32, b.first); x += bw + 8; }
+    ui.credit = addCtl(ui.d, L"STATIC", T(S_FOOTER), 0, 12, H - 48, W - 24, 20, -1);
+    return ui.d;
+}
+static void loadConsole(LcUi& ui) {
+    std::wstring o; HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
+    runEngine(L"console status --tsv", o); SetCursor(old);
+    listSet(ui.list, consoleRows(o, &ui.pcs));
+}
+// small list window: rows + one action button (id 300); returns the selected row or -1
+static int pickDialog(HWND owner, const std::wstring& title, const std::vector<std::pair<Str, int>>& cols, const std::vector<std::vector<std::wstring>>& rows, Str action) {
+    DlgState st; int W = 760, H = 420, picked = -1;
+    HWND d = newDialog(owner, title, W, H, &st);
+    HWND l = addList(d, 12, 12, W - 24, H - 70, cols); listSet(l, rows);
+    addCtl(d, L"BUTTON", T(action), WS_TABSTOP | BS_DEFPUSHBUTTON, W - 392, H - 46, 250, 32, 300);
+    addCtl(d, L"BUTTON", T(S_CLOSE), WS_TABSTOP, W - 134, H - 46, 122, 32, IDCANCEL);
+    st.onCommand = [&](HWND h, int id) {
+        if (id == 300 || id == 299) { picked = ListView_GetNextItem(l, -1, LVNI_SELECTED); if (picked < 0) { msg(h, T(S_LC_PICK_SNAP), MB_ICONINFORMATION); return false; } return true; }
+        return id == IDCANCEL;
+    };
+    int r = runModal(owner, d, st);
+    return r == IDCANCEL ? -1 : picked;
+}
+static bool consolePair(HWND h, const std::wstring& where) {
+    std::vector<std::wstring> v;
+    if (formDialog(h, T(S_LC_ADD), T(S_LC_ADD_HELP), {{T(S_LC_ADD_WHERE), false, where}, {T(S_LC_ADD_CODE), false, L""}}, v) != IDOK || v.size() < 2 || v[0].empty() || v[1].empty()) return false;
+    std::wstring o; HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
+    int rc = runEngine(L"console pair " + quoteArg(v[0]) + L" " + quoteArg(v[1]), o); SetCursor(old);
+    appendLog(o);
+    msg(h, rc ? F(S_FAILED, rc) + L"\n" + o : std::wstring(T(S_DONE)) + L"\n" + o, rc ? MB_ICONERROR : MB_ICONINFORMATION);
+    return rc == 0;
+}
+static void actConsole() {
+    DlgState st; LcUi ui;
+    buildConsoleDialog(st, ui);
+    loadConsole(ui);
+    st.onCommand = [&](HWND h, int id) {
+        if (id == IDCANCEL) return true;
+        if (id < 400 || id > 409) return false;
+        std::wstring o; int rc = 0;
+        if (id == 402) { loadConsole(ui); return false; }
+        if (id == 400) {
+            HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT)); runEngine(L"console scan --tsv", o); SetCursor(old);
+            std::vector<std::vector<std::wstring>> rows; std::vector<std::wstring> addr;
+            for (auto& l : splitLines(o)) { auto f = splitTab(l); if (f.size() >= 6 && !f[0].empty() && iswdigit(f[0][0])) { rows.push_back({f[1], f[2] + L":" + f[3], f[4] == L"paired" ? T(S_LC_YES) : T(S_LC_NEW)}); addr.push_back(f[2] + L":" + f[3]); } }
+            if (rows.empty()) { msg(h, T(S_LC_NONE_FOUND), MB_ICONINFORMATION); return false; }
+            int i = pickDialog(h, T(S_LC_FOUND), {{S_CL_COL_PC, 260}, {S_LC_COL_ADDR, 220}, {S_LC_PAIRED_COL, 120}}, rows, S_LC_PAIR_SEL);
+            if (i >= 0 && consolePair(h, addr[(size_t)i])) loadConsole(ui);
+            return false;
+        }
+        if (id == 401) { if (consolePair(h, L"")) loadConsole(ui); return false; }
+        if (id == 409) {   // this PC: make a pairing code (turn the agent on first when it is off)
+            std::wstring s2; if (runEngine(L"agent status --tsv", s2) != 0) {
+                if (msg(h, T(S_LC_ALLOW_ON), MB_YESNO | MB_ICONQUESTION) != IDYES) return false;
+                rc = runEngine(L"agent on", o); if (rc) { msg(h, F(S_FAILED, rc) + L"\n" + o, MB_ICONERROR); return false; }
+            }
+            rc = runEngine(L"agent pair --tsv", o);
+            auto f = splitTab(splitLines(o).empty() ? L"" : splitLines(o)[0]);
+            if (rc || f.empty() || f[0].size() < 8) { msg(h, F(S_FAILED, rc) + L"\n" + o, MB_ICONERROR); return false; }
+            msg(h, F(S_LC_CODE, f[0].c_str()), MB_ICONINFORMATION);
+            return false;
+        }
+        int sel = ListView_GetNextItem(ui.list, -1, LVNI_SELECTED);
+        if (sel < 0 || sel >= (int)ui.pcs.size()) { msg(h, T(S_LC_SELECT), MB_ICONINFORMATION); return false; }
+        const LcPc pc = ui.pcs[(size_t)sel];
+        HCURSOR old;
+        if (id == 403) {
+            if (msg(h, F(S_LC_SNAP_CONFIRM, pc.name.c_str()), MB_YESNO | MB_ICONQUESTION) != IDYES) return false;
+            old = SetCursor(LoadCursor(nullptr, IDC_WAIT)); rc = runEngine(consoleArgs(L"snapshot", pc.addr), o); SetCursor(old);
+            appendLog(o);
+            msg(h, rc ? F(S_FAILED, rc) + L"\n" + o : F(S_LC_STARTED, pc.name.c_str()), rc ? MB_ICONERROR : MB_ICONINFORMATION);
+            loadConsole(ui); return false;
+        }
+        if (id == 404 || id == 405) {   // snapshots of that PC -> pick one -> restore (confirm + that PC's restore password)
+            old = SetCursor(LoadCursor(nullptr, IDC_WAIT)); rc = runEngine(consoleArgs(L"snapshots", pc.addr, L"--tsv"), o); SetCursor(old);
+            if (rc) { msg(h, F(S_FAILED, rc) + L"\n" + o, MB_ICONERROR); return false; }
+            std::vector<std::vector<std::wstring>> rows;
+            for (auto& l : splitLines(o)) { auto f = splitTab(l); if (f.size() >= 5 && !f[0].empty() && iswdigit(f[0][0])) rows.push_back({f[0], f[1], f[2], sizeText(_wcstoui64(f[3].c_str(), nullptr, 10)), f[4]}); }
+            int i = pickDialog(h, F(S_LC_SNAPS_TITLE, pc.name.c_str()), {{S_COL_NUM, 50}, {S_COL_DATE, 150}, {S_COL_DRIVE, 60}, {S_COL_SIZE, 100}, {S_COL_LABEL, 300}}, rows, S_LC_RESTORE_SEL);
+            if (i < 0) return false;
+            std::wstring num = rows[(size_t)i][0];
+            if (msg(h, F(S_LC_RESTORE_CONFIRM, num.c_str(), pc.name.c_str()), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return false;
+            std::vector<std::wstring> v;
+            if (formDialog(h, T(S_LC_RESTORE), L"", {{F(S_LC_RESTORE_PW, pc.name.c_str()), true, L""}}, v) != IDOK || v.empty() || v[0].empty()) return false;
+            old = SetCursor(LoadCursor(nullptr, IDC_WAIT)); rc = runEngine(consoleArgs(L"restore", pc.addr, quoteArg(num) + L" --yes"), o, {{L"SK_PASSWORD", hexPw(v[0])}}); SetCursor(old);
+            SecureZeroMemory(&v[0][0], v[0].size() * sizeof(wchar_t));
+            appendLog(o);
+            msg(h, rc ? F(S_FAILED, rc) + L"\n" + o : (o.find(L"started on") != std::wstring::npos ? F(S_LC_STARTED, pc.name.c_str()) : o), rc ? MB_ICONERROR : MB_ICONINFORMATION);
+            loadConsole(ui); return false;
+        }
+        if (id == 406) {
+            std::wstring a2, h2; old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
+            int r1 = runEngine(consoleArgs(L"alerts", pc.addr, L"30"), a2); runEngine(consoleArgs(L"health", pc.addr), h2); SetCursor(old);
+            textDialog(h, std::wstring(T(S_LC_ALERTS)) + L" - " + pc.name, r1 ? F(S_FAILED, r1) + L"\n" + a2 : std::wstring(T(S_LC_COL_ALERTS)) + L":\n" + a2 + L"\n" + T(S_COL_HEALTH) + L":\n" + h2);
+            return false;
+        }
+        if (id == 407) {
+            wchar_t docs[MAX_PATH] = {0}; SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr, 0, docs);
+            std::vector<std::wstring> v;
+            if (formDialog(h, T(S_LC_REPORT), L"", {{T(S_REPORT_SAVE), false, std::wstring(docs) + L"\\snapkit-report-" + pc.name + (g_lang ? L"-ar.pdf" : L".pdf")}}, v) != IDOK || v.empty() || v[0].empty()) return false;
+            old = SetCursor(LoadCursor(nullptr, IDC_WAIT)); rc = runEngine(consoleArgs(L"report", pc.addr, quoteArg(v[0]) + (g_lang ? L" --lang ar" : L" --lang en")), o); SetCursor(old);
+            if (rc == 0) ShellExecuteW(h, L"open", v[0].c_str(), nullptr, nullptr, SW_SHOWNORMAL); else msg(h, F(S_FAILED, rc) + L"\n" + o, MB_ICONERROR);
+            return false;
+        }
+        if (id == 408) {
+            if (msg(h, F(S_LC_REMOVE_CONFIRM, pc.name.c_str()), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return false;
+            rc = runEngine(consoleArgs(L"remove", pc.addr), o); appendLog(o);
+            loadConsole(ui); return false;
+        }
+        return false;
+    };
+    runModal(g_main, ui.d, st);
+}
 static void actAbout() { msg(g_main, T(S_ABOUT_TEXT), MB_ICONINFORMATION); }
 
 // browse files inside a snapshot + extract
@@ -1585,6 +1778,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             case S_AUDIT: actAudit(); break;
             case S_PROTECT: actProtect(); break;
             case S_DATASHIFT: actDatashift(); break;
+            case S_CONSOLE: actConsole(); break;
             case S_ABOUT: actAbout(); break;
             case S_LANG: setLanguage(g_lang ? 0 : 1); break;
             default: break;
@@ -1812,6 +2006,43 @@ static int selftest(const std::wstring& logPath) {
             DlgState st; CloudUi ui; HWND d = buildCloudDialog(st, ui); loadCloud(ui, st, true);
             wchar_t b[160]; swprintf(b, 160, L"0.6 F5 GUI: screen loads status + %ls copy(ies) from the engine", want);
             check(b, ui.cs.connected && ListView_GetItemCount(ui.list) == _wtoi(want) && (int)ui.ids.size() == _wtoi(want) && text(ui.status).find(T(S_CL_ST_ON)) != std::wstring::npos);
+            DestroyWindow(d);
+        }
+    }
+    for (int lang = 0; lang < 2; ++lang) {   // 0.6 F6: Office console
+        setLanguage(lang);
+        const wchar_t* L_ = lang ? L"Arabic" : L"English";
+        auto isRtl = [](HWND h) { return (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_LAYOUTRTL) != 0; };
+        HWND cb = btnOf(S_CONSOLE);
+        DlgState st; LcUi ui; HWND d = buildConsoleDialog(st, ui);
+        bool ok = cb && text(cb) == T(S_CONSOLE) && isRtl(cb) == (lang == 1) && d && text(d) == T(S_LC_TITLE) && isRtl(d) == (lang == 1) && colCount(ui.list) == 9 && isRtl(ui.list) == (lang == 1);
+        for (int b = 400; b <= 409; ++b) ok = ok && GetDlgItem(d, b) != nullptr;
+        ok = ok && text(GetDlgItem(d, 403)) == T(S_LC_SNAP) && text(GetDlgItem(d, 405)) == T(S_LC_RESTORE) && text(GetDlgItem(d, 409)) == T(S_LC_ALLOW) &&
+             text(ui.credit).find(CREDIT) != std::wstring::npos && text(ui.credit).find(EMAIL) != std::wstring::npos;
+        check((std::wstring(L"0.6 F6 GUI: Office PCs button + console screen (PC list, find, add by code, snapshot now, view snapshots, restore, alerts/health, report, remove, allow) - ") + L_).c_str(), ok);
+        listSet(ui.list, consoleRows(L"1\tOFFICE-PC1\t10.0.0.5\t47611\tonline\t3\t2026-12-15 10:00  C:  Daily\ton\toff\toff\tWARNING\t2\tdisk hot\tset\tidle\t0.6\tWindows 10 Pro 64-bit\n"
+                                     L"2\tOFFICE-PC2\t10.0.0.6\t47611\toffline\t\t\t\t\t\t\t\t\t\t\t\t\n", &ui.pcs));
+        check((std::wstring(L"0.6 F6 GUI: PC rows (online with last snapshot, shield, disk health, alerts; offline PC kept) - ") + L_).c_str(),
+              ListView_GetItemCount(ui.list) == 2 && ui.pcs.size() == 2 && ui.pcs[0].addr == L"10.0.0.5:47611" && ui.pcs[1].state == L"offline");
+        DestroyWindow(d);
+    }
+    {
+        auto r = consoleRows(L"1\tPC1\t10.0.0.5\t47611\tonline\t3\t2026-12-15 10:00  C:  Daily\ton\toff\toff\tFAILING\t2\tx\tset\tidle\t0.6\tWin\n2\tPC2\t10.0.0.6\t47621\tunpaired\t\t\t\t\t\t\t\t\t\t\t\t\nnoise\n");
+        check(L"0.6 F6 GUI: console rows text (Online, Shield on, disk FAILING, Add it again)",
+              r.size() == 2 && r[0][2] == T(S_LC_ONLINE) && r[0][4] == L"3" && r[0][5] == T(S_LC_PROT_ON) && r[0][6] == T(S_H_FAIL) && r[0][7] == L"2" && r[1][2] == T(S_LC_UNPAIRED) && r[1][4].empty());
+        check(L"0.6 F6 GUI: console command lines (PC by address, restore password only by environment)",
+              consoleArgs(L"snapshot", L"10.0.0.5:47611") == L"console snapshot \"10.0.0.5:47611\"" &&
+              consoleArgs(L"restore", L"10.0.0.5:47611", L"\"3\" --yes") == L"console restore \"10.0.0.5:47611\" \"3\" --yes" &&
+              consoleArgs(L"snapshots", L"PC1", L"--tsv") == L"console snapshots \"PC1\" --tsv");
+        check(L"0.6 F6 GUI: plain words (no internet, encrypted, pairing code) EN + AR",
+              wcsstr(STRINGS[S_LC_INFO].en, L"internet") && wcsstr(STRINGS[S_LC_INFO].en, L"encrypted") && *STRINGS[S_LC_INFO].ar && wcsstr(STRINGS[S_LC_CODE].en, L"%ls") && wcsstr(STRINGS[S_LC_CODE].ar, L"%ls") &&
+              wcsstr(STRINGS[S_LC_RESTORE_CONFIRM].ar, L"%ls"));
+        wchar_t want[16] = {0};
+        if (GetEnvironmentVariableW(L"SK_SELFTEST_CONSOLE", want, 16)) {   // run by t06_console with paired agents running: the screen loads them through the real engine
+            DlgState st; LcUi ui; HWND d = buildConsoleDialog(st, ui); loadConsole(ui);
+            int online = 0; for (auto& p : ui.pcs) if (p.state == L"online") ++online;
+            wchar_t b[160]; swprintf(b, 160, L"0.6 F6 GUI: console screen loads %ls online PC(s) from the engine", want);
+            check(b, ListView_GetItemCount(ui.list) == _wtoi(want) && online == _wtoi(want));
             DestroyWindow(d);
         }
     }
