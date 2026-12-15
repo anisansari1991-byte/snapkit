@@ -240,7 +240,7 @@ static void logLine(const std::wstring& s) {
 typedef std::vector<std::pair<std::wstring, std::wstring>> EnvList;
 // runs a command line, collects stdout+stderr; onChunk gets every piece as it arrives (progress)
 template <class Fn>
-static int runCmd(const std::wstring& cmdline, std::wstring& out, const EnvList& env, Fn onChunk) {
+static int runCmd(const std::wstring& cmdline, std::wstring& out, const EnvList& env, Fn onChunk, HANDLE* procOut = nullptr, DWORD* pidOut = nullptr) {
     out.clear();
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     HANDLE rd = nullptr, wr = nullptr;
@@ -256,7 +256,9 @@ static int runCmd(const std::wstring& cmdline, std::wstring& out, const EnvList&
     BOOL ok = CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
     for (auto& e : env) SetEnvironmentVariableW(e.first.c_str(), nullptr);   // the child has its own copy
     CloseHandle(wr); if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
-    if (!ok) { CloseHandle(rd); out = L"cannot start: " + cmdline; return -1; }
+    if (!ok) { CloseHandle(rd); out = L"cannot start: " + cmdline + L" (error " + std::to_wstring(GetLastError()) + L")"; return -1; }
+    if (procOut) DuplicateHandle(GetCurrentProcess(), pi.hProcess, GetCurrentProcess(), procOut, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    if (pidOut) *pidOut = pi.dwProcessId;
     std::string all; char b[4096]; DWORD n;
     while (ReadFile(rd, b, sizeof(b), &n, nullptr) && n) { all.append(b, n); onChunk(std::string(b, n)); }
     CloseHandle(rd);
@@ -266,12 +268,51 @@ static int runCmd(const std::wstring& cmdline, std::wstring& out, const EnvList&
     out = fromUtf8(all);
     return (int)code;
 }
-static int runEngine(const std::wstring& args, std::wstring& out, const EnvList& env = {}) {
+// Quick engine calls (status, lists, password check) run on a worker thread while this (UI) thread keeps handling
+// window messages, so the screen never freezes and nothing the child process might wait for is blocked.
+// A call that does not finish in time is ended (the child is stopped) and reported, never left hanging.
+struct EngineCall { std::wstring cmd; EnvList env; std::wstring out; int rc = -1; HANDLE proc = nullptr; volatile DWORD pid = 0; };
+static DWORD WINAPI engineCallThread(LPVOID p) {
+    EngineCall* c = (EngineCall*)p; DWORD pid = 0;
+    c->rc = runCmd(c->cmd, c->out, c->env, [](const std::string&) {}, &c->proc, &pid);
+    c->pid = pid;
+    return 0;
+}
+static bool g_inCall = false;
+extern HWND g_mainWnd();
+static int runEngine(const std::wstring& args, std::wstring& out, const EnvList& env = {}, DWORD timeoutSec = 180) {
     std::wstring exe = enginePath();
     if (!fileExists(exe)) { out = L"engine not found: " + exe; logLine(L"ENGINE missing " + exe); return -1; }
     logLine(L"ENGINE " + args);
-    int rc = runCmd(quoteArg(exe) + L" " + args, out, env, [](const std::string&) {});
-    logLine(L"ENGINE exit " + std::to_wstring(rc));
+    EngineCall* c = new EngineCall; c->cmd = quoteArg(exe) + L" " + args; c->env = env;
+    HANDLE t = CreateThread(nullptr, 0, engineCallThread, c, 0, nullptr);
+    if (!t) { delete c; out = L"cannot start a thread"; return -1; }
+    bool was = g_inCall; g_inCall = true;
+    DWORD t0 = GetTickCount(); int rc;
+    for (;;) {
+        DWORD r = MsgWaitForMultipleObjects(1, &t, FALSE, 250, QS_ALLINPUT);
+        if (r == WAIT_OBJECT_0) { rc = c->rc; out = c->out; break; }
+        MSG m;
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+            if (m.message == WM_QUIT) { PostQuitMessage((int)m.wParam); break; }
+            HWND mw = g_mainWnd();
+            if (!mw || !IsDialogMessageW(mw, &m)) { TranslateMessage(&m); DispatchMessageW(&m); }
+        }
+        if (GetTickCount() - t0 > timeoutSec * 1000) {
+            bool alive = c->proc && WaitForSingleObject(c->proc, 0) == WAIT_TIMEOUT;
+            logLine(L"ENGINE timeout after " + std::to_wstring(timeoutSec) + L" s: " + (c->proc ? (alive ? L"engine still running - stopped" : L"engine ended but its output pipe stayed open") : L"engine process not started"));
+            if (alive) TerminateProcess(c->proc, 1460);
+            else CancelSynchronousIo(t);
+            if (WaitForSingleObject(t, 10000) == WAIT_OBJECT_0) out = c->out;
+            rc = -2; out += L"\r\n(the engine did not answer in time)";
+            break;
+        }
+    }
+    g_inCall = was;
+    CloseHandle(t);
+    if (c->proc) CloseHandle(c->proc);
+    if (rc != -2) delete c;          // after a timeout the thread may still touch it: leave it
+    logLine(L"ENGINE exit " + std::to_wstring(rc) + L" (" + std::to_wstring((GetTickCount() - t0) / 1000) + L" s)");
     return rc;
 }
 
@@ -287,6 +328,7 @@ enum {
 struct Snap { std::wstring num, date, drive, label; bool locked = false; };
 struct Disk { int num = -1; std::wstring size, bus, letters, model; bool empty = false, store = false; };
 static HWND g_main = nullptr;
+HWND g_mainWnd() { return g_main; }
 static Screen g_screen = SC_HOME;
 static Flow g_flow = FL_NONE;
 static bool g_boot = false, g_selftest = false, g_busy = false, g_arabicOk = true;
@@ -786,7 +828,7 @@ static void onBack() {
     }
 }
 static void onDeletedPreview() {
-    std::wstring o; int rc = runEngine(L"restore-deleted " + g_sel.num + L" --preview --tsv", o, pwEnv());
+    std::wstring o; int rc = runEngine(L"restore-deleted " + g_sel.num + L" --preview --tsv", o, pwEnv(), 900);
     g_delFiles = g_delDirs = 0; g_delList.clear();
     if (rc != 0) { g_lastCode = rc; g_details = o; g_flow = FL_FILES; show(SC_FAIL); return; }
     for (auto& l : splitLines(o)) {
@@ -802,7 +844,7 @@ static void onHwCheck() {
     int i = curSel(ID_LIST); if (i < 0 || i >= (int)g_hwWin.size()) return;
     std::wstring drv = trim(textOf(item(ID_EDIT))), o;
     SetCursor(LoadCursor(nullptr, IDC_WAIT));
-    runEngine(hwfixArgs(g_hwWin[i].substr(0, 2), drv, true), o);
+    runEngine(hwfixArgs(g_hwWin[i].substr(0, 2), drv, true), o, {}, 600);
     g_details = o;
     show(SC_HWFIX);
     SetWindowTextW(item(ID_EDIT), drv.c_str());
@@ -892,7 +934,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (id == IDOK) { if (g_screen == SC_PASSWORD || GetFocus() == item(ID_EDIT)) onNext(); else { HWND f = GetFocus(); if (f && GetParent(f) == h) SendMessageW(f, BM_CLICK, 0, 0); } return 0; }
         if ((id == ID_LIST || id == ID_LIST2) && code == LBN_DBLCLK && id == ID_LIST && (g_screen == SC_PICK)) { onNext(); return 0; }
         if (code != BN_CLICKED && code != 0) return 0;
-        if (g_busy) return 0;
+        if (g_busy || g_inCall) return 0;
         switch (id) {
         case ID_BIG_RESTORE: startFlow(FL_RESTORE); break;
         case ID_BIG_FILES: startFlow(FL_FILES); break;
@@ -939,7 +981,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         int cw = LOWORD(l), ch = HIWORD(l);
         if (cw > 0 && ch > 0 && (cw != g_cw || ch != g_ch)) {
             g_cw = cw; g_ch = ch; g_s = std::max(0.72, std::min(2.0, std::min(cw / 800.0, ch / 600.0)));
-            if (!g_ctl.empty()) show(g_screen);
+            if (!g_ctl.empty() && !g_inCall) show(g_screen);
         }
         return 0;
     }
@@ -959,7 +1001,7 @@ static void autoFinish(int code) { logLine(L"AUTO end " + std::to_wstring(code))
 static volatile LONG g_ticks = 0;
 void autoTick() {
     if (InterlockedIncrement(&g_ticks) <= 3) logLine(L"AUTO tick on " + std::wstring(SCREEN_NAME[g_screen]));
-    if (g_busy || !g_main) return;
+    if (g_busy || g_inCall || !g_main) return;
     static Screen last = SC_COUNT; static int same = 0;
     if (g_screen == last) { if (++same > 600) { logLine(L"AUTO stuck on " + std::wstring(SCREEN_NAME[g_screen])); autoFinish(98); return; } } else { last = g_screen; same = 0; }
     if (same > 0 && g_screen != SC_PROGRESS && g_screen != SC_PASSWORD) return;   // act once per screen
@@ -1004,7 +1046,7 @@ static DWORD WINAPI watchdog(LPVOID) {
         Sleep(2000);
         DWORD_PTR r = 0;
         if (!SendMessageTimeoutW(g_main, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 3000, &r)) ++bad; else bad = 0;
-        LONG t = g_ticks; if (t == lastTicks && !g_busy) ++still; else still = 0; lastTicks = t;
+        LONG t = g_ticks; if (t == lastTicks && !g_busy && !g_inCall) ++still; else still = 0; lastTicks = t;
         if (bad >= 10 || still >= 30) { logLine(bad >= 10 ? L"WATCHDOG screen not responding (UI thread blocked)" : L"WATCHDOG no timer ticks for 60 s"); ExitProcess(96); }
     }
     return 0;
