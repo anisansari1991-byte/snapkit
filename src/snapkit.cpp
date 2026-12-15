@@ -68,7 +68,7 @@
 #define SKF_RESCUE   1   // boot-fail auto rescue (3 failed starts -> SnapKit Restore)
 #define SKF_SHIELD   1   // ransomware shield: USN rate + entropy + canary files
 #define SKF_TELEGRAM 1   // Telegram alerts + PIN commands (own bot token, DPAPI)
-#define SKF_REPORT   0   // one-page health report PDF (EN + AR), written from scratch
+#define SKF_REPORT   1   // one-page health report PDF (EN + AR), written from scratch
 
 static const char*    SK_MAGIC   = "SNAPKIT1";
 static const uint32_t SK_VERSION = 1;          // plain image (0.4)

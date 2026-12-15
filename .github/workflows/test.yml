@@ -20,6 +20,9 @@ jobs:
           exit 1
       - name: Build engine, GUI, skreset, setup (x86 + x64)
         run: ./build.sh
+      - name: PDF writer unit test (Linux, poppler pdftotext)
+        timeout-minutes: 10
+        run: sudo apt-get install -y poppler-utils fonts-dejavu-core && sh tests/unit/pdf_test.sh
       - name: Hand binaries to the test job (throw-away, 1 day)
         uses: actions/upload-artifact@v4
         with:

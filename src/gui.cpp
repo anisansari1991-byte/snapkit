@@ -54,6 +54,7 @@ enum Str {
     S_DIFF, S_DIFF_TITLE, S_DIFF_WITH, S_COL_CHANGE, S_COL_PATH, S_COL_OLDSIZE, S_COL_NEWSIZE, S_CH_ADDED, S_CH_CHANGED, S_CH_DELETED, S_DIFF_SUMMARY, S_RD_GO,
     S_RM_DELETED, S_RM_CHANGED, S_RD_TITLE, S_RD_NOTHING,
     S_PROTECT, S_PROTECT_TITLE, S_WATCH_ON, S_WATCH_GAP,
+    S_REPORT, S_REPORT_SAVE,
     S_TELEGRAM, S_TG_TOKEN, S_TG_CHAT, S_TG_PIN, S_TG_TEST, S_TG_INFO, S_TG_CMDS,
     S_SHIELD_ON,
     S_RESCUE_ON,
@@ -239,6 +240,8 @@ static const StrRow STRINGS[] = {
     {S_PROTECT_TITLE, L"Protection - automatic safety features", L"الحماية - ميزات الأمان التلقائية"},
     {S_WATCH_ON, L"Take a snapshot before software installs and Windows Update installs", L"أخذ لقطة قبل تثبيت البرامج وتحديثات ويندوز"},
     {S_WATCH_GAP, L"At most one pre-install snapshot every (minutes):", L"لقطة واحدة قبل التثبيت كحد أقصى كل (دقائق):"},
+    {S_REPORT, L"Health report (PDF)...", L"تقرير الصحة (PDF)..."},
+    {S_REPORT_SAVE, L"Save the one-page health report to:", L"حفظ تقرير الصحة (صفحة واحدة) في:"},
     {S_TELEGRAM, L"Telegram alerts...", L"تنبيهات تيليجرام..."},
     {S_TG_TOKEN, L"Bot token (from @BotFather):", L"رمز البوت (من @BotFather):"},
     {S_TG_CHAT, L"Your chat id:", L"معرّف المحادثة الخاص بك:"},
@@ -1027,7 +1030,7 @@ static void actTelegram(HWND owner) {
     if (r == IDOK || r == 350) msg(owner, rc ? F(S_FAILED, rc) + L"\n" + o : std::wstring(T(S_DONE)) + L"\n" + o, rc ? MB_ICONERROR : MB_ICONINFORMATION);
 }
 // ---- 0.5c: Protection dialog (install watcher; later features add their rows here)
-struct ProtUi { HWND d = nullptr, watch = nullptr, gap = nullptr, bootkey = nullptr, bootmenu = nullptr, rescue = nullptr, shield = nullptr, tg = nullptr; int y = 0; };
+struct ProtUi { HWND d = nullptr, watch = nullptr, gap = nullptr, bootkey = nullptr, bootmenu = nullptr, rescue = nullptr, shield = nullptr, tg = nullptr, report = nullptr; int y = 0; };
 static HWND buildProtectDialog(DlgState& st, ProtUi& ui) {
     int W = 620, H = 470;
     ui.d = newDialog(g_main, T(S_PROTECT_TITLE), W, H, &st);
@@ -1043,6 +1046,7 @@ static HWND buildProtectDialog(DlgState& st, ProtUi& ui) {
     ui.shield = addCtl(ui.d, L"BUTTON", T(S_SHIELD_ON), WS_TABSTOP | BS_AUTOCHECKBOX | BS_MULTILINE, 12, ui.y, W - 24, 34, 335);
     ui.y += 40;
     ui.tg = addCtl(ui.d, L"BUTTON", T(S_TELEGRAM), WS_TABSTOP, 12, ui.y, 200, 30, 340);
+    ui.report = addCtl(ui.d, L"BUTTON", T(S_REPORT), WS_TABSTOP, 224, ui.y, 220, 30, 341);
     addCtl(ui.d, L"STATIC", T(S_FOOTER), 0, 12, H - 76, W - 24, 20, -1);
     addCtl(ui.d, L"BUTTON", T(S_APPLY), WS_TABSTOP | BS_DEFPUSHBUTTON, W - 264, H - 44, 120, 30, IDOK);
     addCtl(ui.d, L"BUTTON", T(S_CLOSE), WS_TABSTOP, W - 136, H - 44, 120, 30, IDCANCEL);
@@ -1064,6 +1068,16 @@ static void actProtect() {
     bool wasKey = SendMessageW(ui.bootkey, BM_GETCHECK, 0, 0) == BST_CHECKED, wasMenu = SendMessageW(ui.bootmenu, BM_GETCHECK, 0, 0) == BST_CHECKED;
     st.onCommand = [&](HWND h, int id) {
         if (id == 340) { actTelegram(h); return false; }
+        if (id == 341) {
+            wchar_t docs[MAX_PATH] = {0}; SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr, 0, docs);
+            std::vector<std::wstring> v;
+            if (formDialog(h, T(S_REPORT), L"", {{T(S_REPORT_SAVE), false, std::wstring(docs) + (g_lang ? L"\\snapkit-report-ar.pdf" : L"\\snapkit-report.pdf")}}, v) != IDOK || v.empty() || v[0].empty()) return false;
+            std::wstring o; HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
+            int rc = runEngine(L"report " + quoteArg(v[0]) + (g_lang ? L" --lang ar" : L" --lang en"), o); SetCursor(old);
+            if (rc == 0) ShellExecuteW(h, L"open", v[0].c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            else msg(h, F(S_FAILED, rc) + L"\n" + o, MB_ICONERROR);
+            return false;
+        }
         if (id != IDOK) return id == IDCANCEL;
         std::wstring o, all; int rc = 0;
         int n = GetWindowTextLengthW(ui.gap); std::wstring g(n + 1, 0); GetWindowTextW(ui.gap, &g[0], n + 1); g.resize(n);
@@ -1383,6 +1397,7 @@ static int selftest(const std::wstring& logPath) {
         check((std::wstring(L"0.5c: Protection dialog - boot-fail rescue - ") + L_).c_str(), ui.rescue && GetDlgItem(d, 334) == ui.rescue && text(ui.rescue) == T(S_RESCUE_ON) && isRtl(ui.rescue) == (lang == 1));
         check((std::wstring(L"0.5c: Protection dialog - ransomware shield - ") + L_).c_str(), ui.shield && GetDlgItem(d, 335) == ui.shield && text(ui.shield) == T(S_SHIELD_ON));
         check((std::wstring(L"0.5c: Protection dialog - Telegram alerts button - ") + L_).c_str(), ui.tg && GetDlgItem(d, 340) == ui.tg && text(ui.tg) == T(S_TELEGRAM) && *STRINGS[S_TG_TOKEN].ar && *STRINGS[S_TG_PIN].ar);
+        check((std::wstring(L"0.5c: Protection dialog - health report PDF button - ") + L_).c_str(), ui.report && GetDlgItem(d, 341) == ui.report && text(ui.report) == T(S_REPORT));
         DestroyWindow(d);
     }
     for (int lang = 0; lang < 2; ++lang) {
