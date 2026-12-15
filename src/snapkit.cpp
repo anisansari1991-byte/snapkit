@@ -71,6 +71,7 @@
 #define SKF_REPORT   1   // one-page health report PDF (EN + AR), written from scratch
 #define SKF_CLONE    1   // 0.6: disk clone HDD -> SSD (VSS, used blocks only, grow/shrink, new ids, bcdboot)
 #define SKF_HWFIX    1   // 0.6: restore to different hardware (boot-start storage drivers, DISM drivers, MountedDevices, bcdboot)
+#define SKF_DATASHIFT 1  // 0.6: data shift wizard (user folders + app data old user -> new user, never overwrite; software list + winget)
 
 static const char*    SK_MAGIC   = "SNAPKIT1";
 static const uint32_t SK_VERSION = 1;          // plain image (0.4)
@@ -245,6 +246,9 @@ struct Options {
     std::wstring changedTo;        // 0.5c: --changed-to <folder> (restore-deleted)
     std::wstring drivers;          // 0.6: --drivers <folder> (hwfix: DISM /Add-Driver)
     bool clearMounts = false, undo = false;   // 0.6: --clear-mounts, --undo (hwfix)
+    std::wstring dsTo;             // 0.6: --to <X:|folder> (datashift target, default this Windows)
+    std::vector<std::wstring> users;   // 0.6: every --user value (datashift: old=new, may repeat)
+    bool listApps = false, winget = false, replaceAppdata = false, noAppdata = false;   // 0.6: datashift options
     int threads = -1;
 };
 static Options g_opt;
@@ -5793,6 +5797,770 @@ static int cmdHwfix(const std::wstring& arg, bool yes) {
        (GetTickCount() - t0) / 1000, w.root.c_str(), SK_CREDIT);
     return rc;
 }
+// ---------------------------------------------------------------- 0.6 feature 4: Data shift wizard, no driver
+// snapkit datashift <source> [--user old=new ...] [--to <X:|folder>] [--no-appdata] [--replace-appdata] [--report <file>]
+//                            [--dryrun] [--yes] | --list-apps [--tsv] | --winget [--dryrun] [--yes]
+// <source> = a snapshot (# or number, or an image file) or an OLD Windows drive / folder (E:, D:\old-pc, C:\Windows.old).
+// Moves USER DATA to a new Windows 10/11: profile folders (Desktop, Documents, Downloads, Pictures, Music, Videos,
+// Favorites, Contacts, Links, Saved Games, also when the old Windows had them moved inside the profile, e.g. OneDrive),
+// app data (Chrome / Edge / Firefox / Thunderbird profiles, Outlook .pst + signatures + stationery + .nk2, Office templates)
+// and Tally data folders (tally.ini Data= path or the default Data folders), old user -> new user.
+// Rules: an existing file is NEVER overwritten. Same file (size + time) = already there; newer file on the new Windows =
+// kept (skipped, reported); older or different file on the new Windows = the old one is saved next to it as
+// "name (old PC).ext" (reported). Browser / mail profiles and Tally companies are copied as a whole (mixing files of two
+// profiles would break them): if the app is already used on the new Windows, the old profile goes to
+// <new profile>\SnapKit Data Shift\<app> (or, with --replace-appdata, the new one is renamed *.before-datashift first).
+// --list-apps: programs of the old Windows from its offline SOFTWARE hive (64-bit + 32-bit Uninstall keys) and each
+// user's NTUSER.DAT, with the winget id of free apps SnapKit knows. --winget: installs those free apps with winget
+// (Windows 10 1809+ / 11; on Windows 7 / 8 / older Windows 10 without winget only the list is shown).
+// Windows itself and installed programs do NOT move: the new Windows keeps its own version and 32/64-bit.
+// exit: 0 ok, 1 cancelled / usage, 50 source not found / no Windows user data in it, 51 source is the running Windows or the
+//       same as the target, 52 no user to copy to (new user has no profile yet), 53 some files could not be copied,
+//       54 some winget installs failed, 55 snapshot cannot be opened, 56 not enough free space, 57 --user: old user not
+//       in the source, 58 no SOFTWARE hive in the source (software list)
+#if SKF_DATASHIFT
+static const uint64_t DS_2S = 20000000ull;    // 2 s in FILETIME units (FAT time resolution)
+static std::wstring dsLong(const std::wstring& p) {   // \\?\ form so deep browser / Outlook paths work past MAX_PATH
+    if (p.rfind(L"\\\\?\\", 0) == 0) return p;
+    if (p.rfind(L"\\\\", 0) == 0) return L"\\\\?\\UNC\\" + p.substr(2);
+    if (p.size() >= 2 && p[1] == L':') return L"\\\\?\\" + p;
+    return p;
+}
+static std::wstring dsJoin(const std::wstring& a, const std::wstring& b) {
+    if (a.empty()) return b;
+    if (b.empty()) return a;
+    return (a.back() == L'\\' ? a : a + L"\\") + b;
+}
+static bool dsIsDir(const std::wstring& abs) { DWORD a = GetFileAttributesW(dsLong(abs).c_str()); return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY); }
+static void dsMkdirs(const std::wstring& abs) {
+    if (dsIsDir(abs)) return;
+    size_t p = abs.find_last_of(L'\\');
+    if (p != std::wstring::npos && p > 2) dsMkdirs(abs.substr(0, p));
+    CreateDirectoryW(dsLong(abs).c_str(), nullptr);
+}
+static bool dsDirEmpty(const std::wstring& abs) {
+    WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW(dsLong(abs + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return true;
+    bool empty = true;
+    do { std::wstring n = fd.cFileName; if (n != L"." && n != L"..") { empty = false; break; } } while (FindNextFileW(h, &fd));
+    FindClose(h); return empty;
+}
+
+// ---- source: an old Windows drive / folder, or a snapshot read with the built-in NTFS reader (nothing mounted)
+struct DsEnt { std::wstring name; bool dir = false, reparse = false; uint64_t size = 0, mtime = 0, ctime = 0; DWORD attr = 0; uint64_t rec = 0; };
+struct DsSrc {
+    std::wstring title; bool snapshot = false;
+    virtual ~DsSrc() {}
+    virtual bool stat(const std::wstring& rel, DsEnt& e) = 0;
+    virtual bool list(const std::wstring& rel, std::vector<DsEnt>& out) = 0;
+    virtual bool read(const std::wstring& rel, const DsEnt& e, const std::function<bool(const uint8_t*, size_t)>& sink, std::wstring& err) = 0;
+    bool isDir(const std::wstring& rel) { DsEnt e; return stat(rel, e) && e.dir && !e.reparse; }
+    bool isFile(const std::wstring& rel) { DsEnt e; return stat(rel, e) && !e.dir; }
+    // copy one file (or its first maxBytes) to a temp file, for the hive reader
+    bool toTemp(const std::wstring& rel, std::wstring& tmp, size_t maxBytes = 0) {
+        DsEnt e; if (!stat(rel, e) || e.dir) return false;
+        wchar_t d[MAX_PATH], f[MAX_PATH]; GetTempPathW(MAX_PATH, d); if (!GetTempFileNameW(d, L"skd", 0, f)) return false;
+        tmp = f;
+        HANDLE h = CreateFileW(f, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        size_t got = 0; std::wstring err;
+        bool ok = read(rel, e, [&](const uint8_t* p, size_t n) {
+            if (!n) return true;
+            size_t take = maxBytes && got + n > maxBytes ? maxBytes - got : n;
+            if (take && !writeAll(h, p, (DWORD)take)) return false;
+            got += take; return !(maxBytes && got >= maxBytes);
+        }, err);
+        CloseHandle(h);
+        if (!ok && !(maxBytes && got >= maxBytes)) { DeleteFileW(f); return false; }
+        return true;
+    }
+};
+struct DsFolderSrc : DsSrc {
+    std::wstring root;   // "E:" or "D:\old-pc" (no trailing backslash)
+    std::wstring abs(const std::wstring& rel) { return rel.empty() ? root + L"\\" : root + L"\\" + rel; }
+    bool stat(const std::wstring& rel, DsEnt& e) override {
+        WIN32_FILE_ATTRIBUTE_DATA a; if (!GetFileAttributesExW(dsLong(abs(rel)).c_str(), GetFileExInfoStandard, &a)) return false;
+        size_t p = rel.find_last_of(L'\\'); e.name = p == std::wstring::npos ? rel : rel.substr(p + 1);
+        e.attr = a.dwFileAttributes; e.dir = (a.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        e.reparse = !rel.empty() && (a.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        e.size = e.dir ? 0 : ((uint64_t)a.nFileSizeHigh << 32 | a.nFileSizeLow);
+        e.mtime = (uint64_t)a.ftLastWriteTime.dwHighDateTime << 32 | a.ftLastWriteTime.dwLowDateTime;
+        e.ctime = (uint64_t)a.ftCreationTime.dwHighDateTime << 32 | a.ftCreationTime.dwLowDateTime;
+        return true;
+    }
+    bool list(const std::wstring& rel, std::vector<DsEnt>& out) override {
+        WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW(dsLong(dsJoin(abs(rel), L"*")).c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        do {
+            std::wstring n = fd.cFileName; if (n == L"." || n == L"..") continue;
+            DsEnt e; e.name = n; e.attr = fd.dwFileAttributes; e.dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            e.reparse = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+            e.size = e.dir ? 0 : ((uint64_t)fd.nFileSizeHigh << 32 | fd.nFileSizeLow);
+            e.mtime = (uint64_t)fd.ftLastWriteTime.dwHighDateTime << 32 | fd.ftLastWriteTime.dwLowDateTime;
+            e.ctime = (uint64_t)fd.ftCreationTime.dwHighDateTime << 32 | fd.ftCreationTime.dwLowDateTime;
+            out.push_back(e);
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+        std::sort(out.begin(), out.end(), [](const DsEnt& a, const DsEnt& b) { return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0; });
+        return true;
+    }
+    bool read(const std::wstring& rel, const DsEnt&, const std::function<bool(const uint8_t*, size_t)>& sink, std::wstring& err) override {
+        HANDLE h = CreateFileW(dsLong(abs(rel)).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                               FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (h == INVALID_HANDLE_VALUE) { err = L"cannot open (error " + std::to_wstring(GetLastError()) + L")"; return false; }
+        std::vector<uint8_t> b(1 << 20); DWORD n = 0; bool ok = true;
+        while (true) {
+            if (!ReadFile(h, b.data(), (DWORD)b.size(), &n, nullptr)) { err = L"read error " + std::to_wstring(GetLastError()); ok = false; break; }
+            if (!n) break;
+            if (!sink(b.data(), n)) { ok = false; err = L"write failed"; break; }
+        }
+        CloseHandle(h); return ok;
+    }
+};
+struct DsSnapSrc : DsSrc {
+    std::unique_ptr<ImageReader> ir{new ImageReader()}; skntfs::Volume v;
+    bool find(const std::wstring& rel, uint64_t& rec) { std::string err; return v.lookup(u16of(rel), rec, err); }
+    bool stat(const std::wstring& rel, DsEnt& e) override {
+        uint64_t rec; if (!find(rel, rec)) return false;
+        skntfs::Entry x; if (!v.info(rec, x)) return false;
+        size_t p = rel.find_last_of(L'\\'); e.name = p == std::wstring::npos ? rel : rel.substr(p + 1);
+        e.dir = x.dir; e.reparse = !rel.empty() && x.reparse; e.size = x.size; e.mtime = e.ctime = x.mtime; e.rec = rec; e.attr = 0;
+        return true;
+    }
+    bool list(const std::wstring& rel, std::vector<DsEnt>& out) override {
+        uint64_t rec; if (!find(rel, rec)) return false;
+        for (auto& c : v.children(rec)) {
+            DsEnt e; e.name = wof(c.name); e.dir = c.dir; e.reparse = c.reparse; e.size = c.size; e.mtime = e.ctime = c.mtime; e.rec = c.rec;
+            if (e.name == L"." || e.name == L"..") continue;
+            out.push_back(e);
+        }
+        std::sort(out.begin(), out.end(), [](const DsEnt& a, const DsEnt& b) { return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0; });
+        return true;
+    }
+    bool read(const std::wstring& rel, const DsEnt& e, const std::function<bool(const uint8_t*, size_t)>& sink, std::wstring& err) override {
+        uint64_t rec = e.rec; if (!rec && !find(rel, rec)) { err = L"not found"; return false; }
+        std::string e8; bool ok = v.readFile(rec, sink, e8);
+        if (!ok) err = fromUtf8(e8);
+        return ok;
+    }
+};
+
+// ---- copy engine (dry run = same walk, nothing written)
+struct DsStats { uint64_t files = 0, bytes = 0, same = 0, newer = 0, renamed = 0, failed = 0, dirs = 0, links = 0, side = 0; };
+struct DsCtx {
+    DsSrc* src = nullptr; bool dry = true; DsStats st;
+    std::vector<std::wstring> detail;          // one line per kept / renamed / failed item (report file)
+    bool appUnit = false;                      // browser / mail profile: caches and lock files left out
+};
+static void dsNote(DsCtx& c, const std::wstring& s) { c.detail.push_back(s); }
+static bool dsSkipName(const DsCtx& c, const DsEnt& e) {
+    static const wchar_t* CACHE[] = { L"Cache", L"Code Cache", L"GPUCache", L"CacheStorage", L"ScriptCache", L"DawnCache", L"DawnGraphiteCache",
+        L"DawnWebGPUCache", L"GrShaderCache", L"GraphiteDawnCache", L"ShaderCache", L"Crashpad", L"component_crx_cache", L"optimization_guide_model_store",
+        L"cache2", L"startupCache", L"thumbnails", L"Crash Reports", L"minidumps" };
+    static const wchar_t* LOCKS[] = { L"lockfile", L"SingletonLock", L"SingletonCookie", L"SingletonSocket", L"parent.lock", L"lock", L".parentlock" };
+    if (!c.appUnit) return false;
+    if (e.dir) { for (auto n : CACHE) if (_wcsicmp(e.name.c_str(), n) == 0) return true; return false; }
+    for (auto n : LOCKS) if (_wcsicmp(e.name.c_str(), n) == 0) return true;
+    return false;
+}
+static std::wstring dsAltCandidate(const std::wstring& dst, int i) {   // "a\b\name.ext" -> "a\b\name (old PC).ext", then (old PC 2) ...
+    size_t sl = dst.find_last_of(L'\\'), dot = dst.find_last_of(L'.');
+    if (dot == std::wstring::npos || (sl != std::wstring::npos && dot < sl) || dot == sl + 1) dot = dst.size();
+    return dst.substr(0, dot) + (i == 1 ? L" (old PC)" : L" (old PC " + std::to_wstring(i) + L")") + dst.substr(dot);
+}
+static bool dsWriteFile(DsCtx& c, const std::wstring& rel, const DsEnt& e, const std::wstring& dst) {
+    HANDLE h = CreateFileW(dsLong(dst).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) { ++c.st.failed; dsNote(c, L"FAILED   " + dst + L"  (cannot create, error " + std::to_wstring(GetLastError()) + L")"); return false; }
+    std::wstring err; uint64_t n = 0;
+    bool ok = c.src->read(rel, e, [&](const uint8_t* p, size_t len) { n += len; return len == 0 || writeAll(h, p, (DWORD)len); }, err);
+    if (ok) {
+        FILETIME m, cr; m.dwLowDateTime = (DWORD)e.mtime; m.dwHighDateTime = (DWORD)(e.mtime >> 32);
+        cr.dwLowDateTime = (DWORD)e.ctime; cr.dwHighDateTime = (DWORD)(e.ctime >> 32);
+        SetFileTime(h, e.ctime ? &cr : nullptr, nullptr, e.mtime ? &m : nullptr);
+    }
+    CloseHandle(h);
+    if (!ok) { DeleteFileW(dsLong(dst).c_str()); ++c.st.failed; dsNote(c, L"FAILED   " + rel + L"  (" + err + L")"); return false; }
+    DWORD keep = e.attr & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE);
+    if (keep) SetFileAttributesW(dsLong(dst).c_str(), keep);
+    c.st.bytes += n; ++c.st.files;
+    return true;
+}
+// one file: never overwrite. 0 copied / would copy, 1 already there, 2 newer kept, 3 saved as "(old PC)", -1 failed
+static int dsFile(DsCtx& c, const std::wstring& rel, const DsEnt& e, const std::wstring& dst) {
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    if (!GetFileAttributesExW(dsLong(dst).c_str(), GetFileExInfoStandard, &a)) {
+        if (c.dry) { ++c.st.files; c.st.bytes += e.size; return 0; }
+        return dsWriteFile(c, rel, e, dst) ? 0 : -1;
+    }
+    bool isDirT = (a.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    uint64_t ts = ((uint64_t)a.nFileSizeHigh << 32) | a.nFileSizeLow, tm = ((uint64_t)a.ftLastWriteTime.dwHighDateTime << 32) | a.ftLastWriteTime.dwLowDateTime;
+    if (!isDirT) {
+        bool sameTime = (tm > e.mtime ? tm - e.mtime : e.mtime - tm) <= DS_2S;
+        if (sameTime && ts == e.size) { ++c.st.same; return 1; }
+        if (_wcsicmp(e.name.c_str(), L"desktop.ini") == 0 || _wcsicmp(e.name.c_str(), L"thumbs.db") == 0) { ++c.st.same; return 1; }   // folder look: keep the new one
+        if (tm > e.mtime + DS_2S) { ++c.st.newer; dsNote(c, L"KEPT     " + dst + L"  (newer on this Windows, old copy not taken)"); return 2; }
+    }
+    std::wstring alt;                              // first free "(old PC)" name - or that copy is there already (second run)
+    for (int i = 1; i < 1000 && alt.empty(); ++i) {
+        std::wstring t = dsAltCandidate(dst, i); WIN32_FILE_ATTRIBUTE_DATA b;
+        if (!GetFileAttributesExW(dsLong(t).c_str(), GetFileExInfoStandard, &b)) { alt = t; break; }
+        uint64_t bs = ((uint64_t)b.nFileSizeHigh << 32) | b.nFileSizeLow, bm = ((uint64_t)b.ftLastWriteTime.dwHighDateTime << 32) | b.ftLastWriteTime.dwLowDateTime;
+        if (!(b.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && bs == e.size && (bm > e.mtime ? bm - e.mtime : e.mtime - bm) <= DS_2S) { ++c.st.same; return 1; }
+    }
+    ++c.st.renamed;
+    if (c.dry) { dsNote(c, L"RENAMED  " + dst + L"  -> " + (alt.empty() ? L"?" : alt) + L"  (older / different file on this Windows, both kept)"); c.st.bytes += e.size; return 3; }
+    if (alt.empty()) { ++c.st.failed; dsNote(c, L"FAILED   " + dst + L"  (no free name)"); return -1; }
+    dsNote(c, L"RENAMED  " + dst + L"  -> " + alt + L"  (older / different file on this Windows, both kept)");
+    if (!dsWriteFile(c, rel, e, alt)) return -1;
+    c.st.files--;                                  // counted as renamed, not as a plain copy
+    return 3;
+}
+static void dsTree(DsCtx& c, const std::wstring& rel, const std::wstring& dst, int depth, const wchar_t* onlyExt = nullptr) {
+    if (depth > 48) return;
+    std::vector<DsEnt> items;
+    if (!c.src->list(rel, items)) { ++c.st.failed; dsNote(c, L"FAILED   " + rel + L"  (folder cannot be read)"); return; }
+    if (!c.dry && !dsIsDir(dst)) { dsMkdirs(dst); if (!dsIsDir(dst)) { ++c.st.failed; dsNote(c, L"FAILED   " + dst + L"  (folder cannot be created)"); return; } ++c.st.dirs; }
+    for (auto& e : items) {
+        if (dsSkipName(c, e)) continue;
+        std::wstring r = dsJoin(rel, e.name), d = dsJoin(dst, e.name);
+        if (e.reparse) { ++c.st.links; continue; }   // junctions like "My Music" inside Documents: the real folder is copied on its own
+        if (e.dir) { if (!onlyExt) dsTree(c, r, d, depth + 1); continue; }
+        if (onlyExt) { size_t L = wcslen(onlyExt); if (e.name.size() <= L || _wcsicmp(e.name.c_str() + e.name.size() - L, onlyExt) != 0) continue; }
+        dsFile(c, r, e, d);
+    }
+}
+static uint64_t dsCount(DsSrc& s, const std::wstring& rel, const wchar_t* ext, int depth = 0) {   // number of files with that extension
+    std::vector<DsEnt> v; uint64_t n = 0; if (depth > 8 || !s.list(rel, v)) return 0;
+    for (auto& e : v) {
+        if (e.reparse) continue;
+        if (e.dir) n += dsCount(s, dsJoin(rel, e.name), ext, depth + 1);
+        else { size_t L = wcslen(ext); if (e.name.size() > L && _wcsicmp(e.name.c_str() + e.name.size() - L, ext) == 0) ++n; }
+    }
+    return n;
+}
+
+// ---- what is moved
+struct DsFolder { const wchar_t* name; const wchar_t* shellValue; };
+static const DsFolder DS_FOLDERS[] = {
+    {L"Desktop", L"Desktop"}, {L"Documents", L"Personal"}, {L"Downloads", L"{374DE290-123F-4565-9164-39C4925E467B}"}, {L"Pictures", L"My Pictures"},
+    {L"Music", L"My Music"}, {L"Videos", L"My Video"}, {L"Favorites", L"Favorites"}, {L"Contacts", nullptr}, {L"Links", nullptr}, {L"Saved Games", nullptr},
+};
+struct DsAppDef { const wchar_t* name; const wchar_t* rel; int mode; const wchar_t* ext; };   // mode 0 whole profile, 1 merge files, 2 only *.ext in that folder
+static const DsAppDef DS_APPS[] = {
+    {L"Google Chrome", L"AppData\\Local\\Google\\Chrome\\User Data", 0, nullptr},
+    {L"Microsoft Edge", L"AppData\\Local\\Microsoft\\Edge\\User Data", 0, nullptr},
+    {L"Mozilla Firefox", L"AppData\\Roaming\\Mozilla\\Firefox", 0, nullptr},
+    {L"Mozilla Thunderbird", L"AppData\\Roaming\\Thunderbird", 0, nullptr},
+    {L"Outlook data files (.pst)", L"AppData\\Local\\Microsoft\\Outlook", 2, L".pst"},
+    {L"Outlook auto-complete (.nk2)", L"AppData\\Roaming\\Microsoft\\Outlook", 2, L".nk2"},
+    {L"Outlook signatures", L"AppData\\Roaming\\Microsoft\\Signatures", 1, nullptr},
+    {L"Outlook stationery", L"AppData\\Roaming\\Microsoft\\Stationery", 1, nullptr},
+    {L"Office templates", L"AppData\\Roaming\\Microsoft\\Templates", 1, nullptr},
+};
+struct DsUser { std::wstring name, rel; std::wstring newName, newProfile; };
+
+// winget ids of free apps (checked against github.com/microsoft/winget-pkgs, 2026-12-15). Match: the program name starts
+// with the pattern and then ends, or goes on with a version / "(...)" / " - ...".  {bits} = 64-bit or 32-bit by the new Windows.
+struct DsWing { const wchar_t* pat; const wchar_t* id; };
+static const DsWing DS_WINGET[] = {
+    {L"google chrome", L"Google.Chrome"}, {L"mozilla firefox", L"Mozilla.Firefox"}, {L"mozilla thunderbird", L"Mozilla.Thunderbird"},
+    {L"7-zip", L"7zip.7zip"}, {L"vlc media player", L"VideoLAN.VLC"}, {L"notepad++", L"Notepad++.Notepad++"},
+    {L"adobe acrobat reader dc", L"Adobe.Acrobat.Reader.{bits}"}, {L"adobe acrobat reader", L"Adobe.Acrobat.Reader.{bits}"}, {L"adobe reader", L"Adobe.Acrobat.Reader.{bits}"},
+    {L"zoom", L"Zoom.Zoom"}, {L"zoom workplace", L"Zoom.Zoom"}, {L"anydesk", L"AnyDesk.AnyDesk"}, {L"teamviewer", L"TeamViewer.TeamViewer"},
+    {L"foxit pdf reader", L"Foxit.FoxitReader"}, {L"foxit reader", L"Foxit.FoxitReader"}, {L"git", L"Git.Git"},
+    {L"microsoft visual studio code", L"Microsoft.VisualStudioCode"}, {L"telegram desktop", L"Telegram.TelegramDesktop"}, {L"brave", L"Brave.Brave"},
+    {L"opera stable", L"Opera.Opera"}, {L"audacity", L"Audacity.Audacity"}, {L"putty", L"PuTTY.PuTTY"}, {L"putty release", L"PuTTY.PuTTY"},
+    {L"libreoffice", L"TheDocumentFoundation.LibreOffice"}, {L"winscp", L"WinSCP.WinSCP"}, {L"paint.net", L"dotPDN.PaintDotNet"},
+    {L"everything", L"voidtools.Everything"}, {L"steam", L"Valve.Steam"}, {L"spotify", L"Spotify.Spotify"}, {L"dropbox", L"Dropbox.Dropbox"},
+    {L"google drive", L"Google.GoogleDrive"}, {L"obs studio", L"OBSProject.OBSStudio"}, {L"gimp", L"GIMP.GIMP"},
+    {L"k-lite codec pack", L"CodecGuide.K-LiteCodecPack.Standard"}, {L"sharex", L"ShareX.ShareX"}, {L"greenshot", L"Greenshot.Greenshot"},
+    {L"sumatrapdf", L"SumatraPDF.SumatraPDF"}, {L"irfanview", L"IrfanSkiljan.IrfanView"}, {L"cpuid cpu-z", L"CPUID.CPU-Z"},
+};
+static std::wstring dsWingetId(const std::wstring& name, int newBits) {
+    std::wstring l = lower(trim(name));
+    std::wstring best; size_t bestLen = 0;
+    for (auto& w : DS_WINGET) {
+        size_t n = wcslen(w.pat);
+        if (l.compare(0, n, w.pat) != 0 || n < bestLen) continue;
+        std::wstring rest = l.substr(n);
+        bool ok = rest.empty() || rest[0] == L'(' || rest.rfind(L" (", 0) == 0 || rest.rfind(L" - ", 0) == 0 || rest.rfind(L" v", 0) == 0 ||
+                  (rest.size() >= 2 && rest[0] == L' ' && iswdigit(rest[1]));
+        if (ok) { best = w.id; bestLen = n; }
+    }
+    size_t p = best.find(L"{bits}");
+    if (p != std::wstring::npos) best.replace(p, 6, newBits == 32 ? L"32-bit" : L"64-bit");
+    return best;
+}
+struct DsProg { std::wstring name, ver, pub, arch, wid; bool installedNow = false; };
+static void dsUninstall(HwReg& r, const std::wstring& key, const wchar_t* arch, std::vector<DsProg>& out, std::set<std::wstring>& seen, int newBits) {
+    for (auto& k : r.keys(key)) {
+        std::wstring b = key + L"\\" + k, name = trim(r.str(b, L"DisplayName"));
+        if (name.empty()) continue;
+        DWORD sc = 0; if (r.dword(b, L"SystemComponent", sc) && sc == 1) continue;
+        if (!r.str(b, L"ParentKeyName").empty()) continue;
+        std::wstring rt = lower(r.str(b, L"ReleaseType")), ln = lower(name);
+        if (rt.find(L"update") != std::wstring::npos || rt.find(L"hotfix") != std::wstring::npos) continue;
+        if (ln.rfind(L"security update", 0) == 0 || ln.rfind(L"update for", 0) == 0 || ln.rfind(L"hotfix for", 0) == 0 || ln.find(L"(kb") != std::wstring::npos) continue;
+        if (!seen.insert(ln).second) continue;
+        DsProg p; p.name = name; p.ver = trim(r.str(b, L"DisplayVersion")); p.pub = trim(r.str(b, L"Publisher")); p.arch = arch; p.wid = dsWingetId(name, newBits);
+        out.push_back(p);
+    }
+}
+static const wchar_t* DS_UNINST = L"Microsoft\\Windows\\CurrentVersion\\Uninstall";
+// programs of the running Windows (to mark what is installed already) - live registry, both views + current user
+static std::set<std::wstring> dsLiveWingetIds(int bits) {
+    std::set<std::wstring> ids; std::vector<DsProg> v; std::set<std::wstring> seen;
+    HwApiReg a; a.base = L"SOFTWARE";
+    dsUninstall(a, DS_UNINST, L"", v, seen, bits);
+    dsUninstall(a, std::wstring(L"WOW6432Node\\") + DS_UNINST, L"", v, seen, bits);
+    HKEY k; std::wstring cu = std::wstring(L"Software\\") + DS_UNINST;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, cu.c_str(), 0, KEY_READ, &k) == ERROR_SUCCESS) {
+        wchar_t nm[256];
+        for (DWORD i = 0;; ++i) {
+            DWORD l = 256; if (RegEnumKeyExW(k, i, nm, &l, nullptr, nullptr, nullptr, nullptr)) break;
+            HKEY s; if (RegOpenKeyExW(k, nm, 0, KEY_READ, &s)) continue;
+            wchar_t dn[512] = {0}; DWORD sz = sizeof(dn) - 2, t = 0;
+            if (RegQueryValueExW(s, L"DisplayName", nullptr, &t, (LPBYTE)dn, &sz) == ERROR_SUCCESS) { DsProg p; p.wid = dsWingetId(dn, bits); if (!p.wid.empty()) ids.insert(p.wid); }
+            RegCloseKey(s);
+        }
+        RegCloseKey(k);
+    }
+    for (auto& p : v) if (!p.wid.empty()) ids.insert(p.wid);
+    return ids;
+}
+
+// ---- source / target helpers
+static bool dsOpenHive(DsSrc& s, const std::wstring& rel, HwFileReg& r, std::wstring& tmp) {
+    if (!s.isFile(rel)) return false;
+    if (!s.snapshot) return r.r.open(((DsFolderSrc&)s).abs(rel));
+    return s.toTemp(rel, tmp) && r.r.open(tmp);
+}
+static std::wstring dsOldWindows(DsSrc& s, std::wstring& sysLetter, int& bits) {   // "Windows 7 Professional Service Pack 1 (build 7601) 64-bit"
+    HwWin w; w.root = L"";
+    std::wstring tmp; HwFileReg sw;
+    if (dsOpenHive(s, L"Windows\\System32\\config\\SOFTWARE", sw, tmp)) {
+        const std::wstring cv = L"Microsoft\\Windows NT\\CurrentVersion";
+        w.product = sw.str(cv, L"ProductName"); w.build = sw.str(cv, L"CurrentBuildNumber"); if (w.build.empty()) w.build = sw.str(cv, L"CurrentBuild");
+        w.csd = sw.str(cv, L"CSDVersion"); w.buildNo = _wtoi(w.build.c_str());
+        std::wstring sr = sw.str(cv, L"SystemRoot"); if (sr.size() >= 2 && sr[1] == L':') sysLetter = normLetter(sr);
+    }
+    sw.r.close(); if (!tmp.empty()) DeleteFileW(tmp.c_str());
+    std::wstring k; int m = 0;
+    if (s.toTemp(L"Windows\\System32\\ntoskrnl.exe", k, 4096)) { m = hwPeMachine(k); DeleteFileW(k.c_str()); }
+    w.bits = m == 0x8664 ? 64 : m == 0x14c ? 32 : m == 0xAA64 ? 1 : 0;
+    if (!w.bits) w.bits = s.isDir(L"Windows\\SysWOW64") ? 64 : (s.isDir(L"Windows") ? 32 : 0);
+    bits = w.bits;
+    if (w.product.empty() && !w.bits) return L"(no Windows folder - user data only)";
+    return w.name();
+}
+static std::vector<DsUser> dsOldUsers(DsSrc& s, const std::wstring& sysLetter) {
+    std::vector<DsUser> out; std::set<std::wstring> seen;
+    auto add = [&](const std::wstring& rel) {
+        size_t p = rel.find_last_of(L'\\'); std::wstring n = p == std::wstring::npos ? rel : rel.substr(p + 1);
+        static const wchar_t* SKIP[] = { L"Public", L"Default", L"Default User", L"All Users", L"defaultuser0", L"defaultuser100000", L"systemprofile", L"LocalService", L"NetworkService" };
+        for (auto x : SKIP) if (_wcsicmp(n.c_str(), x) == 0) return;
+        if (n.empty() || n[0] == L'.' || !seen.insert(lower(rel)).second || !s.isDir(rel)) return;
+        if (!s.isFile(rel + L"\\NTUSER.DAT") && !s.isDir(rel + L"\\Desktop") && !s.isDir(rel + L"\\Documents")) return;
+        DsUser u; u.name = n; u.rel = rel; out.push_back(u);
+    };
+    std::vector<DsEnt> v;
+    if (s.list(L"Users", v)) for (auto& e : v) if (e.dir && !e.reparse) add(L"Users\\" + e.name);
+    std::wstring tmp; HwFileReg sw;                                  // profiles kept somewhere else (ProfileList)
+    if (dsOpenHive(s, L"Windows\\System32\\config\\SOFTWARE", sw, tmp)) {
+        std::wstring pl = L"Microsoft\\Windows NT\\CurrentVersion\\ProfileList";
+        for (auto& sid : sw.keys(pl)) {
+            if (sid.rfind(L"S-1-5-21-", 0) != 0) continue;
+            std::wstring ip = sw.str(pl + L"\\" + sid, L"ProfileImagePath");
+            if (_wcsnicmp(ip.c_str(), L"%SystemDrive%", 13) == 0) ip = sysLetter + ip.substr(13);
+            if (ip.size() > 3 && _wcsnicmp(ip.c_str(), sysLetter.c_str(), 2) == 0 && ip[2] == L'\\') add(ip.substr(3));
+        }
+    }
+    sw.r.close(); if (!tmp.empty()) DeleteFileW(tmp.c_str());
+    return out;
+}
+static std::wstring dsCurrentUser() { wchar_t n[256] = {0}; DWORD l = 256; GetUserNameW(n, &l); return n; }
+static std::wstring dsProfileOf(const std::wstring& toRoot, bool running, const std::wstring& user) {
+    std::wstring p = toRoot + L"\\Users\\" + user;
+    if (dsIsDir(p)) return p;
+    if (!running) return L"";
+    BYTE sid[SECURITY_MAX_SID_SIZE]; DWORD sl = sizeof(sid), dl = 256; wchar_t dom[256]; SID_NAME_USE use;
+    if (LookupAccountNameW(nullptr, user.c_str(), sid, &sl, dom, &dl, &use)) {
+        LPWSTR ss = nullptr;
+        if (ConvertSidToStringSidW(sid, &ss)) {
+            HwApiReg a; a.base = L"SOFTWARE";
+            std::wstring ip = a.str(std::wstring(L"Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\") + ss, L"ProfileImagePath");
+            LocalFree(ss);
+            if (!ip.empty()) { wchar_t ex[MAX_PATH] = {0}; ExpandEnvironmentStringsW(ip.c_str(), ex, MAX_PATH); if (dsIsDir(ex)) return ex; }
+        }
+    }
+    if (_wcsicmp(user.c_str(), dsCurrentUser().c_str()) == 0) { wchar_t up[MAX_PATH] = {0}; if (GetEnvironmentVariableW(L"USERPROFILE", up, MAX_PATH) && dsIsDir(up)) return up; }
+    return L"";
+}
+// where a known folder really was on the old PC: from the old user's NTUSER.DAT (User Shell Folders), inside the profile only
+static std::wstring dsShellRel(HwReg* nt, const DsFolder& f, std::wstring& outside) {
+    outside.clear();
+    if (!nt || !f.shellValue) return f.name;
+    std::wstring v = trim(nt->str(L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders", f.shellValue));
+    if (v.empty()) return f.name;
+    if (_wcsnicmp(v.c_str(), L"%USERPROFILE%\\", 14) == 0) return v.substr(14);
+    if (_wcsicmp(v.c_str(), L"%USERPROFILE%") == 0) return f.name;
+    outside = v; return f.name;
+}
+static std::vector<std::wstring> dsTallyData(DsSrc& s, const std::wstring& sysLetter, std::vector<std::wstring>& notes) {
+    static const wchar_t* HOMES[] = { L"TallyPrime", L"Tally.ERP9", L"Tally", L"Program Files\\TallyPrime", L"Program Files\\Tally.ERP9",
+        L"Program Files (x86)\\TallyPrime", L"Program Files (x86)\\Tally.ERP9", L"Users\\Public\\TallyPrime", L"Users\\Public\\Tally.ERP9" };
+    std::vector<std::wstring> out; std::set<std::wstring> seen;
+    auto add = [&](const std::wstring& rel) { if (s.isDir(rel) && seen.insert(lower(rel)).second) out.push_back(rel); };
+    for (auto h : HOMES) {
+        if (!s.isDir(h)) continue;
+        std::wstring ini = std::wstring(h) + L"\\tally.ini", tmp;
+        if (s.isFile(ini) && s.toTemp(ini, tmp, 1 << 20)) {
+            std::vector<uint8_t> b; readBytes(tmp, b, 1 << 20); DeleteFileW(tmp.c_str());
+            std::string t(b.begin(), b.end()); size_t st = 0;
+            while (st < t.size()) {
+                size_t e = t.find('\n', st); if (e == std::string::npos) e = t.size();
+                std::wstring line = trim(fromUtf8(t.substr(st, e - st))); st = e + 1;
+                if (_wcsnicmp(line.c_str(), L"Data", 4) != 0) continue;
+                std::wstring rest = trim(line.substr(4)); if (rest.empty() || rest[0] != L'=') continue;
+                std::wstring p = trim(rest.substr(1)); while (!p.empty() && (p.back() == L'\\' || p.back() == L'"')) p.pop_back(); if (!p.empty() && p[0] == L'"') p.erase(0, 1);
+                if (p.empty()) continue;
+                if (p.size() >= 2 && p[1] == L':') {
+                    if (_wcsnicmp(p.c_str(), sysLetter.c_str(), 2) == 0 && p.size() > 3) add(p.substr(3));
+                    else notes.push_back(L"Tally data folder " + p + L" (from " + ini + L") is on another drive - copy it yourself.");
+                } else add(std::wstring(h) + L"\\" + p);
+            }
+        }
+        add(std::wstring(h) + L"\\Data");
+    }
+    return out;
+}
+// a profile / company SnapKit copied itself has "<folder>.snapkit-datashift" next to it: a second run adds to it instead of saving it aside
+static const wchar_t* DS_MARK = L".snapkit-datashift";
+static void dsMark(const std::wstring& dir) {
+    HANDLE h = CreateFileW(dsLong(dir + DS_MARK).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_HIDDEN, nullptr);
+    if (h != INVALID_HANDLE_VALUE) { const char* t = "Copied here by SnapKit data shift - Developed by Anis Ansari\r\n"; writeAll(h, t, (DWORD)strlen(t)); CloseHandle(h); }
+}
+static bool dsWriteReport(const std::wstring& path, const std::wstring& text) {
+    dsMkdirs(dirOf(path));
+    HANDLE h = CreateFileW(dsLong(path).c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    std::wstring t; for (wchar_t ch : text) { if (ch == L'\n') t += L"\r\n"; else t += ch; }
+    std::string u = "\xEF\xBB\xBF" + toUtf8(t); bool ok = writeAll(h, u.data(), (DWORD)u.size());
+    CloseHandle(h); return ok;
+}
+static std::wstring dsWingetExe() {
+    wchar_t e[MAX_PATH] = {0};
+    if (GetEnvironmentVariableW(L"SK_WINGET", e, MAX_PATH)) return _wcsicmp(e, L"none") == 0 ? L"" : std::wstring(e);
+    wchar_t f[MAX_PATH]; if (SearchPathW(nullptr, L"winget.exe", nullptr, MAX_PATH, f, nullptr)) return f;
+    wchar_t la[MAX_PATH] = {0};
+    if (GetEnvironmentVariableW(L"LOCALAPPDATA", la, MAX_PATH)) { std::wstring p = std::wstring(la) + L"\\Microsoft\\WindowsApps\\winget.exe"; if (fileExists(p)) return p; }
+    return L"";
+}
+static DWORD dsRunWait(const std::wstring& exe, const std::wstring& args) {
+    std::wstring cmd = L"\"" + exe + L"\" " + args;
+    std::wstring ext = exe.size() > 4 ? lower(exe.substr(exe.size() - 4)) : L"";
+    if (ext == L".cmd" || ext == L".bat") cmd = L"cmd.exe /d /c \"" + cmd + L"\"";
+    STARTUPINFOW si{}; si.cb = sizeof(si); PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) return 0xFFFFFFFFu;
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 1; GetExitCodeProcess(pi.hProcess, &code); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    return code;
+}
+
+static int cmdDatashift(const std::wstring& srcArg, const std::wstring& storeOpt, bool yes) {
+    const wchar_t* WHAT =
+        L"What moves: files in the user folders and app data (browsers, Outlook, Tally data).\n"
+        L"What does NOT move: installed programs (install them again - see the software list: snapkit datashift <source> --list-apps)\n"
+        L"and Windows itself: the new Windows keeps its own version and 32/64-bit - a restore or data shift never changes them.\n";
+    bool listOnly = g_opt.listApps, winget = g_opt.winget;
+    // ---- open the source
+    std::unique_ptr<DsSrc> src;
+    std::wstring sa = srcArg; while (sa.size() > 3 && (sa.back() == L'\\' || sa.back() == L'/')) sa.pop_back();
+    bool numSel = !sa.empty() && (sa[0] == L'#' || std::all_of(sa.begin(), sa.end(), [](wchar_t c) { return iswdigit(c) != 0; }));
+    DWORD at = GetFileAttributesW(sa.c_str());
+    std::wstring toRoot;
+    {
+        std::wstring t = g_opt.dsTo;
+        if (t.empty()) { wchar_t w[MAX_PATH] = {0}; GetWindowsDirectoryW(w, MAX_PATH); t = std::wstring(w, 2); }
+        wchar_t full[MAX_PATH * 2] = {0}; if (!GetFullPathNameW((t.size() == 2 && t[1] == L':' ? t + L"\\" : t).c_str(), MAX_PATH * 2, full, nullptr)) wcscpy(full, t.c_str());
+        toRoot = full; while (toRoot.size() > 2 && toRoot.back() == L'\\') toRoot.pop_back();
+        if (toRoot.size() == 3 && toRoot[1] == L':') toRoot.resize(2);
+    }
+    bool toRunning = toRoot.size() == 2 && hwIsRunning(toRoot);
+    if (numSel || (at != INVALID_FILE_ATTRIBUTES && !(at & FILE_ATTRIBUTE_DIRECTORY))) {
+        std::wstring sel = sa[0] == L'#' ? sa.substr(1) : sa;
+        if (!listOnly && !winget && !g_opt.dryRun) { if (int rc = requirePassword(L"data shift")) return rc; }
+        auto s = std::unique_ptr<DsSnapSrc>(new DsSnapSrc());
+        if (!openSnapFs(storeOpt, sel, *s->ir, s->v)) { epr(L"ERROR: snapshot %ls cannot be opened.\n", sel.c_str()); return g_lastErr ? g_lastErr : 55; }
+        s->snapshot = true; s->title = L"snapshot #" + sel + L" of " + std::wstring(s->ir->H.sourceLetter) + L" (" + fmtTime(s->ir->H.createdFileTime) + L")";
+        src = std::move(s);
+    } else {
+        if (at == INVALID_FILE_ATTRIBUTES) { epr(L"ERROR: source %ls not found (give a snapshot number, an old Windows drive like E: or a folder).\n", srcArg.c_str()); return 50; }
+        wchar_t full[MAX_PATH * 2] = {0}; GetFullPathNameW((sa.size() == 2 && sa[1] == L':' ? sa + L"\\" : sa).c_str(), MAX_PATH * 2, full, nullptr);
+        std::wstring r = full; while (r.size() > 2 && r.back() == L'\\') r.pop_back(); if (r.size() == 3 && r[1] == L':') r.resize(2);
+        if (r.size() == 2 && hwIsRunning(r)) { epr(L"ERROR: %ls is the Windows you are running now. Give the OLD Windows: its drive (e.g. E:), a folder like C:\\Windows.old, or a snapshot number.\n", r.c_str()); return 51; }
+        if (_wcsicmp(r.c_str(), toRoot.c_str()) == 0) { epr(L"ERROR: source and target are the same (%ls).\n", r.c_str()); return 51; }
+        auto s = std::unique_ptr<DsFolderSrc>(new DsFolderSrc()); s->root = r; s->title = r;
+        src = std::move(s);
+        enableBackupPrivilege();                      // read the old profiles even where their folder rights name the old users only
+    }
+    DsSrc& S = *src;
+    if (!S.isDir(L"Users") && !S.isDir(L"Windows")) { epr(L"ERROR: %ls has no Users or Windows folder - is it the old Windows drive?\n", S.title.c_str()); return 50; }
+    std::wstring sysLetter = L"C:"; int oldBits = 0;
+    std::wstring oldWin = dsOldWindows(S, sysLetter, oldBits);
+    HwWin nw; nw.root = toRoot; int newBits = 0; std::wstring newWin;
+    if (toRunning) { SYSTEM_INFO si; GetNativeSystemInfo(&si); newBits = si.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64 || si.wProcessorArchitecture == 12 ? 64 : 32; }
+    if (fileExists(toRoot + L"\\Windows\\System32\\config\\SOFTWARE") || toRunning) {
+        if (toRunning) {
+            HwApiReg a; a.base = L"SOFTWARE"; const std::wstring cv = L"Microsoft\\Windows NT\\CurrentVersion";
+            nw.product = a.str(cv, L"ProductName"); nw.build = a.str(cv, L"CurrentBuildNumber"); nw.buildNo = _wtoi(nw.build.c_str()); nw.bits = newBits;
+        } else { hwVersion(nw); newBits = nw.bits; }
+        newWin = nw.name();
+    }
+    if (!newBits) newBits = 64;
+
+    // ---- software list (old Windows' offline SOFTWARE hive + each user's NTUSER.DAT)
+    if (listOnly || winget) {
+        std::vector<DsProg> progs; std::set<std::wstring> seen; std::wstring tmp; HwFileReg sw;
+        if (!dsOpenHive(S, L"Windows\\System32\\config\\SOFTWARE", sw, tmp)) { epr(L"ERROR: no Windows\\System32\\config\\SOFTWARE in %ls - the software list needs the old Windows drive.\n", S.title.c_str()); return 58; }
+        dsUninstall(sw, DS_UNINST, oldBits == 32 ? L"32-bit" : L"64-bit", progs, seen, newBits);
+        if (oldBits != 32) dsUninstall(sw, std::wstring(L"WOW6432Node\\") + DS_UNINST, L"32-bit", progs, seen, newBits);
+        sw.r.close(); if (!tmp.empty()) DeleteFileW(tmp.c_str());
+        for (auto& u : dsOldUsers(S, sysLetter)) {
+            std::wstring t2; HwFileReg nt;
+            if (dsOpenHive(S, u.rel + L"\\NTUSER.DAT", nt, t2)) dsUninstall(nt, std::wstring(L"Software\\") + DS_UNINST, (L"user " + u.name).c_str(), progs, seen, newBits);
+            nt.r.close(); if (!t2.empty()) DeleteFileW(t2.c_str());
+        }
+        std::sort(progs.begin(), progs.end(), [](const DsProg& a, const DsProg& b) { return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0; });
+        std::set<std::wstring> live; if (toRunning) live = dsLiveWingetIds(newBits);
+        size_t free_ = 0; for (auto& p : progs) { if (!p.wid.empty()) { ++free_; p.installedNow = live.count(p.wid) > 0; } }
+        if (g_opt.tsv) {
+            for (auto& p : progs) pr(L"%ls\t%ls\t%ls\t%ls\t%ls\t%ls\n", p.name.c_str(), p.ver.c_str(), p.pub.c_str(), p.arch.c_str(), p.wid.c_str(), p.installedNow ? L"installed" : L"");
+            if (!winget) return 0;
+        } else {
+            pr(L"SnapKit data shift - software list  -  %ls\nOld Windows: %ls (%ls)\n\n%ls\n", SK_CREDIT, oldWin.c_str(), S.title.c_str(), WHAT);
+            pr(L"%-52ls %-16ls %-8ls %ls\n", L"Program", L"Version", L"Type", L"Reinstall");
+            for (auto& p : progs) {
+                std::wstring how = p.wid.empty() ? L"from the maker's site / your licence" : (p.installedNow ? L"already installed here (winget " + p.wid + L")" : L"free: winget install --id " + p.wid);
+                pr(L"%-52ls %-16ls %-8ls %ls\n", p.name.substr(0, 52).c_str(), p.ver.substr(0, 16).c_str(), p.arch.c_str(), how.c_str());
+            }
+            pr(L"\n%zu program(s) found on the old Windows; %zu of them can be installed again for free with winget.\n", progs.size(), free_);
+            if (oldBits == 64 && newBits == 32) pr(L"Note: the old Windows was 64-bit and this one is 32-bit - 64-bit-only programs cannot be installed here.\n");
+        }
+        if (!winget) return 0;
+        // ---- winget reinstall of the free apps
+        std::vector<std::wstring> ids; std::set<std::wstring> idSeen;
+        for (auto& p : progs) if (!p.wid.empty() && !p.installedNow && idSeen.insert(p.wid).second) ids.push_back(p.wid);
+        std::wstring wg = dsWingetExe();
+        if (wg.empty()) {
+            pr(L"\nwinget is not on this Windows (Windows 7 / 8 / older Windows 10 do not have it): install the programs above yourself.\n");
+            return 0;
+        }
+        if (ids.empty()) { pr(L"\nNothing to install with winget (no free app SnapKit knows, or all are installed already).\n"); return 0; }
+        pr(L"\nwinget will install %zu free app(s):\n", ids.size());
+        for (auto& id : ids) pr(L"  winget install --id %ls -e --silent --accept-package-agreements --accept-source-agreements\n", id.c_str());
+        if (g_opt.dryRun) { pr(L"Dry run - nothing installed.\n"); return 0; }
+        if (!yes) {
+            pr(L"Type YES to install them: "); wchar_t ans[16] = {0};
+            if (!fgetws(ans, 16, stdin) || wcsncmp(ans, L"YES", 3) != 0) { pr(L"Cancelled.\n"); return 1; }
+        }
+        int bad = 0;
+        for (auto& id : ids) {
+            pr(L"Installing %ls ...\n", id.c_str());
+            DWORD rc = dsRunWait(wg, L"install --id " + id + L" -e --silent --accept-package-agreements --accept-source-agreements --disable-interactivity");
+            if (rc == 0) pr(L"  OK: %ls\n", id.c_str());
+            else if (rc == 0x8A15002Bu) pr(L"  already installed: %ls\n", id.c_str());
+            else { ++bad; pr(L"  FAILED: %ls (winget exit 0x%08lX)\n", id.c_str(), (unsigned long)rc); }
+        }
+        pr(L"winget: %zu ok, %d failed.\n", ids.size() - bad, bad);
+        return bad ? 54 : 0;
+    }
+
+    // ---- users: old -> new
+    std::vector<DsUser> olds = dsOldUsers(S, sysLetter), users;
+    std::vector<std::wstring> notes;
+    if (!g_opt.users.empty()) {
+        for (auto& m : g_opt.users) {
+            size_t eq = m.find(L'='); std::wstring o = trim(eq == std::wstring::npos ? m : m.substr(0, eq)), n = trim(eq == std::wstring::npos ? m : m.substr(eq + 1));
+            auto it = std::find_if(olds.begin(), olds.end(), [&](const DsUser& u) { return _wcsicmp(u.name.c_str(), o.c_str()) == 0; });
+            if (it == olds.end()) {
+                std::wstring all; for (auto& u : olds) all += (all.empty() ? L"" : L", ") + u.name;
+                epr(L"ERROR: user '%ls' is not in %ls. Users found there: %ls\n", o.c_str(), S.title.c_str(), all.empty() ? L"(none)" : all.c_str()); return 57;
+            }
+            DsUser u = *it; u.newName = n.empty() ? u.name : n; users.push_back(u);
+        }
+    } else {
+        for (auto& u : olds) { DsUser x = u; x.newName = u.name; if (!dsProfileOf(toRoot, toRunning, u.name).empty()) users.push_back(x); }
+        if (users.empty() && olds.size() == 1 && toRunning) { DsUser x = olds[0]; x.newName = dsCurrentUser(); users.push_back(x); }
+        for (auto& u : olds) if (std::none_of(users.begin(), users.end(), [&](const DsUser& x) { return x.rel == u.rel; }))
+            notes.push_back(L"Old user " + u.name + L" has no user of the same name here - not copied (use --user " + u.name + L"=<new user>).");
+    }
+    for (auto& u : users) {
+        u.newProfile = dsProfileOf(toRoot, toRunning, u.newName);
+        if (u.newProfile.empty()) {
+            epr(L"ERROR: user '%ls' has no profile on %ls yet. Create the user and sign in once on the new Windows, then run the data shift again.\n", u.newName.c_str(), toRoot.c_str());
+            return 52;
+        }
+    }
+    std::vector<std::wstring> tally = g_opt.noAppdata ? std::vector<std::wstring>() : dsTallyData(S, sysLetter, notes);
+    if (users.empty() && tally.empty()) {
+        epr(L"ERROR: nothing to copy: no old user matches a user of %ls (old users: %zu). Use --user old=new.\n", toRoot.c_str(), olds.size()); return 52;
+    }
+
+    // ---- plan + copy (the same walk twice: dry first for sizes and free space, then for real)
+    std::wstring rep;
+    auto out = [&](const std::wstring& s) { pr(L"%ls", s.c_str()); rep += s; };
+    out(std::wstring(L"SnapKit data shift  -  ") + SK_CREDIT + L"\n");
+    out(L"From: " + S.title + L"  [" + oldWin + L"]\n");
+    out(L"To:   " + toRoot + (toRunning ? L" (this Windows)" : L"") + (newWin.empty() ? L"" : L"  [" + newWin + L"]") + L"\n\n" + WHAT + L"\n");
+    if (oldBits && newBits && oldBits != newBits && oldBits != 1) out(L"Note: old Windows " + std::to_wstring(oldBits) + L"-bit, this Windows " + std::to_wstring(newBits) + L"-bit (stays so).\n");
+    DsStats total; std::vector<std::wstring> detail; uint64_t sideCount = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        bool dry = pass == 0;
+        if (!dry && g_opt.dryRun) break;
+        if (!dry) {
+            ULARGE_INTEGER fb{}; std::wstring vr = toRoot.size() == 2 ? toRoot + L"\\" : toRoot + L"\\";
+            if (GetDiskFreeSpaceExW(vr.c_str(), &fb, nullptr, nullptr) && fb.QuadPart < total.bytes + (64ull << 20)) {
+                epr(L"ERROR: not enough free space on %ls: need %ls, free %ls.\n", toRoot.c_str(), gb(total.bytes).c_str(), gb(fb.QuadPart).c_str()); return 56;
+            }
+            if (!yes) {
+                pr(L"\nType YES to copy (existing files are never overwritten): "); wchar_t ans[16] = {0};
+                if (!fgetws(ans, 16, stdin) || wcsncmp(ans, L"YES", 3) != 0) { pr(L"Cancelled.\n"); return 1; }
+            }
+            out(L"\n---- copying\n");
+        }
+        DsStats all; std::vector<std::wstring> det;
+        auto run = [&](const std::wstring& label, const std::wstring& rel, const std::wstring& dst, bool unit, const wchar_t* ext) {
+            DsCtx c; c.src = &S; c.dry = dry; c.appUnit = unit;
+            dsTree(c, rel, dst, 0, ext);
+            wchar_t b[1024];
+            swprintf(b, 1024, L"  %-34ls %6llu file(s) %10ls%ls%ls%ls%ls\n", label.c_str(), (unsigned long long)c.st.files, gb(c.st.bytes).c_str(),
+                     c.st.same ? (L", " + std::to_wstring(c.st.same) + L" already there").c_str() : L"",
+                     c.st.newer ? (L", " + std::to_wstring(c.st.newer) + L" newer kept").c_str() : L"",
+                     c.st.renamed ? (L", " + std::to_wstring(c.st.renamed) + L" saved as (old PC)").c_str() : L"",
+                     c.st.failed ? (L", " + std::to_wstring(c.st.failed) + L" FAILED").c_str() : L"");
+            out(b);
+            all.files += c.st.files; all.bytes += c.st.bytes; all.same += c.st.same; all.newer += c.st.newer; all.renamed += c.st.renamed; all.failed += c.st.failed;
+            for (auto& d : c.detail) det.push_back(d);
+        };
+        for (auto& u : users) {
+            out(L"\nUser " + u.name + L" -> " + u.newName + L"  (" + u.newProfile + L")\n");
+            std::wstring t2; HwFileReg nt; bool haveNt = dsOpenHive(S, u.rel + L"\\NTUSER.DAT", nt, t2);
+            for (auto& f : DS_FOLDERS) {
+                std::wstring outside, rel = dsShellRel(haveNt ? &nt : nullptr, f, outside);
+                if (!outside.empty()) {
+                    std::wstring ex = outside;
+                    if (_wcsnicmp(ex.c_str(), L"%SystemDrive%", 13) == 0) ex = sysLetter + ex.substr(13);
+                    if (ex.size() > 3 && _wcsnicmp(ex.c_str(), sysLetter.c_str(), 2) == 0 && S.isDir(ex.substr(3))) { run(f.name + std::wstring(L" (was ") + outside + L")", ex.substr(3), u.newProfile + L"\\" + f.name, false, nullptr); continue; }
+                    if (dry) notes.push_back(std::wstring(f.name) + L" of " + u.name + L" was kept in " + outside + L" (outside the profile / on another drive) - copy it yourself.");
+                    rel = f.name;
+                }
+                if (!S.isDir(u.rel + L"\\" + rel)) continue;
+                run(_wcsicmp(rel.c_str(), f.name) ? std::wstring(f.name) + L" (was " + rel + L")" : std::wstring(f.name), u.rel + L"\\" + rel, u.newProfile + L"\\" + f.name, false, nullptr);
+            }
+            // Outlook .pst files the old Outlook used outside the profile (Search\Catalog lists them), on the old Windows drive
+            if (haveNt && !g_opt.noAppdata) {
+                std::set<std::wstring> psts;
+                for (auto& ver : nt.keys(L"Software\\Microsoft\\Office"))
+                    for (auto& v : nt.vals(L"Software\\Microsoft\\Office\\" + ver + L"\\Outlook\\Search\\Catalog")) {
+                        std::wstring lv = lower(v);
+                        if (lv.size() > 4 && lv.compare(lv.size() - 4, 4, L".pst") == 0) psts.insert(v);
+                    }
+                std::wstring profAbs = lower(sysLetter + L"\\" + u.rel + L"\\");
+                for (auto& p : psts) {
+                    if (lower(p).rfind(profAbs, 0) == 0) continue;               // inside the profile: copied with the folders
+                    if (p.size() > 3 && _wcsnicmp(p.c_str(), sysLetter.c_str(), 2) == 0 && S.isFile(p.substr(3))) {
+                        DsCtx c; c.src = &S; c.dry = dry; DsEnt e; S.stat(p.substr(3), e);
+                        std::wstring dd = u.newProfile + L"\\Documents\\Outlook Files\\from old PC";
+                        if (!dry) dsMkdirs(dd);
+                        dsFile(c, p.substr(3), e, dd + L"\\" + e.name);
+                        out(L"  Outlook .pst " + p + L" -> " + dd + L"\n");
+                        all.files += c.st.files; all.bytes += c.st.bytes; all.same += c.st.same; all.newer += c.st.newer; all.renamed += c.st.renamed; all.failed += c.st.failed;
+                        for (auto& d : c.detail) det.push_back(d);
+                    } else if (dry) notes.push_back(L"Outlook data file " + p + L" is not on the old Windows drive - copy it yourself.");
+                }
+            }
+            nt.r.close(); if (!t2.empty()) DeleteFileW(t2.c_str());
+            if (g_opt.noAppdata) continue;
+            for (auto& a : DS_APPS) {
+                std::wstring srel = u.rel + L"\\" + a.rel;
+                if (!S.isDir(srel)) continue;
+                std::wstring dst = u.newProfile + L"\\" + a.rel;
+                if (a.mode == 0) {
+                    if (dsIsDir(dst) && !dsDirEmpty(dst) && !fileExists(dst + DS_MARK)) {
+                        bool replaced = false;
+                        if (g_opt.replaceAppdata) {
+                            std::wstring bak = dst + L".before-datashift"; for (int i = 2; dsIsDir(bak) && i < 100; ++i) bak = dst + L".before-datashift " + std::to_wstring(i);
+                            if (dry) { replaced = true; if (pass == 0) notes.push_back(std::wstring(a.name) + L" of " + u.newName + L": the new profile will be renamed " + bak + L" and the old one copied in."); }
+                            else if (MoveFileExW(dsLong(dst).c_str(), dsLong(bak).c_str(), 0)) { replaced = true; out(std::wstring(L"  ") + a.name + L": new profile kept as " + bak + L"\n"); }
+                            else out(std::wstring(L"  ") + a.name + L" is open (error " + std::to_wstring(GetLastError()) + L"): close it and run again - old profile saved aside instead.\n");
+                        }
+                        if (!replaced) {
+                            std::wstring side = u.newProfile + L"\\SnapKit Data Shift\\" + a.name;
+                            if (dry) { ++sideCount; notes.push_back(std::wstring(a.name) + L" is already used on this Windows by " + u.newName + L": the old profile goes to " + side +
+                                L" (nothing mixed). To use it: close " + a.name + L", rename " + dst + L", move the saved folder there - or run again with --replace-appdata."); }
+                            run(std::wstring(a.name) + L" (saved aside)", srel, side, true, nullptr);
+                            continue;
+                        }
+                    }
+                    run(a.name, srel, dst, true, nullptr);
+                    if (!dry) dsMark(dst);
+                } else run(a.name, srel, dst, false, a.mode == 2 ? a.ext : nullptr);
+                if (a.mode == 2 && dry && _wcsicmp(a.ext, L".pst") == 0) {
+                    uint64_t ost = dsCount(S, srel, L".ost");
+                    if (ost) notes.push_back(std::to_wstring(ost) + L" Outlook .ost file(s) of " + u.name + L" not copied: an .ost is only a copy of the mailbox; Outlook downloads it again after you add the account.");
+                }
+            }
+        }
+        if (!tally.empty()) {
+            out(L"\nTally data (companies are copied whole; an existing company folder is never mixed)\n");
+            for (auto& t : tally) {
+                std::vector<DsEnt> kids; S.list(t, kids);
+                std::wstring dstData = toRoot + L"\\" + t;
+                for (auto& k : kids) {
+                    if (k.reparse) continue;
+                    if (!k.dir) { DsCtx c; c.src = &S; c.dry = dry; if (!dry) dsMkdirs(dstData); dsFile(c, t + L"\\" + k.name, k, dstData + L"\\" + k.name);
+                        all.files += c.st.files; all.bytes += c.st.bytes; all.same += c.st.same; all.newer += c.st.newer; all.renamed += c.st.renamed; all.failed += c.st.failed; for (auto& d : c.detail) det.push_back(d); continue; }
+                    std::wstring dst = dstData + L"\\" + k.name;
+                    if (dsIsDir(dst) && !dsDirEmpty(dst) && !fileExists(dst + DS_MARK)) {
+                        std::wstring side = toRoot + L"\\SnapKit Data Shift\\Tally\\" + t + L"\\" + k.name;
+                        if (dry) notes.push_back(L"Tally company " + k.name + L" already exists in " + dstData + L": the old one goes to " + side + L" (not mixed).");
+                        run(L"Tally " + t + L"\\" + k.name + L" (saved aside)", t + L"\\" + k.name, side, true, nullptr);
+                    } else { run(L"Tally " + t + L"\\" + k.name, t + L"\\" + k.name, dst, true, nullptr); if (!dry) dsMark(dst); }
+                }
+            }
+            if (dry) notes.push_back(L"Tally itself is a program: install TallyPrime / Tally.ERP 9 again and activate the licence; its data folder is " + toRoot + L"\\" + tally[0] + L".");
+        }
+        total = all;
+        detail = det;
+        wchar_t b[512];
+        swprintf(b, 512, L"\n%ls: %llu file(s) %ls to copy, %llu already there, %llu newer kept, %llu saved as \"(old PC)\", %llu failed.\n", dry ? L"Plan" : L"Done",
+                 (unsigned long long)all.files, gb(all.bytes).c_str(), (unsigned long long)all.same, (unsigned long long)all.newer, (unsigned long long)all.renamed, (unsigned long long)all.failed);
+        out(b);
+        if (dry) {
+            if (!users.empty() && !g_opt.noAppdata)
+                notes.push_back(L"Chrome / Edge saved passwords and cookies are locked to the old Windows user and usually do not open on a new Windows: turn on browser sync, or export the passwords on the old PC if it still starts. Firefox passwords move with its profile.");
+            if (!users.empty() && !g_opt.noAppdata) notes.push_back(L"Outlook accounts are not moved: add the account again, then File > Open > Outlook Data File for the .pst files.");
+            if (!notes.empty()) { out(L"\nNotes:\n"); for (auto& n : notes) out(L"  - " + n + L"\n"); }
+        }
+    }
+    size_t shown = 0;
+    if (!detail.empty()) { pr(L"\nKept / renamed / failed:\n"); for (auto& d : detail) { if (shown++ < 40) pr(L"  %ls\n", d.c_str()); } if (detail.size() > 40) pr(L"  ... %zu more in the report\n", detail.size() - 40); }
+    rep += L"\nKept / renamed / failed (" + std::to_wstring(detail.size()) + L"):\n"; for (auto& d : detail) rep += L"  " + d + L"\n";
+    if (g_opt.dryRun) {
+        pr(L"\nDry run - nothing was copied.\n");
+        if (!g_opt.outFile.empty()) dsWriteReport(g_opt.outFile, rep + L"\nDry run - nothing was copied.\n");
+        return 0;
+    }
+    std::wstring rp = g_opt.outFile;
+    if (rp.empty()) rp = users.empty() ? toRoot + L"\\SnapKit Data Shift\\SnapKit data shift report.txt" : users[0].newProfile + L"\\Desktop\\SnapKit data shift report.txt";
+    if (dsWriteReport(rp, rep)) pr(L"Report: %ls\n", rp.c_str()); else epr(L"WARNING: report %ls could not be written.\n", rp.c_str());
+    pr(L"Next: install your programs again - snapkit datashift %ls --list-apps (free ones: --winget).\n", srcArg.c_str());
+    return total.failed ? 53 : 0;
+}
+#else
+static int cmdDatashift(const std::wstring&, const std::wstring&, bool) { return 1; }
+#endif
 // built-in crypto self test (CI): SHA-256, PBKDF2 (CNG vs own), AES-GCM (NIST vectors + tamper), ECDSA, base32
 static int cmdSelftest() {
     int fails = 0;
@@ -5914,6 +6682,8 @@ L"  snapkit rescue on | off | status | simulate N      (Windows fails to start t
 L"  snapkit clone <srcdisk> <dstdisk> [--dryrun] [--yes] [--novss]   (copy a whole disk to a new disk / SSD; target is ERASED)\n"
 L"  snapkit hwfix <X:|auto|list> [--drivers <folder>] [--dryrun] [--yes] [--clear-mounts] [--undo]\n"
 L"                  (restored Windows on DIFFERENT hardware: disk drivers on at boot, DISM drivers, drive letter, boot files)\n"
+L"  snapkit datashift <#|E:|folder> [--user old=new ...] [--to X:] [--no-appdata] [--replace-appdata] [--report f] [--dryrun] [--yes]\n"
+L"                  | --list-apps [--tsv] | --winget [--dryrun] [--yes]   (user files + app data to a new Windows; programs do not move)\n"
 L"  snapkit report <file.pdf> [--lang en|ar]   (one-page health report: disks, snapshots, restores, audit, protection)\n"
 L"  snapkit telegram set --chat <id> [--pin P] (token: SK_TG_TOKEN) | test | on | off | status | clear   (alerts + /status /snapshot)\n"
 L"  snapkit shield on|off|status|threshold N|pause on|off|drives ..|protect-store|resume [pid]   (ransomware shield)\n"
@@ -5956,7 +6726,13 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--level" && i + 1 < argc) g_opt.level = argv[++i];
         else if (a == L"--threads" && i + 1 < argc) g_opt.threads = _wtoi(argv[++i]);
         else if (a == L"--for" && i + 1 < argc) g_opt.forDrive = argv[++i];
-        else if (a == L"--user" && i + 1 < argc) g_opt.user = argv[++i];
+        else if (a == L"--user" && i + 1 < argc) { g_opt.user = argv[++i]; g_opt.users.push_back(g_opt.user); }
+        else if (a == L"--to" && i + 1 < argc) g_opt.dsTo = argv[++i];
+        else if (a == L"--report" && i + 1 < argc) g_opt.outFile = argv[++i];
+        else if (a == L"--list-apps") g_opt.listApps = true;
+        else if (a == L"--winget") g_opt.winget = true;
+        else if (a == L"--replace-appdata") g_opt.replaceAppdata = true;
+        else if (a == L"--no-appdata") g_opt.noAppdata = true;
         else if (a == L"--pass" && i + 1 < argc) { passArg = decodePwText(argv[++i]); havePass = true; }
         else if (a == L"--no-recovery") g_opt.noRecovery = true;
         else if (a == L"--tsv") g_opt.tsv = true;
@@ -6066,6 +6842,7 @@ static int dispatch(const std::wstring& cmd, std::vector<std::wstring>& poss, co
     if (SKF_TELEGRAM && cmd == L"telegram") return cmdTelegram(poss);
     if (SKF_REPORT && cmd == L"report") return cmdReport(poss);
     if (SKF_CLONE && cmd == L"clone") { if (poss.size() < 2) { usage(); return 1; } return cmdClone(_wtoi(pos.c_str()), _wtoi(arg(1).c_str()), yes); }
+    if (SKF_DATASHIFT && cmd == L"datashift") { if (pos.empty()) { usage(); return 1; } return cmdDatashift(pos, store, yes); }
     if (SKF_HWFIX && cmd == L"hwfix") { if (pos.empty()) { usage(); return 1; } return cmdHwfix(pos, yes); }
     if (SKF_RESTDEL && cmd == L"restore-deleted") return cmdRestoreDeleted(store, poss, yes);
     if (SKF_HEALTH && (cmd == L"health" || cmd == L"check")) return cmdHealth();

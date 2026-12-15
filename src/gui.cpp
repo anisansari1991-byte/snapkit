@@ -62,6 +62,8 @@ enum Str {
     // 0.6
     S_CLONE, S_CLONE_INFO, S_CLONE_SRC, S_CLONE_DST, S_CLONE_CONFIRM,
     S_HWFIX, S_HWFIX_INFO, S_HWFIX_DRIVE, S_HWFIX_DRIVERS, S_HWFIX_CONFIRM,
+    S_DATASHIFT, S_DS_TITLE, S_DS_INFO, S_DS_STEP1, S_DS_STEP2, S_DS_TO, S_DS_APPDATA, S_DS_REPLACE, S_DS_PREVIEW, S_DS_COPY, S_DS_APPS,
+    S_DS_WINGET, S_DS_CONFIRM, S_DS_WINGET_CONFIRM, S_DS_NEED_SRC,
     S_COUNT
 };
 struct StrRow { Str id; const wchar_t* en; const wchar_t* ar; };
@@ -268,6 +270,22 @@ static const StrRow STRINGS[] = {
     {S_HWFIX_DRIVE, L"Drive of the restored Windows (e.g. E:):", L"قرص ويندوز المستعاد (مثلاً E:):"},
     {S_HWFIX_DRIVERS, L"Driver folder (optional):", L"مجلد برامج التشغيل (اختياري):"},
     {S_HWFIX_CONFIRM, L"Apply these changes to the restored Windows?", L"هل تريد تطبيق هذه التغييرات على ويندوز المستعاد؟"},
+    {S_DATASHIFT, L"Data shift...", L"نقل البيانات..."},
+    {S_DS_TITLE, L"Data shift wizard - old PC to new Windows", L"معالج نقل البيانات - من الجهاز القديم إلى ويندوز الجديد"},
+    {S_DS_INFO, L"Moves user files (Desktop, Documents, Downloads, Pictures, Music, Videos...) and app data (Chrome, Edge, Firefox, Outlook PST + signatures, Tally data) from a snapshot or an old Windows drive into this Windows, old user -> new user. Existing files are never overwritten (newer kept, older saved as \"(old PC)\"). Installed programs do NOT move: use the software list to install them again. Windows version and 32/64-bit stay as they are - a restore never changes them.",
+     L"ينقل ملفات المستخدم (سطح المكتب، المستندات، التنزيلات، الصور، الموسيقى، الفيديو...) وبيانات البرامج (Chrome وEdge وFirefox وملفات Outlook PST والتواقيع وبيانات Tally) من لقطة أو من قرص ويندوز قديم إلى ويندوز هذا، من المستخدم القديم إلى المستخدم الجديد. لا تتم الكتابة فوق أي ملف موجود (يُحتفظ بالأحدث، ويُحفظ الأقدم باسم \"(old PC)\"). البرامج المثبتة لا تنتقل: استخدم قائمة البرامج لتثبيتها من جديد. إصدار ويندوز و32/64 بت يبقيان كما هما - الاستعادة لا تغيّرهما أبداً."},
+    {S_DS_STEP1, L"1. Old Windows: snapshot number (e.g. 3), old drive (E:) or folder (C:\\Windows.old):", L"1. ويندوز القديم: رقم اللقطة (مثلاً 3) أو القرص القديم (E:) أو مجلد (C:\\Windows.old):"},
+    {S_DS_STEP2, L"2. Users old=new, separated by spaces (empty = same names):", L"2. المستخدمون قديم=جديد، مفصولون بمسافات (فارغ = نفس الأسماء):"},
+    {S_DS_TO, L"Copy to (empty = this Windows):", L"النسخ إلى (فارغ = ويندوز هذا):"},
+    {S_DS_APPDATA, L"Copy app data (browsers, Outlook, Tally)", L"نسخ بيانات البرامج (المتصفحات، Outlook، Tally)"},
+    {S_DS_REPLACE, L"Replace app profiles already used here (the new one is kept as a backup)", L"استبدال ملفات تعريف البرامج المستخدمة هنا (يُحتفظ بالجديد كنسخة احتياطية)"},
+    {S_DS_PREVIEW, L"3. Preview", L"3. معاينة"},
+    {S_DS_COPY, L"4. Copy now", L"4. انسخ الآن"},
+    {S_DS_APPS, L"Software list", L"قائمة البرامج"},
+    {S_DS_WINGET, L"Reinstall free apps", L"إعادة تثبيت البرامج المجانية"},
+    {S_DS_CONFIRM, L"Copy these files now? Existing files are never overwritten.", L"هل تريد نسخ هذه الملفات الآن؟ لا تتم الكتابة فوق أي ملف موجود."},
+    {S_DS_WINGET_CONFIRM, L"Install these free apps with winget now?", L"هل تريد تثبيت هذه البرامج المجانية باستخدام winget الآن؟"},
+    {S_DS_NEED_SRC, L"Enter the old Windows first (snapshot number, drive or folder).", L"أدخل ويندوز القديم أولاً (رقم اللقطة أو القرص أو المجلد)."},
 };
 static int g_lang = 0;                       // 0 English, 1 Arabic
 static const wchar_t* T(Str id) {
@@ -380,7 +398,7 @@ static std::vector<std::wstring> splitTab(const std::wstring& s) {
 
 // ---------------------------------------------------------------- main window state
 enum { ID_LIST = 100, ID_LOG, ID_STATUS, ID_BTN0 = 200 };
-static const Str BUTTONS[] = { S_REFRESH, S_CREATE, S_VERIFY, S_RESTORE, S_BROWSE, S_DELETE, S_LABEL, S_LOCK, S_PASSWORD, S_STORES, S_SETTINGS, S_HEALTH, S_DIFF, S_AUDIT, S_PROTECT, S_ABOUT, S_LANG };
+static const Str BUTTONS[] = { S_REFRESH, S_CREATE, S_VERIFY, S_RESTORE, S_BROWSE, S_DELETE, S_LABEL, S_LOCK, S_PASSWORD, S_STORES, S_SETTINGS, S_HEALTH, S_DIFF, S_AUDIT, S_PROTECT, S_DATASHIFT, S_ABOUT, S_LANG };
 static const int NBUTTONS = sizeof(BUTTONS) / sizeof(BUTTONS[0]);
 static HWND g_main, g_list, g_log, g_status, g_btn[NBUTTONS];
 static HFONT g_font, g_mono;
@@ -1235,6 +1253,70 @@ static void actAudit() {
     };
     runModal(g_main, ui.d, st);
 }
+// ---- 0.6: Data shift wizard (old snapshot / old Windows drive -> this Windows; programs do not move)
+struct DsUi { HWND d = nullptr, appdata = nullptr, replace = nullptr, credit = nullptr; };
+static std::wstring dsArgs(const std::vector<std::wstring>& v, bool appdata, bool replace) {
+    auto tr = [](std::wstring s) { while (!s.empty() && (s.back() == L' ' || s.back() == L'\t')) s.pop_back(); size_t i = 0; while (i < s.size() && (s[i] == L' ' || s[i] == L'\t')) ++i; return s.substr(i); };
+    std::wstring a = L"datashift " + quoteArg(tr(v.size() > 0 ? v[0] : L""));
+    std::wstring u = v.size() > 1 ? v[1] : L"", cur;
+    for (size_t i = 0; i <= u.size(); ++i) {
+        if (i == u.size() || u[i] == L' ' || u[i] == L',' || u[i] == L';' || u[i] == L'\t') { if (!cur.empty()) a += L" --user " + quoteArg(cur); cur.clear(); }
+        else cur += u[i];
+    }
+    if (v.size() > 2 && !tr(v[2]).empty()) a += L" --to " + quoteArg(tr(v[2]));
+    if (!appdata) a += L" --no-appdata";
+    if (replace) a += L" --replace-appdata";
+    return a;
+}
+static HWND buildDatashiftDialog(DlgState& st, DsUi& ui) {
+    int W = 760, H = 470, y = 12;
+    ui.d = newDialog(g_main, T(S_DS_TITLE), W, H, &st);
+    addCtl(ui.d, L"STATIC", T(S_DS_INFO), 0, 12, y, W - 24, 92, -1); y += 98;
+    const Str labels[] = { S_DS_STEP1, S_DS_STEP2, S_DS_TO };
+    for (auto l : labels) {
+        addCtl(ui.d, L"STATIC", T(l), 0, 12, y, W - 24, 20, -1);
+        st.edits.push_back(addCtl(ui.d, L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, 12, y + 20, W - 24, 24, -1, WS_EX_CLIENTEDGE)); y += 52;
+    }
+    ui.appdata = addCtl(ui.d, L"BUTTON", T(S_DS_APPDATA), WS_TABSTOP | BS_AUTOCHECKBOX, 12, y, W - 24, 22, 320); y += 26;
+    SendMessageW(ui.appdata, BM_SETCHECK, BST_CHECKED, 0);
+    ui.replace = addCtl(ui.d, L"BUTTON", T(S_DS_REPLACE), WS_TABSTOP | BS_AUTOCHECKBOX, 12, y, W - 24, 22, 321); y += 30;
+    ui.credit = addCtl(ui.d, L"STATIC", T(S_FOOTER), 0, 12, H - 80, W - 24, 20, -1);
+    const std::pair<int, Str> btns[] = { {300, S_DS_PREVIEW}, {301, S_DS_COPY}, {302, S_DS_APPS}, {303, S_DS_WINGET}, {IDCANCEL, S_CLOSE} };
+    int x = 12, bw = (W - 24 - 4 * 8) / 5;
+    for (auto& b : btns) { addCtl(ui.d, L"BUTTON", T(b.second), WS_TABSTOP | (b.first == 300 ? BS_DEFPUSHBUTTON : 0), x, H - 50, bw, 32, b.first); x += bw + 8; }
+    return ui.d;
+}
+static void actDatashift() {
+    DlgState st; DsUi ui;
+    buildDatashiftDialog(st, ui);
+    st.onCommand = [&](HWND h, int id) {
+        if (id == IDCANCEL) return true;
+        if (id < 300 || id > 303) return false;          // check boxes
+        if (st.values.empty() || st.values[0].find_first_not_of(L" \t") == std::wstring::npos) { msg(h, T(S_DS_NEED_SRC), MB_ICONINFORMATION); return false; }
+        bool appdata = SendMessageW(ui.appdata, BM_GETCHECK, 0, 0) == BST_CHECKED, replace = SendMessageW(ui.replace, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        std::wstring args = dsArgs(st.values, appdata, replace), src = L"datashift " + quoteArg(st.values[0]), o, plan; int rc = 0;
+        HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
+        if (id == 300) { rc = runEngine(args + L" --dryrun", o); SetCursor(old); textDialog(h, T(S_DS_PREVIEW), rc ? F(S_FAILED, rc) + L"\n" + o : o); return false; }
+        if (id == 302) { rc = runEngine(src + L" --list-apps", o); SetCursor(old); textDialog(h, T(S_DS_APPS), rc ? F(S_FAILED, rc) + L"\n" + o : o); return false; }
+        if (id == 301) {
+            rc = runEngine(args + L" --dryrun", plan); SetCursor(old);
+            if (rc) { textDialog(h, T(S_DS_TITLE), F(S_FAILED, rc) + L"\n" + plan); return false; }
+            if (msg(h, plan.substr(plan.size() > 1500 ? plan.size() - 1500 : 0) + L"\n\n" + T(S_DS_CONFIRM), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return false;
+            EnvList env;
+            if (iswdigit(st.values[0][0]) || st.values[0][0] == L'#') { if (!passwordEnv(h, env)) return false; }
+            old = SetCursor(LoadCursor(nullptr, IDC_WAIT)); rc = runEngine(args + L" --yes", o, env); SetCursor(old);
+        } else {
+            rc = runEngine(src + L" --winget --dryrun", plan); SetCursor(old);
+            if (rc || plan.find(L"winget install --id") == std::wstring::npos) { textDialog(h, T(S_DS_WINGET), rc ? F(S_FAILED, rc) + L"\n" + plan : plan); return false; }
+            if (msg(h, plan.substr(plan.size() > 1500 ? plan.size() - 1500 : 0) + L"\n\n" + T(S_DS_WINGET_CONFIRM), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return false;
+            old = SetCursor(LoadCursor(nullptr, IDC_WAIT)); rc = runEngine(src + L" --winget --yes", o); SetCursor(old);
+        }
+        appendLog(o);
+        textDialog(h, T(S_DS_TITLE), (rc ? F(S_FAILED, rc) : std::wstring(T(S_DONE))) + L"\n" + o);
+        return false;
+    };
+    runModal(g_main, ui.d, st);
+}
 static void actAbout() { msg(g_main, T(S_ABOUT_TEXT), MB_ICONINFORMATION); }
 
 // browse files inside a snapshot + extract
@@ -1320,6 +1402,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             case S_DIFF: actDiff(); break;
             case S_AUDIT: actAudit(); break;
             case S_PROTECT: actProtect(); break;
+            case S_DATASHIFT: actDatashift(); break;
             case S_ABOUT: actAbout(); break;
             case S_LANG: setLanguage(g_lang ? 0 : 1); break;
             default: break;
@@ -1488,6 +1571,26 @@ static int selftest(const std::wstring& logPath) {
               ListView_GetItemCount(ui.list) == 2 && rows[0][3] == L"delete");
         DestroyWindow(d);
     }
+    for (int lang = 0; lang < 2; ++lang) {
+        setLanguage(lang);
+        const wchar_t* L_ = lang ? L"Arabic" : L"English";
+        auto isRtl = [](HWND h) { return (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_LAYOUTRTL) != 0; };
+        HWND mb = btnOf(S_DATASHIFT);
+        DlgState st; DsUi ui; HWND d = buildDatashiftDialog(st, ui);
+        bool ok = mb && text(mb) == T(S_DATASHIFT) && isRtl(mb) == (lang == 1) && d && text(d) == T(S_DS_TITLE) && isRtl(d) == (lang == 1) &&
+                  st.edits.size() == 3 && GetDlgItem(d, 300) && GetDlgItem(d, 301) && GetDlgItem(d, 302) && GetDlgItem(d, 303) &&
+                  text(GetDlgItem(d, 302)) == T(S_DS_APPS) && ui.appdata == GetDlgItem(d, 320) && ui.replace == GetDlgItem(d, 321) &&
+                  SendMessageW(ui.appdata, BM_GETCHECK, 0, 0) == BST_CHECKED && SendMessageW(ui.replace, BM_GETCHECK, 0, 0) == BST_UNCHECKED &&
+                  isRtl(ui.appdata) == (lang == 1) && text(ui.credit).find(CREDIT) != std::wstring::npos && text(ui.credit).find(EMAIL) != std::wstring::npos;
+        check((std::wstring(L"0.6: Data shift wizard (old snapshot / drive, users, app data, preview, copy, software list, winget) - ") + L_).c_str(), ok);
+        check((std::wstring(L"0.6: Data shift wizard says programs do not move + version/bitness unchanged - ") + L_).c_str(),
+              wcsstr(STRINGS[S_DS_INFO].en, L"programs do NOT move") && wcsstr(STRINGS[S_DS_INFO].en, L"32/64-bit") && wcsstr(STRINGS[S_DS_INFO].ar, L"32/64") &&
+              wcslen(T(S_DS_INFO)) > 150 && *STRINGS[S_DS_CONFIRM].ar && *STRINGS[S_DS_WINGET_CONFIRM].ar);
+        DestroyWindow(d);
+    }
+    check(L"0.6: Data shift wizard command line",
+          dsArgs({L" E: ", L"anis=anis2  old", L""}, true, false) == L"datashift \"E:\" --user \"anis=anis2\" --user \"old\"" &&
+          dsArgs({L"3", L"", L"T:\\new"}, false, true) == L"datashift \"3\" --to \"T:\\new\" --no-appdata --replace-appdata");
     setLanguage(0);
     check(L"0.5b: About names zstd licence", std::wstring(STRINGS[S_ABOUT_TEXT].en).find(L"zstd") != std::wstring::npos && std::wstring(STRINGS[S_ABOUT_TEXT].ar).find(L"zstd") != std::wstring::npos);
     wchar_t buf[64]; swprintf(buf, 64, L"%d failure(s)", fails); put(buf);
