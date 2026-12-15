@@ -16,6 +16,10 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include <map>
+#include <cstdarg>
+#include <cstdlib>
+#include <cwctype>
 #include "setup_res.h"
 
 using std::wstring;
@@ -27,7 +31,101 @@ static bool    g_os64 = false;
 static wstring dirOf(const wstring& p) { size_t i = p.find_last_of(L"\\/"); return i == wstring::npos ? L"." : p.substr(0, i); }
 static bool exists(const wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
 
-static wstring ask(const wchar_t* prompt, const wchar_t* def) {
+// ---- 0.6: silent install / mass deploy (config file, log file, dry run) --------------
+static bool    g_silent = false;   // /silent: no questions, answers from the deploy config (or defaults), no pauses
+static bool    g_dry    = false;   // /dryrun: check the config and show the plan, change nothing
+static FILE*   g_logf   = nullptr; // /log <file>: everything shown is also written here (UTF-8)
+static std::map<wstring, wstring> g_cfg;   // deploy config, keys lower-case
+static void logRaw(const char* b, size_t n) { if (g_logf) { fwrite(b, 1, n, g_logf); fflush(g_logf); } }
+static void outw(const wchar_t* fmt, ...) {
+    std::vector<wchar_t> buf(512);
+    for (;;) {
+        va_list a; va_start(a, fmt); int n = vswprintf(buf.data(), buf.size(), fmt, a); va_end(a);
+        if (n >= 0 && (size_t)n < buf.size()) { buf.resize(n + 1); break; }
+        if (buf.size() > (1u << 20)) { buf[buf.size() - 1] = 0; break; }
+        buf.resize(buf.size() * 2);
+    }
+    fputws(buf.data(), stdout); fflush(stdout);
+    if (g_logf) {
+        int len = (int)wcslen(buf.data());
+        int m = WideCharToMultiByte(CP_UTF8, 0, buf.data(), len, nullptr, 0, nullptr, nullptr);
+        std::string u(m, 0); WideCharToMultiByte(CP_UTF8, 0, buf.data(), len, &u[0], m, nullptr, nullptr);
+        logRaw(u.data(), u.size());
+    }
+}
+#define wprintf outw
+static void pauseI() { if (!g_silent) system("pause"); }
+static int finish(int code) {
+    if (g_silent || g_dry) wprintf(L"SnapKit Setup finished with exit code %d.\n", code);
+    if (g_logf) { fclose(g_logf); g_logf = nullptr; }
+    return code;
+}
+static int cfgFail() { wprintf(L"  ! Setup stopped: fix the deploy config and run it again (exit code 10).\n"); return finish(10); }
+static wstring trimW(const wstring& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && iswspace(s[a])) a++;
+    while (b > a && iswspace(s[b - 1])) b--;
+    return s.substr(a, b - a);
+}
+static wstring lowerW(wstring s) { for (auto& c : s) c = (wchar_t)towlower(c); return s; }
+// INI-style deploy config: key=value lines, ";" or "#" comments, [sections] ignored. UTF-8 (BOM ok) or UTF-16LE.
+static bool loadConfig(const wstring& path, wstring& err) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) { err = L"config file not found: " + path; return false; }
+    std::string raw; char b[4096]; DWORD n = 0;
+    while (ReadFile(h, b, sizeof(b), &n, nullptr) && n) raw.append(b, n);
+    CloseHandle(h);
+    wstring text;
+    if (raw.size() >= 2 && (unsigned char)raw[0] == 0xFF && (unsigned char)raw[1] == 0xFE) text.assign((const wchar_t*)(raw.data() + 2), (raw.size() - 2) / 2);
+    else {
+        size_t off = (raw.size() >= 3 && (unsigned char)raw[0] == 0xEF && (unsigned char)raw[1] == 0xBB && (unsigned char)raw[2] == 0xBF) ? 3 : 0;
+        int m = MultiByteToWideChar(CP_UTF8, 0, raw.data() + off, (int)(raw.size() - off), nullptr, 0);
+        text.assign(m, 0); MultiByteToWideChar(CP_UTF8, 0, raw.data() + off, (int)(raw.size() - off), &text[0], m);
+    }
+    static const wchar_t* known[] = { L"protect", L"store", L"storegb", L"dailytime" };
+    size_t pos = 0; int lineNo = 0;
+    while (pos <= text.size()) {
+        size_t e = text.find(L'\n', pos); if (e == wstring::npos) e = text.size();
+        wstring line = trimW(text.substr(pos, e - pos)); pos = e + 1; lineNo++;
+        if (line.empty() || line[0] == L';' || line[0] == L'#' || line[0] == L'[') { if (e == text.size()) break; continue; }
+        size_t eq = line.find(L'=');
+        if (eq == wstring::npos) { err = L"line " + std::to_wstring(lineNo) + L" is not key=value: " + line; return false; }
+        wstring k = lowerW(trimW(line.substr(0, eq))), v = trimW(line.substr(eq + 1));
+        bool ok = false; for (auto kk : known) if (k == kk) ok = true;
+        if (!ok) { err = L"unknown setting on line " + std::to_wstring(lineNo) + L": " + k + L" (known: Protect, Store, StoreGB, DailyTime)"; return false; }
+        g_cfg[k] = v;
+        if (e == text.size()) break;
+    }
+    return true;
+}
+static const char* kDeployTemplate =
+    "; SnapKit silent install / mass deploy config\r\n"
+    "; SnapKit - Developed by Anis Ansari - anis.ansari1991@gmail.com\r\n"
+    ";\r\n"
+    "; Use (as administrator, for example from a GPO startup script, PsExec or PDQ Deploy Free):\r\n"
+    ";   SnapKitSetup.exe /silent /config snapkit-deploy.ini /log C:\\Windows\\Temp\\SnapKitSetup.log\r\n"
+    "; A file named snapkit-deploy.ini next to SnapKitSetup.exe is used automatically with /silent.\r\n"
+    "; Put boot.wim + boot.sdi next to SnapKitSetup.exe to skip building the restore system on every PC.\r\n"
+    "; Add /dryrun to check this file on a PC without changing anything.\r\n"
+    "; Exit codes: 0 ok, 1 not administrator, 2-4 an install step failed, 5 first snapshot failed, 10 config error.\r\n"
+    "[SnapKit]\r\n"
+    "; drives to protect, for example C  or  C,D\r\n"
+    "Protect=C\r\n"
+    "; where snapshots are kept: auto (cross-store on PCs with 2 disks, else the hidden partition),\r\n"
+    ";   hidden, cross, or a drive letter such as E (second HDD or USB hard disk, NTFS)\r\n"
+    "Store=auto\r\n"
+    "; GB for the hidden store partition: auto (the suggested size) or a number\r\n"
+    "StoreGB=auto\r\n"
+    "; daily automatic snapshot time HH:MM (24-hour), or none\r\n"
+    "DailyTime=20:00\r\n";
+
+static wstring ask(const wchar_t* prompt, const wchar_t* def, const wchar_t* key = nullptr) {
+    if (g_silent) {
+        wstring v = def;
+        if (key) { auto it = g_cfg.find(key); if (it != g_cfg.end() && !it->second.empty()) v = it->second; }
+        wprintf(L"%ls: %ls\n", prompt, v.c_str());
+        return v;
+    }
     wprintf(L"%ls [%ls]: ", prompt, def); fflush(stdout);
     wchar_t buf[256] = {0};
     if (!fgetws(buf, 256, stdin)) return def;
@@ -56,7 +154,7 @@ static DWORD run(const wstring& cmdline, wstring* out = nullptr, bool echo = tru
     std::string acc; char b[4096]; DWORD n;
     while (ReadFile(rd, b, sizeof(b), &n, nullptr) && n) {
         acc.append(b, n);
-        if (echo) { fwrite(b, 1, n, stdout); fflush(stdout); }
+        if (echo) { fwrite(b, 1, n, stdout); fflush(stdout); logRaw(b, n); }
     }
     CloseHandle(rd);
     WaitForSingleObject(pi.hProcess, INFINITE);
@@ -161,14 +259,74 @@ static bool buildFromWinRE(const wstring& work, const wstring& exeName, wstring&
     return true;
 }
 
-int wmain() {
+int wmain(int argc, wchar_t** argv) {
     SetConsoleTitleW(L"SnapKit Setup");
+    // ---- 0.6 switches: /silent /config <file> /log <file> /dryrun /makeconfig <file> /help ----
+    wstring cfgPath, logPath, makeCfg; bool help = false;
+    for (int i = 1; i < argc; i++) {
+        wstring a = lowerW(argv[i]);
+        if (!a.empty() && a[0] == L'-') a[0] = L'/';
+        if (a == L"/silent" || a == L"/s" || a == L"/q" || a == L"/quiet") g_silent = true;
+        else if (a == L"/dryrun") g_dry = true;
+        else if (a == L"/config" && i + 1 < argc) cfgPath = argv[++i];
+        else if (a == L"/log" && i + 1 < argc) logPath = argv[++i];
+        else if (a == L"/makeconfig" && i + 1 < argc) makeCfg = argv[++i];
+        else if (a == L"/help" || a == L"/?" || a == L"/h") help = true;
+        else { fwprintf(stdout, L"Unknown option: %ls  (SnapKitSetup.exe /help)\n", argv[i]); return 10; }
+    }
+    if (!logPath.empty()) {
+        g_logf = _wfopen(logPath.c_str(), L"wb");
+        if (!g_logf) { fwprintf(stdout, L"Cannot write the log file %ls\n", logPath.c_str()); return 10; }
+    }
     wprintf(L"==============================================\n"
             L"   SnapKit Setup 0.5c -  snapshot & restore\n"
             L"   Developed by Anis Ansari\n"
             L"   Contact: anis.ansari1991@gmail.com\n"
             L"==============================================\n\n");
-    if (!isAdmin()) { wprintf(L"Please right-click SnapKitSetup.exe and choose 'Run as administrator'.\n"); system("pause"); return 1; }
+    if (help) {
+        wprintf(L"Usage:\n"
+                L"  SnapKitSetup.exe                         interactive setup (asks questions)\n"
+                L"  SnapKitSetup.exe /silent [/config file.ini] [/log file.txt] [/dryrun]\n"
+                L"      silent install / mass deploy: no questions, answers from the config file\n"
+                L"      (snapkit-deploy.ini next to the exe is used automatically), defaults otherwise\n"
+                L"  SnapKitSetup.exe /makeconfig file.ini    write a commented example config\n"
+                L"  /dryrun  check the config and show what would be done, change nothing\n"
+                L"Exit codes: 0 ok, 1 not administrator, 2-4 install step failed, 5 first snapshot failed, 10 config error\n");
+        return finish(0);
+    }
+    if (!makeCfg.empty()) {
+        if (!writeText(makeCfg, kDeployTemplate)) { wprintf(L"  ! could not write %ls\n", makeCfg.c_str()); return finish(10); }
+        wprintf(L"Example deploy config written: %ls\n", makeCfg.c_str());
+        return finish(0);
+    }
+    if (g_silent || g_dry) {
+        wchar_t me[MAX_PATH]; GetModuleFileNameW(nullptr, me, MAX_PATH);
+        wstring autoCfg = dirOf(me) + L"\\snapkit-deploy.ini";
+        if (cfgPath.empty() && exists(autoCfg)) cfgPath = autoCfg;
+        wprintf(L"Mode: %ls%ls\n", g_silent ? L"silent install" : L"interactive", g_dry ? L" (dry run - nothing will be changed)" : L"");
+        if (!cfgPath.empty()) {
+            wstring err;
+            if (!loadConfig(cfgPath, err)) { wprintf(L"  ! deploy config: %ls\n", err.c_str()); return cfgFail(); }
+            wprintf(L"Deploy config: %ls\n", cfgPath.c_str());
+        } else wprintf(L"Deploy config: none (defaults: Protect=C, Store=auto, StoreGB=auto, DailyTime=20:00)\n");
+        // check values that the questions below cannot catch
+        auto st = g_cfg.find(L"store");
+        if (st != g_cfg.end()) {
+            wstring v = lowerW(st->second);
+            bool letter = (v.size() == 1 || (v.size() == 2 && v[1] == L':')) && iswalpha(v[0]);
+            if (!(v == L"auto" || v == L"hidden" || v == L"cross" || letter)) { wprintf(L"  ! Store=%ls is not valid (auto, hidden, cross or a drive letter).\n", st->second.c_str()); return cfgFail(); }
+        }
+        auto gbIt = g_cfg.find(L"storegb");
+        if (gbIt != g_cfg.end()) {
+            wstring v = lowerW(gbIt->second);
+            if (v == L"auto" || v.empty()) g_cfg.erase(gbIt);
+            else { for (wchar_t c : v) if (!iswdigit(c)) { wprintf(L"  ! StoreGB=%ls is not a number (or auto).\n", gbIt->second.c_str()); return cfgFail(); } }
+        }
+        auto dt = g_cfg.find(L"dailytime");
+        if (dt != g_cfg.end()) { wstring v = lowerW(dt->second); if (v == L"none" || v == L"off" || v == L"no" || v == L"n") dt->second = L"N"; }
+        wprintf(L"\n");
+    }
+    if (!isAdmin()) { wprintf(L"Please right-click SnapKitSetup.exe and choose 'Run as administrator'.\n"); pauseI(); return finish(1); }
 
     wchar_t wd[MAX_PATH]; GetWindowsDirectoryW(wd, MAX_PATH); g_win = wd;
     SYSTEM_INFO si; GetNativeSystemInfo(&si);
@@ -176,7 +334,7 @@ int wmain() {
     BOOL wow = FALSE; IsWow64Process(GetCurrentProcess(), &wow);
     g_sys = g_win + (wow ? L"\\Sysnative" : L"\\System32");
     if (si.wProcessorArchitecture != PROCESSOR_ARCHITECTURE_AMD64 && si.wProcessorArchitecture != PROCESSOR_ARCHITECTURE_INTEL) {
-        wprintf(L"This processor type is not supported (only x86 / x64).\n"); system("pause"); return 1;
+        wprintf(L"This processor type is not supported (only x86 / x64).\n"); pauseI(); return finish(1);
     }
     wstring exeName = g_os64 ? L"snapkit64.exe" : L"snapkit32.exe";
     wprintf(L"Windows: %ls-bit\n\n", g_os64 ? L"64" : L"32");
@@ -196,7 +354,7 @@ int wmain() {
     wstring protect, drive;
     uint64_t usedGB = 0;
     for (;;) {
-        wstring in = ask(L"Drives to protect (example: C  or  C,D)", L"C");
+        wstring in = ask(L"Drives to protect (example: C  or  C,D)", L"C", L"protect");
         protect.clear(); usedGB = 0; bool bad = false;
         for (wchar_t c : in) {
             if (!iswalpha(c)) continue;
@@ -210,6 +368,7 @@ int wmain() {
             wprintf(L"  %lc: uses %llu GB\n", c, (unsigned long long)u);
         }
         if (!bad && !protect.empty()) break;
+        if (g_silent) return cfgFail();
     }
     drive = protect.substr(0, 1);               // the hidden partition is taken from the first drive
     uint64_t freeGB = 0; usedGBof(drive[0], &freeGB);
@@ -224,6 +383,16 @@ int wmain() {
     }
     bool twoDisks = !otherDrives.empty();
     wstring where, mode;
+    if (g_silent) {   // Store=auto | hidden | cross | <letter>  ->  the menu answer
+        wstring v = lowerW(g_cfg.count(L"store") ? g_cfg[L"store"] : L"auto");
+        bool letter = v != L"auto" && v != L"hidden" && v != L"cross";
+        if (letter) g_cfg[L"_ext"] = wstring(1, (wchar_t)towupper(v[0]));
+        if (twoDisks) g_cfg[L"_where"] = letter ? L"3" : (v == L"hidden" ? L"2" : L"1");
+        else {
+            if (v == L"cross") wprintf(L"  note: Store=cross needs protected drives on two disks; using the hidden partition.\n");
+            g_cfg[L"_where"] = letter ? L"2" : L"1";
+        }
+    }
     if (twoDisks) {
         wprintf(L"\nYour drives are on two disks. Where should snapshots be kept?\n"
                 L"  1 = cross-store (recommended): snapshots of %ls go to the hidden part of %ls:'s disk,\n"
@@ -231,14 +400,14 @@ int wmain() {
                 L"  2 = all on one disk: hidden partition on %ls:\n"
                 L"  3 = another drive: a third HDD or a USB hard disk\n",
                 otherDrives.c_str(), drive.c_str(), drive.c_str(), otherDrives.substr(0, 2).c_str(), drive.c_str());
-        where = ask(L"Choose 1, 2 or 3", L"1");
+        where = ask(L"Choose 1, 2 or 3", L"1", L"_where");
         if (where == L"1") mode = L"cross";
         where = where == L"3" ? L"2" : L"1";
     } else {
         wprintf(L"\nWhere should snapshots be kept?\n"
                 L"  1 = hidden partition on %ls: (simple, always available)\n"
                 L"  2 = another drive: second internal HDD or USB hard disk (safer if %ls:'s disk fails)\n", drive.c_str(), drive.c_str());
-        where = ask(L"Choose 1 or 2", L"1");
+        where = ask(L"Choose 1 or 2", L"1", L"_where");
     }
     wstring ext, gb;
     // compressed snapshots (~70% of used) + restore system (~1 GB); in cross-store mode the hidden part only holds the other disk's drives
@@ -246,50 +415,59 @@ int wmain() {
     if (mode == L"cross") usedGB = otherUsedGB;
     if (where == L"2") {
         for (;;) {
-            ext = ask(L"Drive letter for snapshots (example: E)", L"");
-            if (ext.empty()) continue;
+            ext = ask(L"Drive letter for snapshots (example: E)", L"", L"_ext");
+            if (ext.empty()) { if (g_silent) return cfgFail(); continue; }
             wchar_t c = (wchar_t)towupper(ext[0]); ext = wstring(1, c);
             wchar_t root[4] = { c, L':', L'\\', 0 };
             wchar_t fs[32] = {0};
-            if (!GetVolumeInformationW(root, nullptr, 0, nullptr, nullptr, nullptr, fs, 32)) { wprintf(L"  ! drive %lc: not found.\n", c); continue; }
-            if (protect.find(c) != wstring::npos) { wprintf(L"  ! %lc: is being protected - snapshots must go to a different drive.\n", c); continue; }
-            if (_wcsnicmp(fs, L"FAT", 3) == 0) { wprintf(L"  ! %lc: is %ls (max 4 GB per file). Format it as NTFS first.\n", c, fs); continue; }
+            if (!GetVolumeInformationW(root, nullptr, 0, nullptr, nullptr, nullptr, fs, 32)) { wprintf(L"  ! drive %lc: not found.\n", c); if (g_silent) return cfgFail(); continue; }
+            if (protect.find(c) != wstring::npos) { wprintf(L"  ! %lc: is being protected - snapshots must go to a different drive.\n", c); if (g_silent) return cfgFail(); continue; }
+            if (_wcsnicmp(fs, L"FAT", 3) == 0) { wprintf(L"  ! %lc: is %ls (max 4 GB per file). Format it as NTFS first.\n", c, fs); if (g_silent) return cfgFail(); continue; }
             uint64_t ef = 0; usedGBof(c, &ef);
             if (ef < usedGB * 3 / 4 + 1) wprintf(L"  ! warning: %lc: has %llu GB free, about %llu GB is needed for one snapshot.\n", c, (unsigned long long)ef, (unsigned long long)(usedGB * 3 / 4 + 1));
             if (GetDriveTypeW(root) == DRIVE_REMOVABLE) wprintf(L"  note: keep this USB drive connected when snapshots are taken.\n");
             break;
         }
         gb = L"2";                                    // only the restore system goes on the hidden partition
-        if (5 > freeGB) { wprintf(L"  ! %ls: needs at least 5 GB free.\n", drive.c_str()); system("pause"); return 1; }
+        if (5 > freeGB) { wprintf(L"  ! %ls: needs at least 5 GB free.\n", drive.c_str()); pauseI(); return finish(1); }
     } else {
         uint64_t sugGB = usedGB + 2;                  // room for 1-2 snapshots
         if (sugGB + 5 > freeGB) sugGB = minGB;
         wchar_t sug[32]; swprintf(sug, 32, L"%llu", (unsigned long long)sugGB);
         for (;;) {
-            gb = ask(L"GB for the hidden SnapKit store", sug);
+            gb = ask(L"GB for the hidden SnapKit store", sug, L"storegb");
             uint64_t g = (uint64_t)_wtoi64(gb.c_str());
-            if (g < minGB)          { wprintf(L"  ! too small: the protected drives use %llu GB, so the store needs at least %llu GB.\n", (unsigned long long)usedGB, (unsigned long long)minGB); continue; }
-            if (g + 3 > freeGB)     { wprintf(L"  ! %ls: has only %llu GB free (3 GB must stay free).\n", drive.c_str(), (unsigned long long)freeGB); if (minGB + 3 > freeGB) { wprintf(L"  Free up space on %ls: first, or choose option 2.\n", drive.c_str()); system("pause"); return 1; } continue; }
+            if (g < minGB)          { wprintf(L"  ! too small: the protected drives use %llu GB, so the store needs at least %llu GB.\n", (unsigned long long)usedGB, (unsigned long long)minGB); if (g_silent) return cfgFail(); continue; }
+            if (g + 3 > freeGB)     { wprintf(L"  ! %ls: has only %llu GB free (3 GB must stay free).\n", drive.c_str(), (unsigned long long)freeGB); if (minGB + 3 > freeGB) { wprintf(L"  Free up space on %ls: first, or choose option 2.\n", drive.c_str()); pauseI(); return finish(1); } if (g_silent) return cfgFail(); continue; }
             break;
         }
     }
     // daily automatic snapshot: the user picks the time (default 20:00, evening). The task skips the snapshot when nothing changed.
     wstring daily;
     for (;;) {
-        daily = ask(L"Daily automatic snapshot time (HH:MM 24-hour, or N for none)", L"20:00");
+        daily = ask(L"Daily automatic snapshot time (HH:MM 24-hour, or N for none)", L"20:00", L"dailytime");
         if (_wcsicmp(daily.c_str(), L"N") == 0) break;
         unsigned hh = 99, mm = 99; wchar_t extra = 0;
         if (swscanf(daily.c_str(), L"%u:%u%lc", &hh, &mm, &extra) == 2 && hh < 24 && mm < 60) {
             wchar_t b[8]; swprintf(b, 8, L"%02u:%02u", hh, mm); daily = b; break;
         }
         wprintf(L"  ! %ls is not a valid time. Use HH:MM, for example 20:00 or 07:30.\n", daily.c_str());
+        if (g_silent) return cfgFail();
     }
     if (_wcsicmp(daily.c_str(), L"N") != 0) wprintf(L"  Daily snapshot at %ls (skipped automatically on days when nothing changed).\n", daily.c_str());
     wprintf(L"\nProtect: %ls   Snapshots on: %ls%ls\n"
             L"This will shrink %ls: by %ls GB, create a hidden partition and add\n"
             L"\"SnapKit Restore\" to the boot menu. Make a backup and suspend BitLocker first.\n",
             protect.c_str(), ext.empty() ? L"hidden partition" : (ext + L":").c_str(), mode == L"cross" ? (L" + " + otherDrives.substr(0, 2) + L" (cross-store)").c_str() : L"", drive.c_str(), gb.c_str());
-    if (_wcsicmp(ask(L"Type YES to continue", L"no").c_str(), L"YES") != 0) { wprintf(L"Cancelled.\n"); system("pause"); return 0; }
+    if (g_dry) {
+        wprintf(L"\nDry run - the plan above is valid. Nothing was changed on this PC.\n"
+                L"  Protect=%ls  Store=%ls  StoreGB=%ls  DailyTime=%ls\n",
+                protect.c_str(), mode == L"cross" ? L"cross" : (ext.empty() ? L"hidden" : (ext + L":").c_str()), gb.c_str(),
+                _wcsicmp(daily.c_str(), L"N") == 0 ? L"none" : daily.c_str());
+        return finish(0);
+    }
+    g_cfg[L"_yes"] = L"YES";
+    if (_wcsicmp(ask(L"Type YES to continue", L"no", L"_yes").c_str(), L"YES") != 0) { wprintf(L"Cancelled.\n"); pauseI(); return finish(0); }
 
     // ---- 1. unpack --------------------------------------------------------------------
     wstring work = drive + L":\\SnapKitSetup.tmp";   // NTFS folder on the local drive (DISM needs it)
@@ -300,22 +478,22 @@ int wmain() {
         {IDR_SNAPNOW, L"snapshot-now.cmd"}, {IDR_DAILY, L"schedule-daily.cmd"}, {IDR_UNINSTALL, L"uninstall.cmd"},
         {IDR_TRUST, L"trust-cert.cmd"}, {IDR_CER, L"SnapKit.cer"}, {IDR_RESTOREMENU, L"restore-menu.cmd"},
         {IDR_RESCUE, L"rescue.cmd"}, {IDR_MAKEUSB, L"make-rescue-usb.cmd"}, {IDR_GUI, L"SnapKit.exe"} };
-    for (auto& f : files) if (!extractRes(f.id, work + L"\\" + f.name)) { wprintf(L"  ! could not unpack %ls\n", f.name); system("pause"); return 2; }
+    for (auto& f : files) if (!extractRes(f.id, work + L"\\" + f.name)) { wprintf(L"  ! could not unpack %ls\n", f.name); pauseI(); return finish(2); }
 
     // ---- 2. restore system ------------------------------------------------------------
     wstring wim, sdi;
     if (exists(here + L"\\boot.wim") && exists(here + L"\\boot.sdi")) {
         wprintf(L"\n[2/4] Using boot.wim + boot.sdi found next to SnapKitSetup.exe.\n");
         wim = here + L"\\boot.wim"; sdi = here + L"\\boot.sdi";
-    } else if (!buildFromWinRE(work, exeName, wim, sdi)) { system("pause"); return 3; }
+    } else if (!buildFromWinRE(work, exeName, wim, sdi)) { pauseI(); return finish(3); }
 
     // ---- 3. install -------------------------------------------------------------------
     wprintf(L"\n[3/4] Installing (partition, boot menu, first snapshot - this can take a while)...\n");
     SetEnvironmentVariableW(L"SK_WIM", wim.c_str());
     SetEnvironmentVariableW(L"SK_SDI", sdi.c_str());
     DWORD rc = run(L"\"" + g_sys + L"\\cmd.exe\" /c \"\"" + work + L"\\install.cmd\" " + drive + L" " + gb + L" \"" + protect + L"\" \"" + ext + L"\" " + mode + L"\"");
-    if (rc == 5) { wprintf(L"\n  ! Installed, but the first snapshot failed (store too small?). Run uninstall.cmd and install again with a bigger store.\n"); system("pause"); return 5; }
-    if (rc != 0) { wprintf(L"\n  ! install.cmd stopped with code %lu.\n", rc); system("pause"); return 4; }
+    if (rc == 5) { wprintf(L"\n  ! Installed, but the first snapshot failed (store too small?). Run uninstall.cmd and install again with a bigger store.\n"); pauseI(); return finish(5); }
+    if (rc != 0) { wprintf(L"\n  ! install.cmd stopped with code %lu.\n", rc); pauseI(); return finish(4); }
 
     // ---- 4. extras --------------------------------------------------------------------
     wprintf(L"\n[4/4] Finishing...\n");
@@ -341,6 +519,6 @@ int wmain() {
             L"  SnapKit - Developed by Anis Ansari\n"
             L"  Contact: anis.ansari1991@gmail.com\n"
             L"==============================================\n", skdir.c_str(), skdir.c_str(), skdir.c_str());
-    system("pause");
-    return 0;
+    pauseI();
+    return finish(0);
 }

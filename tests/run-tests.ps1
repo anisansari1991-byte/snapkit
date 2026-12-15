@@ -13,6 +13,8 @@ $T05B = @('zstd','exclude','incremental','gfs','skip','verify','background','sto
 $T05C = @('audit','delta','diff','restdel','watch','bootkey','rescue','shield','telegram','report')
 $T05B_AFTER_SETUP = @('setup')
 $T05B_END = @('uninstall')
+# 0.6 features, same one-by-one rule (tests/t06_<name>.ps1, run at the very end)
+$T06 = @('deploy')
 if (-not (Test-Path (Join-Path $bin 'snapkit64.exe'))) { Write-Host "==> FAIL : no build in $bin (run build.sh)"; Write-Host "Failures: 1 of 1"; exit 1 }
 
 function Log($m) { $line = '[' + (Get-Date).ToString('HH:mm:ss') + '] ' + $m; Write-Host $line; Add-Content "$logs\all.log" $line }
@@ -421,6 +423,7 @@ if ($vol) {
     Result 'boot.wim + boot.sdi on SNAPSTORE' ((Test-Path -LiteralPath $wim) -and (Test-Path -LiteralPath (Join-Path $p 'boot\boot.sdi')))
     if (Test-Path -LiteralPath $wim) {
         Copy-Item -LiteralPath $wim "$vdir\check.wim"
+        Copy-Item -LiteralPath (Join-Path $p 'boot\boot.sdi') "$vdir\check.sdi" -ErrorAction SilentlyContinue   # 0.6 deploy test reuses the restore image
         New-Item -ItemType Directory -Force "$vdir\mnt" | Out-Null
         Run 'dism.exe' @('/Mount-Wim',"/WimFile:$vdir\check.wim",'/Index:1',"/MountDir:$vdir\mnt",'/ReadOnly') | Out-Null
         $ok = (Test-Path "$vdir\mnt\Windows\System32\snapkit.exe") -and (Test-Path "$vdir\mnt\Windows\System32\restore-menu.cmd") -and (Test-Path "$vdir\mnt\Windows\System32\rescue.cmd")
@@ -463,6 +466,7 @@ if ($rv -and $rv.DriveLetter) {
 } else { Result 'rescue USB volume SKRESCUE' $false }
 
 foreach ($t in $T05B_END) { . (Join-Path $PSScriptRoot "t05b_$t.ps1") }
+foreach ($t in $T06) { $f = Join-Path $PSScriptRoot "t06_$t.ps1"; if (Test-Path $f) { . $f } else { Result "0.6 test file t06_$t.ps1" $false } }
 
 # ---------------------------------------------------------------- summary
 Log ""; Log "================ SUMMARY ================"
