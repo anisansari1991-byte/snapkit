@@ -2219,7 +2219,7 @@ static int selftest(const std::wstring& logPath) {
         showLicense(ui, li);
         bool ok = ab && text(ab) == T(S_ACTIVATE) && isRtl(ab) == (lang == 1) && d && text(d) == T(S_LIC_TITLE) && isRtl(d) == (lang == 1) &&
                   GetDlgItem(d, 420) == ui.status && GetDlgItem(d, 421) == ui.req && GetDlgItem(d, 422) && GetDlgItem(d, 423) == ui.key && GetDlgItem(d, 424) && GetDlgItem(d, 425) &&
-                  text(GetDlgItem(d, 424)) == T(S_LIC_ACT_BTN) && text(ui.req) == L"ABCDE-FGHIJ-KLMNO-PQRST-UVWX" && isRtl(ui.key) == (lang == 1) &&
+                  text(GetDlgItem(d, 424)) == T(S_LIC_ACT_BTN) && text(ui.req) == L"ABCDE-FGHIJ-KLMNO-PQRST-UVWX" && isRtl(GetDlgItem(d, 424)) == (lang == 1) &&
                   text(ui.credit).find(CREDIT) != std::wstring::npos && text(ui.credit).find(EMAIL) != std::wstring::npos;
         check((std::wstring(L"0.7: Activate SnapKit screen (status, request code + copy, key box, activate, remove, credit) - ") + L_).c_str(), ok);
         check((std::wstring(L"0.7: trial text shows days left and snapshots left (x of 2) - ") + L_).c_str(),
