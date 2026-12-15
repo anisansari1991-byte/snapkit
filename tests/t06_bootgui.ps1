@@ -22,7 +22,7 @@ foreach ($e in $bg64, $bg32) {
     $txt = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($e))
     $bad = @('COMCTL32', 'comctl32', 'gdiplus', 'GDIPLUS', 'mscoree', 'MSCOREE', 'ole32.dll', 'OLE32.dll', 'SHELL32.dll', 'shell32.dll') | Where-Object { $txt.Contains($_) }
     Result "boot screen $(Split-Path $e -Leaf): Win32 + GDI only (no common controls, GDI+, .NET, COM, shell)" ($bad.Count -eq 0 -and $txt.Contains('USER32.dll') -and $txt.Contains('GDI32.dll')) ($bad -join ',')
-    Result "boot screen $(Split-Path $e -Leaf): exe properties Anis Ansari, 0.6" ((Get-Item $e).VersionInfo.CompanyName -eq 'Anis Ansari' -and (Get-Item $e).VersionInfo.ProductVersion -eq '0.6')
+    Result "boot screen $(Split-Path $e -Leaf): exe properties Anis Ansari, 0.7" ((Get-Item $e).VersionInfo.CompanyName -eq 'Anis Ansari' -and (Get-Item $e).VersionInfo.ProductVersion -eq '0.7')
 }
 
 # ---- 2. headless selftest: every screen, both languages, three screen sizes (64 + 32-bit)

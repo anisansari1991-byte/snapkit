@@ -3,8 +3,8 @@ Log "---- 0.5b: setup + scripts ----"
 $ip = "$env:ProgramFiles\SnapKit"; $ie = "$ip\snapkit64.exe"
 $reV = ReattachVhd "$vdir\data2.vhdx" 'V'     # second data disk for the cross-store step (detached after the 0.5b feature tests)
 $arp = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SnapKit' -ErrorAction SilentlyContinue
-Result 'Apps list version 0.6' ($arp -and $arp.DisplayVersion -eq '0.6')
-$r = Run $ie @('about'); Result 'installed engine is 0.6 with zstd' ($r.out -match '0\.6' -and $r.out -match 'zstd')
+Result 'Apps list version 0.7' ($arp -and $arp.DisplayVersion -eq '0.7')
+$r = Run $ie @('about'); Result 'installed engine is 0.7 with zstd' ($r.out -match '0\.7' -and $r.out -match 'zstd')
 $r = Run $ie @('list','--tsv'); $first = ($r.out -split "`n") | Where-Object { $_ -match 'First snapshot' } | Select-Object -First 1
 Result 'first snapshot after install: full, zstd' ($first -and ($first -split "`t")[9] -eq 'full' -and ($first -split "`t")[11] -match '^zstd-')
 $q1 = Run 'schtasks.exe' @('/query','/tn','SnapKit Weekly Verify','/xml'); $q2 = Run 'schtasks.exe' @('/query','/tn','SnapKit Health Check','/xml')
@@ -29,7 +29,7 @@ $r = Run $ie @('store-plan','T:,V:','--init','--apply')
 Result 'install cross-store step: a store on each disk + each drive mapped to the OTHER disk' ($r.code -eq 0 -and (Test-Path 'T:\snapkit\snapkit.store') -and (Test-Path 'V:\snapkit\snapkit.store') -and ([regex]::Matches($r.out, '\(cross\)')).Count -eq 2)
 $m = Run $ie @('store-map'); Result 'store map after the cross-store step' ($m.out -match 'T: ->' -and $m.out -match 'V: ->')
 $ic = Get-Content "$root\scripts\install.cmd" -Raw
-Result 'install.cmd: cross mode, weekly verify + health tasks, version 0.6' ($ic -match 'store-plan %PROTECT% --init --apply' -and $ic -match 'schedule verify weekly' -and $ic -match 'schedule health daily' -and $ic -match '"0\.6"')
+Result 'install.cmd: cross mode, weekly verify + health tasks, version 0.7' ($ic -match 'store-plan %PROTECT% --init --apply' -and $ic -match 'schedule verify weekly' -and $ic -match 'schedule health daily' -and $ic -match '"0\.7"')
 Run $ie @('store-map','T:','auto') | Out-Null; Run $ie @('store-map','V:','auto') | Out-Null
 Remove-Item 'T:\snapkit','V:\snapkit' -Recurse -Force -ErrorAction SilentlyContinue
 DiskPart @("select vdisk file=`"$vdir\data2.vhdx`"", "detach vdisk") | Out-Null
