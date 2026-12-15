@@ -175,11 +175,14 @@ static bool os64() {
     BOOL w = FALSE; if (f) f(GetCurrentProcess(), &w); return w != FALSE;
 #endif
 }
+// The engine is snapkit64.exe / snapkit32.exe next to this exe (installed PC, tests). Only inside the restore image is it
+// called snapkit.exe. Never look for snapkit.exe first: on a PC that name also matches the window app SnapKit.exe
+// (Windows ignores case), which would open the app instead of running the engine.
 static std::wstring enginePath() {
     std::wstring e = envOf(L"SK_ENGINE"); if (!e.empty()) return e;
-    std::wstring d = exeDir();
-    if (fileExists(d + L"\\snapkit.exe")) return d + L"\\snapkit.exe";      // WinPE image: System32\snapkit.exe
-    return d + (os64() ? L"\\snapkit64.exe" : L"\\snapkit32.exe");
+    std::wstring d = exeDir(), arch = d + (os64() ? L"\\snapkit64.exe" : L"\\snapkit32.exe");
+    if (fileExists(arch)) return arch;
+    return d + L"\\snapkit.exe";                                            // WinPE image: System32\snapkit.exe
 }
 static std::wstring fromUtf8(const std::string& s) {
     if (s.empty()) return L"";
