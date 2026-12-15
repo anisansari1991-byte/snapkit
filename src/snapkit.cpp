@@ -9104,7 +9104,10 @@ static int updInstall(bool wait) {
         auditWrite(L"update", L"fail", L"hash mismatch " + fromUtf8(u.version));
         return 4;
     }
-    std::vector<uint8_t> mz; if (!readBytes(part, mz, 2) || mz.size() < 2 || mz[0] != 'M' || mz[1] != 'Z') { DeleteFileW(part.c_str()); epr(L"Update refused: not a program file.\n"); return 4; }
+    char mz[2] = {0}; DWORD got = 0;
+    HANDLE hm = CreateFileW(part.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (hm != INVALID_HANDLE_VALUE) { ReadFile(hm, mz, 2, &got, nullptr); CloseHandle(hm); }
+    if (got != 2 || mz[0] != 'M' || mz[1] != 'Z') { DeleteFileW(part.c_str()); epr(L"Update refused: not a program file.\n"); return 4; }
     DeleteFileW(exe.c_str());
     if (!MoveFileW(part.c_str(), exe.c_str())) { epr(L"Update: cannot prepare %ls.\n", exe.c_str()); return 1; }
     pr(L"Verified: size and SHA-256 match the signed manifest.\n");

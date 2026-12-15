@@ -15,7 +15,7 @@ $T05B_AFTER_SETUP = @('setup')
 $T05B_END = @('uninstall')
 # 0.6 features, same one-by-one rule (tests/t06_<name>.ps1, run at the very end)
 $T06 = @('deploy','clone','hwfix','datashift','cloud','console','bootgui')
-$T07 = @('license','online')   # 0.7 features: tests/t07_<name>.ps1, run last (F1 licence + trial, F2 online activation + update)
+$T07 = @('license','online')   # 0.7 features: tests/t07_<name>.ps1, run last - F1 licence + trial, F2 online activation + update
 $T06_NEED_SETUP = @('deploy')   # 0.6 tests that reuse the restore image built by section 7 (the others build their own disks)
 # CI test selection (saves Actions minutes; tests/ci-select.sh sets these from the commit message / changed files):
 #   SK_FULL=1          -> everything below (workflow_dispatch full=true, or [full] in the commit message)

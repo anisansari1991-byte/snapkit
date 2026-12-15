@@ -11,6 +11,8 @@ $master = Join-Path $root 'tests\keys\test-license-master-private.txt'
 $srvKey = Join-Path $root 'tests\keys\test-online-server-private.txt'
 $updKey = Join-Path $root 'tests\keys\test-update-private.txt'
 $admin = 'ci-admin-token-0123456789abcdef'
+$sk32 = Join-Path $bin 'snapkit32.exe'   # defined here too: selective CI runs skip the section that sets it
+function OSame($a, $b) { (Test-Path $a) -and (Test-Path $b) -and ((Get-FileHash $a).Hash -eq (Get-FileHash $b).Hash) }
 $env:SK_LIC_TEST_BYPASS = '0'
 $otags = @()
 function OTag($t) { $script:otags += $t; $env:SK_LIC_TEST_TAG = $t; Remove-Item Env:SK_LIC_SHIFT_DAYS -ErrorAction SilentlyContinue }
@@ -225,11 +227,11 @@ Run $sk @('update', 'dir', $inst) | Out-Null
 $iu = Run $sk @('update', 'install', '--yes', '--wait') $null 900
 $ulog = if (Test-Path "$env:ProgramData\SnapKit\update\update.log") { Get-Content "$env:ProgramData\SnapKit\update\update.log" -Raw } else { '' }
 ($ulog -split "`r?`n") | Select-Object -Last 15 | ForEach-Object { Log "    | $_" }
-$same64 = SameFile "$inst\snapkit64.exe" $sk; $same32 = SameFile "$inst\snapkit32.exe" $sk32
+$same64 = OSame "$inst\snapkit64.exe" $sk; $same32 = OSame "$inst\snapkit32.exe" $sk32
 $scr = (Get-Content "$inst\snapshot-now.cmd" -Raw) -match 'Anis Ansari'
 $olds = @(Get-ChildItem $inst -Filter '*.old' -ErrorAction SilentlyContinue)
 Result 'update install: verified download, SnapKitSetup /update replaced engine 32 + 64 + scripts in the install folder' ($iu.code -eq 0 -and $iu.out -match 'Verified: size and SHA-256 match' -and $same64 -and $same32 -and $scr -and $ulog -match 'SnapKit is updated') "64=$same64 32=$same32 scripts=$scr"
-Result 'update install: other files kept (drives.txt), no .old left, version.txt 0.7' ((Get-Content "$inst\drives.txt" -Raw) -match 'keep me' -and $olds.Count -eq 0 -and (Get-Content "$inst\version.txt" -Raw) -match '0\.7')
+Result 'update install: other files kept (drives.txt), no .old left, version.txt 0.7' ((Get-Content "$inst\drives.txt" -Raw) -match 'keep me' -and $olds.Count -eq 0 -and (Test-Path "$inst\version.txt") -and (Get-Content "$inst\version.txt" -Raw) -match '0\.7')
 $su = Run $setup @('/update', '/dir', "$od\nothing-here")
 Result 'SnapKitSetup /update refuses a folder without SnapKit (11)' ($su.code -eq 11 -and $su.out -match 'not installed')
 $au0 = Run $sk @('update', 'auto', 'off'); $au1 = Run $sk @('update', 'auto'); Run $sk @('update', 'auto', 'on') | Out-Null; $au2 = Run $sk @('update', 'auto')
