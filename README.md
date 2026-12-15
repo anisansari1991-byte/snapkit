@@ -1,6 +1,23 @@
 # SnapKit 0.5b
 Developed by Anis Ansari - anis.ansari1991@gmail.com
 
+## New in 0.6: simple restore screen at boot (picture screen instead of the text menu)
+"SnapKit Restore" (boot menu entry, Rescue USB, boot hotkey, boot-fail rescue) now opens a simple screen with big buttons,
+made for people who are not technical:
+- **Restore my PC** - choose the drive's snapshot by date in plain words, confirm, type the restore password (if set),
+  a progress bar shows the percent and the time left, then **Restart**.
+- **Restore deleted files / copy files to USB** - bring back only the files that are missing now (nothing is overwritten),
+  or copy Desktop / Documents / Pictures ... from a snapshot to a USB drive.
+- **Fix for new PC** - after restoring onto different hardware (disk drivers, start-up files).
+- **Rescue onto new disk** - put a snapshot onto a new / replaced disk (type ERASE to confirm).
+- **Command prompt (advanced)**, Restart, Turn off, and an English / Arabic button (Arabic = right-to-left).
+Mouse or keyboard (Tab, Enter, Esc = back); works from 640x480 up. Win32 + GDI only (skboot.exe), so it starts on the
+WinRE images of Windows 7 to 11, 32 and 64 bit. Setup copies this PC's own Arabic-capable fonts into the restore image,
+so Arabic never shows as boxes; if no such font is found, the Arabic button is switched off.
+If the screen cannot start, the old text menu opens automatically (winpe\restore-start.cmd). Credit line on screen:
+"Developed by Anis Ansari - anis.ansari1991@gmail.com". `SnapKitSetup.exe /buildimage <folder>` only builds the restore
+image (boot.wim + boot.sdi) from this PC's WinRE.
+
 ## New in 0.6: Office console - all SnapKit PCs of the office in one place (LAN only)
 
 One PC (the office console) sees and manages every SnapKit PC on the office network. No internet, no cloud, no server.
@@ -163,7 +180,7 @@ It needs no kernel driver, so no EV certificate. Every tool used is free.
 | scripts/schedule-daily.cmd | Takes an automatic snapshot every day |
 | scripts/trust-cert.cmd | Makes a PC trust the SnapKit certificate |
 | scripts/uninstall.cmd | Removes the boot entry and the scheduled task |
-| winpe/build-winpe.cmd, restore-menu.cmd | Build the restore system (boot.wim) |
+| winpe/build-winpe.cmd, restore-start.cmd, restore-menu.cmd | Build the restore system (boot.wim); simple screen (skboot.exe) with the text menu as fallback |
 | cert/SnapKit.pfx | Signing certificate with its private key. The password is kept separately; never share it. |
 | cert/SnapKit.cer | Public certificate, for trusting it on PCs |
 | build.sh | Builds from source on Linux with free mingw-w64 |

@@ -78,7 +78,7 @@ enum Str {
 };
 struct StrRow { Str id; const wchar_t* en; const wchar_t* ar; };
 static const StrRow STRINGS[] = {
-    {S_TITLE, L"SnapKit 0.5c - Developed by Anis Ansari", L"SnapKit 0.5c - تطوير أنيس أنصاري - Developed by Anis Ansari"},
+    {S_TITLE, L"SnapKit 0.6 - Developed by Anis Ansari", L"SnapKit 0.6 - تطوير أنيس أنصاري - Developed by Anis Ansari"},
     {S_REFRESH, L"Refresh", L"تحديث"},
     {S_CREATE, L"Create snapshot...", L"إنشاء لقطة..."},
     {S_VERIFY, L"Verify", L"تحقق"},
@@ -140,8 +140,8 @@ static const StrRow STRINGS[] = {
     {S_RESET_CODE, L"Reset code:", L"رمز إعادة التعيين:"},
     {S_REQUEST_CODE, L"Request code:", L"رمز الطلب:"},
     {S_FOOTER, L"Developed by Anis Ansari  -  anis.ansari1991@gmail.com", L"تطوير أنيس أنصاري  -  Developed by Anis Ansari  -  anis.ansari1991@gmail.com"},
-    {S_ABOUT_TEXT, L"SnapKit 0.5c - driver-free snapshot & restore for Windows 7 to 11\n\nDeveloped by Anis Ansari\nanis.ansari1991@gmail.com\n\nCompression: zstd 1.5.7 (BSD licence, Copyright (c) Meta Platforms, Inc. and affiliates)",
-                   L"SnapKit 0.5c - لقطات واستعادة بدون تعريفات لنظام ويندوز 7 إلى 11\n\nتطوير أنيس أنصاري\nDeveloped by Anis Ansari\nanis.ansari1991@gmail.com\n\nالضغط: zstd 1.5.7 (ترخيص BSD، حقوق النشر Meta Platforms, Inc. and affiliates)"},
+    {S_ABOUT_TEXT, L"SnapKit 0.6 - driver-free snapshot & restore for Windows 7 to 11\n\nDeveloped by Anis Ansari\nanis.ansari1991@gmail.com\n\nCompression: zstd 1.5.7 (BSD licence, Copyright (c) Meta Platforms, Inc. and affiliates)",
+                   L"SnapKit 0.6 - لقطات واستعادة بدون تعريفات لنظام ويندوز 7 إلى 11\n\nتطوير أنيس أنصاري\nDeveloped by Anis Ansari\nanis.ansari1991@gmail.com\n\nالضغط: zstd 1.5.7 (ترخيص BSD، حقوق النشر Meta Platforms, Inc. and affiliates)"},
     {S_NO_DRIVES, L"Select at least one drive.", L"اختر قرصاً واحداً على الأقل."},
     {S_STORES_TITLE, L"Stores and disks", L"المخازن والأقراص"},
     {S_EXTRACTED, L"Extraction finished.", L"اكتمل الاستخراج."},

@@ -14,7 +14,7 @@ $T05C = @('audit','delta','diff','restdel','watch','bootkey','rescue','shield','
 $T05B_AFTER_SETUP = @('setup')
 $T05B_END = @('uninstall')
 # 0.6 features, same one-by-one rule (tests/t06_<name>.ps1, run at the very end)
-$T06 = @('deploy','clone','hwfix','datashift','cloud','console')
+$T06 = @('deploy','clone','hwfix','datashift','cloud','console','bootgui')
 $T06_NEED_SETUP = @('deploy')   # 0.6 tests that reuse the restore image built by section 7 (the others build their own disks)
 # CI test selection (saves Actions minutes; tests/ci-select.sh sets these from the commit message / changed files):
 #   SK_FULL=1          -> everything below (workflow_dispatch full=true, or [full] in the commit message)
@@ -224,7 +224,7 @@ function CodeOf($out, $label) { if ($out -match ($label + ':\s*([A-Za-z2-7\-]+)'
 
 $r = Run $sk @('selftest');   Result 'engine selftest 64-bit (SHA-256, PBKDF2 CNG + own, AES-GCM NIST, ECDSA P-256)' ($r.code -eq 0)
 $r = Run $sk32 @('selftest'); Result 'engine selftest 32-bit (WoW64)' ($r.code -eq 0)
-$r = Run $sk @('about');      Result 'engine version 0.5c' ($r.out -match '0\.5c')
+$r = Run $sk @('about');      Result 'engine version 0.6' ($r.out -match '0\.6')
 
 # --- label / lock / rotation
 New-Item -ItemType Directory -Force 'T:\cmp' | Out-Null

@@ -240,12 +240,25 @@ static bool buildFromWinRE(const wstring& work, const wstring& exeName, wstring&
         wprintf(L"  ! DISM mount failed.\n"); return false;
     }
     wstring s32 = mnt + L"\\Windows\\System32";
-    bool good = extractRes(exeName == L"snapkit64.exe" ? IDR_SNAPKIT64 : IDR_SNAPKIT32, s32 + L"\\snapkit.exe")
+    bool x64 = exeName == L"snapkit64.exe";
+    bool good = extractRes(x64 ? IDR_SNAPKIT64 : IDR_SNAPKIT32, s32 + L"\\snapkit.exe")
              && extractRes(IDR_RESTOREMENU, s32 + L"\\restore-menu.cmd")
-             && extractRes(IDR_RESCUE, s32 + L"\\rescue.cmd");
+             && extractRes(IDR_RESCUE, s32 + L"\\rescue.cmd")
+             // 0.6: simple picture screen (skboot.exe) started by restore-start.cmd; the text menu stays as the fallback
+             && extractRes(x64 ? IDR_SKBOOT64 : IDR_SKBOOT32, s32 + L"\\skboot.exe")
+             && extractRes(IDR_RESTSTART, s32 + L"\\restore-start.cmd");
+    // fonts with Arabic letters from this PC's own Windows, so Arabic never shows as boxes in the restore screen
+    // (WinRE images often carry only Latin fonts); skboot loads them privately from System32\SnapKitFonts
+    int fonts = 0;
+    if (good) {
+        wstring fd = s32 + L"\\SnapKitFonts"; CreateDirectoryW(fd.c_str(), nullptr);
+        const wchar_t* ff[] = { L"segoeui.ttf", L"segoeuib.ttf", L"tahoma.ttf", L"tahomabd.ttf", L"arial.ttf" };
+        for (auto f : ff) if (exists(g_win + L"\\Fonts\\" + f) && CopyFileW((g_win + L"\\Fonts\\" + f).c_str(), (fd + L"\\" + f).c_str(), FALSE)) ++fonts;
+        wprintf(L"  Restore screen: picture screen + text menu fallback, %d font file(s) for Arabic.\n", fonts);
+    }
     std::string ini = "[LaunchApps]\r\n";
     if (exists(s32 + L"\\wpeinit.exe")) ini += "%SYSTEMROOT%\\System32\\wpeinit.exe\r\n";
-    ini += "%SYSTEMROOT%\\System32\\cmd.exe, /c %SYSTEMROOT%\\System32\\restore-menu.cmd\r\n";
+    ini += "%SYSTEMROOT%\\System32\\cmd.exe, /c %SYSTEMROOT%\\System32\\restore-start.cmd\r\n";
     good = good && writeText(s32 + L"\\winpeshl.ini", ini);
     wprintf(L"  Saving image...\n");
     DWORD rc = run(dism + L" /Unmount-Wim /MountDir:\"" + mnt + L"\" " + (good ? L"/Commit" : L"/Discard"));
@@ -262,7 +275,7 @@ static bool buildFromWinRE(const wstring& work, const wstring& exeName, wstring&
 int wmain(int argc, wchar_t** argv) {
     SetConsoleTitleW(L"SnapKit Setup");
     // ---- 0.6 switches: /silent /config <file> /log <file> /dryrun /makeconfig <file> /help ----
-    wstring cfgPath, logPath, makeCfg; bool help = false;
+    wstring cfgPath, logPath, makeCfg, buildImg; bool help = false;
     for (int i = 1; i < argc; i++) {
         wstring a = lowerW(argv[i]);
         if (!a.empty() && a[0] == L'-') a[0] = L'/';
@@ -271,6 +284,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"/config" && i + 1 < argc) cfgPath = argv[++i];
         else if (a == L"/log" && i + 1 < argc) logPath = argv[++i];
         else if (a == L"/makeconfig" && i + 1 < argc) makeCfg = argv[++i];
+        else if (a == L"/buildimage" && i + 1 < argc) buildImg = argv[++i];
         else if (a == L"/help" || a == L"/?" || a == L"/h") help = true;
         else { fwprintf(stdout, L"Unknown option: %ls  (SnapKitSetup.exe /help)\n", argv[i]); return 10; }
     }
@@ -279,7 +293,7 @@ int wmain(int argc, wchar_t** argv) {
         if (!g_logf) { fwprintf(stdout, L"Cannot write the log file %ls\n", logPath.c_str()); return 10; }
     }
     wprintf(L"==============================================\n"
-            L"   SnapKit Setup 0.5c -  snapshot & restore\n"
+            L"   SnapKit Setup 0.6  -  snapshot & restore\n"
             L"   Developed by Anis Ansari\n"
             L"   Contact: anis.ansari1991@gmail.com\n"
             L"==============================================\n\n");
@@ -290,6 +304,8 @@ int wmain(int argc, wchar_t** argv) {
                 L"      silent install / mass deploy: no questions, answers from the config file\n"
                 L"      (snapkit-deploy.ini next to the exe is used automatically), defaults otherwise\n"
                 L"  SnapKitSetup.exe /makeconfig file.ini    write a commented example config\n"
+                L"  SnapKitSetup.exe /buildimage <folder>    only build the restore system (boot.wim + boot.sdi) from this PC's\n"
+                L"      Windows Recovery image into <folder> (nothing is installed)\n"
                 L"  /dryrun  check the config and show what would be done, change nothing\n"
                 L"Exit codes: 0 ok, 1 not administrator, 2-4 install step failed, 5 first snapshot failed, 10 config error\n");
         return finish(0);
@@ -341,6 +357,13 @@ int wmain(int argc, wchar_t** argv) {
 
     wchar_t self[MAX_PATH]; GetModuleFileNameW(nullptr, self, MAX_PATH);
     wstring here = dirOf(self);
+    if (!buildImg.empty()) {   // 0.6: restore image only (tests, spare Rescue USB images)
+        CreateDirectoryW(buildImg.c_str(), nullptr);
+        wstring wim, sdi;
+        if (!buildFromWinRE(buildImg, exeName, wim, sdi)) return finish(3);
+        wprintf(L"Restore system built: %ls  %ls\n", wim.c_str(), sdi.c_str());
+        return finish(0);
+    }
 
     // ---- questions --------------------------------------------------------------------
     auto usedGBof = [](wchar_t L, uint64_t* freeOut) -> uint64_t {

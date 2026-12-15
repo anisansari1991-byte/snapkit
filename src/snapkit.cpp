@@ -87,7 +87,7 @@ static const uint32_t CHUNK      = 1u << 20;        // 1 MiB per chunk
 static const wchar_t* STORE_LABEL = L"SNAPSTORE";
 static const wchar_t* STORE_DIR   = L"snapkit";
 static const wchar_t* STORE_MARK  = L"snapkit.store";   // marker file: any volume with <root>\snapkit\snapkit.store is a store
-static const wchar_t* SK_VER      = L"0.5c";
+static const wchar_t* SK_VER      = L"0.6";
 static const wchar_t* SK_CREDIT   = L"Developed by Anis Ansari  -  anis.ansari1991@gmail.com";
 static const wchar_t* ZSTD_NOTE   = L"Compression: zstd 1.5.7 (BSD licence) - Copyright (c) Meta Platforms, Inc. and affiliates. See 'snapkit licenses'.";
 
@@ -2071,8 +2071,10 @@ static bool processImage(const std::wstring& path, HANDLE hTarget, SkHeader* out
     const SkHeader& H = c.H();
     std::vector<uint8_t> payload(H.chunkSize + MAX_STORED_EXTRA);
     uint8_t* raw = (uint8_t*)bigAlloc(H.chunkSize);
-    uint64_t total = 0, done = 0;
+    uint64_t total = 0, done = 0, lastPct = 0;
     for (auto s : c.src) if (s >= 0) ++total;
+    // 0.6: percent printed on every change (the boot restore screen shows it with the time left)
+    auto tick = [&]() { uint64_t p = ++done * 100 / (total ? total : 1); if (p != lastPct) { lastPct = p; pr(L"\r  %3llu%%   ", (unsigned long long)p); } };
     bool ok = true;
     uint8_t* cur = (delta && hTarget != INVALID_HANDLE_VALUE) ? (uint8_t*)bigAlloc(H.chunkSize) : nullptr;
     g_restWritten = g_restTotal = g_restBytes = 0;
@@ -2086,7 +2088,7 @@ static bool processImage(const std::wstring& path, HANDLE hTarget, SkHeader* out
             clen = (uint32_t)std::min<uint64_t>(H.chunkSize, H.volumeBytes > at ? H.volumeBytes - at : 0);
             haveCur = clen && seekTo(hTarget, at) && readAll(hTarget, cur, clen);
             if (haveCur && !c.map.empty() && xxh64(cur, clen) == c.map[i].hash && pCrc(0, cur, clen) == c.map[i].crc) {
-                if ((++done & 255) == 0) pr(L"\r  %3llu%%   ", (unsigned long long)(done * 100 / (total ? total : 1)));
+                tick();
                 continue;                                     // same content already on the target
             }
         }
@@ -2100,7 +2102,7 @@ static bool processImage(const std::wstring& path, HANDLE hTarget, SkHeader* out
                 ++g_restWritten; g_restBytes += rs;
             }
         }
-        if ((++done & 255) == 0) pr(L"\r  %3llu%%   ", (unsigned long long)(done * 100 / (total ? total : 1)));
+        tick();
     }
     if (ok) pr(L"\r  100%%   \n");
     if (cur) VirtualFree(cur, 0, MEM_RELEASE);
@@ -2612,7 +2614,7 @@ static const wchar_t* busName(int b) {
     switch (b) { case 7: return L"USB"; case 11: return L"SATA"; case 17: return L"NVMe"; case 15: return L"VHD"; case 10: return L"SAS"; case 3: return L"ATA"; case 1: return L"SCSI"; case 8: return L"RAID"; default: return L"other"; }
 }
 static int cmdDisks() {
-    pr(L"Disk  Size        Bus    Parts  Drives        Notes\n");
+    if (!g_opt.tsv) pr(L"Disk  Size        Bus    Parts  Drives        Notes\n");
     for (int i = 0; i < 64; ++i) {
         DiskInfo d; if (!queryDisk(i, d)) continue;
         std::wstring notes;
@@ -2620,6 +2622,8 @@ static int cmdDisks() {
         if (d.store) notes += L"HAS-SNAPSHOTS ";
         if (d.windows) notes += L"WINDOWS ";
         if (d.removable || d.bus == 7) notes += L"removable ";
+        // 0.6 boot screen (skboot): disk# sizeBytes bus parts letters notes model
+        if (g_opt.tsv) { pr(L"%d\t%llu\t%ls\t%d\t%ls\t%ls\t%ls\n", d.num, (unsigned long long)d.size, busName(d.bus), d.parts, d.letters.c_str(), notes.c_str(), d.model.c_str()); continue; }
         pr(L"%-4d  %-10ls  %-5ls  %-5d  %-12ls  %ls %ls\n", d.num, gb(d.size).c_str(), busName(d.bus), d.parts,
                 d.letters.empty() ? L"-" : d.letters.c_str(), notes.c_str(), d.model.c_str());
     }

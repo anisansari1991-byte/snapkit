@@ -1,6 +1,6 @@
 1 VERSIONINFO
-FILEVERSION 0,5,0,1
-PRODUCTVERSION 0,5,0,1
+FILEVERSION 0,6,0,1
+PRODUCTVERSION 0,6,0,1
 BEGIN
  BLOCK "StringFileInfo"
  BEGIN
@@ -8,9 +8,9 @@ BEGIN
   BEGIN
    VALUE "CompanyName", "Anis Ansari"
    VALUE "FileDescription", "SnapKit snapshot and restore engine"
-   VALUE "FileVersion", "0.5c"
+   VALUE "FileVersion", "0.6"
    VALUE "ProductName", "SnapKit"
-   VALUE "ProductVersion", "0.5c"
+   VALUE "ProductVersion", "0.6"
    VALUE "LegalCopyright", "Copyright (C) 2026 Anis Ansari"
    VALUE "Comments", "Developed by Anis Ansari - anis.ansari1991@gmail.com"
   END

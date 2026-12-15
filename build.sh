@@ -17,18 +17,20 @@ for t in x86_64:64 i686:32; do
   zd=zstd_obj$b; rm -rf $zd; mkdir -p $zd
   for c in $ZSRC; do $a-w64-mingw32-gcc -O2 -DZSTD_DISABLE_ASM -DXXH_NAMESPACE=ZSTD_ -D_WIN32_WINNT=0x0601 -c "$c" -o "$zd/$(basename "$c" .c).o" & done; wait
   $a-w64-mingw32-ar rcs libzstd$b.a $zd/*.o; rm -rf $zd
-  (cd src && $a-w64-mingw32-windres snapkit.rc -O coff -o ../sk_res$b.o && $a-w64-mingw32-windres gui.rc -O coff -o ../gui_res$b.o)
+  (cd src && $a-w64-mingw32-windres snapkit.rc -O coff -o ../sk_res$b.o && $a-w64-mingw32-windres gui.rc -O coff -o ../gui_res$b.o && $a-w64-mingw32-windres bootgui.rc -O coff -o ../boot_res$b.o)
   # engine (CLI): VSS + volume bitmap + zstd (LZNT1 read-only) + AES-GCM/ECDSA/PBKDF2 (CNG) + NTFS reader
   $a-w64-mingw32-g++ $CXXFLAGS $KEYDEF -DXXH_NAMESPACE=ZSTD_ src/snapkit.cpp src/sk_crypto.cpp src/sk_ntfs.cpp src/sk_smart.cpp src/sk_pdf.cpp sk_res$b.o libzstd$b.a -o "$OUT/snapkit$b.exe" \
      -lole32 -loleaut32 -luuid -lbcrypt -lcrypt32 -lmpr -lwtsapi32 -lwinhttp -lws2_32
   # GUI (Win32): SnapKit.exe = 64-bit, SnapKit-x86.exe = 32-bit (not "SnapKit32": Windows names ignore case and snapkit32.exe is the engine)
   g=SnapKit; [ "$b" = 32 ] && g=SnapKit-x86
   $a-w64-mingw32-g++ $CXXFLAGS -mwindows src/gui.cpp gui_res$b.o -o "$OUT/$g.exe" -lcomctl32 -lshell32 -lole32 -luuid
-  rm -f sk_res$b.o gui_res$b.o libzstd$b.a
+  # boot restore screen (WinPE / WinRE): kernel32 + user32 + gdi32 only, no common controls / .NET
+  $a-w64-mingw32-g++ $CXXFLAGS -mwindows src/bootgui.cpp boot_res$b.o -o "$OUT/skboot$b.exe"
+  rm -f sk_res$b.o gui_res$b.o boot_res$b.o libzstd$b.a
 done
 # vendor-only reset signing tool (never shipped to customers)
 x86_64-w64-mingw32-g++ $CXXFLAGS tools/skreset/skreset.cpp src/sk_crypto.cpp -o "$OUT/skreset.exe" -lbcrypt -lcrypt32
-# One-file installer (32-bit, runs on 32 and 64-bit Windows); embeds the engines, the 32-bit GUI and the scripts
+# One-file installer (32-bit, runs on 32 and 64-bit Windows); embeds the engines, the 32-bit GUI, the boot screens and the scripts
 (cd src && i686-w64-mingw32-windres setup.rc -O coff -o ../setup_res.o)
 i686-w64-mingw32-g++ $CXXFLAGS src/setup.cpp setup_res.o -o "$OUT/SnapKitSetup.exe" -ladvapi32
 rm -f setup_res.o

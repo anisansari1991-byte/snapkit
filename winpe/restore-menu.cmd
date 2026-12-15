@@ -1,6 +1,7 @@
 @echo off
 setlocal EnableDelayedExpansion
-rem Runs automatically inside the WinPE "SnapKit Restore" boot entry and on the SnapKit Rescue USB.
+rem Text menu of "SnapKit Restore" (boot entry, Rescue USB). Since 0.6 it opens only when the picture screen (skboot.exe,
+rem started by restore-start.cmd) cannot start - the automatic fallback.
 rem SnapKit - Developed by Anis Ansari - anis.ansari1991@gmail.com
 rem If a restore password is set, it is asked before restore, new-disk rescue and the command prompt.
 :menu

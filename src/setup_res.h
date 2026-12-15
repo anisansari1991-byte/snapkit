@@ -10,3 +10,6 @@
 #define IDR_RESCUE      110
 #define IDR_MAKEUSB     111
 #define IDR_GUI         112
+#define IDR_SKBOOT32    113
+#define IDR_SKBOOT64    114
+#define IDR_RESTSTART   115
