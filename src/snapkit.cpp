@@ -4137,7 +4137,8 @@ static int cmdRescue(const std::vector<std::wstring>& a) {
         if (guid.empty() || !guidExists(guid)) { epr(L"ERROR: the SnapKit Restore boot entry is not installed (run SnapKitSetup).\n"); return 4; }
         std::wstring prev = bcdValue(os, L"recoverysequence");
         if (setting(L"rescue_saved", L"") != L"1") {
-            saveSetting(L"rescue_prev_seq", prev); saveSetting(L"rescue_prev_enabled", bcdValue(os, L"recoveryenabled")); saveSetting(L"rescue_saved", L"1");
+            saveSetting(L"rescue_prev_seq", prev); saveSetting(L"rescue_prev_enabled", bcdValue(os, L"recoveryenabled"));
+            saveSetting(L"rescue_prev_policy", bcdValue(os, L"bootstatuspolicy")); saveSetting(L"rescue_saved", L"1");
         }
         std::string o;
         if (bcd(L"/set " + os + L" recoverysequence " + guid, &o) || bcd(L"/set " + os + L" recoveryenabled yes", &o)) { epr(L"ERROR: bcdedit failed: %ls\n", fromUtf8(o).c_str()); return 4; }
@@ -4151,7 +4152,8 @@ static int cmdRescue(const std::vector<std::wstring>& a) {
             std::wstring prev = setting(L"rescue_prev_seq", L""), en = lower(setting(L"rescue_prev_enabled", L""));
             if (!prev.empty()) bcd(L"/set " + os + L" recoverysequence " + prev); else bcd(L"/deletevalue " + os + L" recoverysequence");
             if (en == L"no") bcd(L"/set " + os + L" recoveryenabled no"); else if (en.empty()) bcd(L"/deletevalue " + os + L" recoveryenabled");
-            bcd(L"/deletevalue " + os + L" bootstatuspolicy");
+            std::wstring pol = setting(L"rescue_prev_policy", L"");        // e.g. IgnoreAllFailures on some PCs: put back exactly
+            if (!pol.empty()) bcd(L"/set " + os + L" bootstatuspolicy " + pol); else bcd(L"/deletevalue " + os + L" bootstatuspolicy");
             saveSetting(L"rescue_saved", L"");
         }
         pr(L"Boot-fail auto rescue OFF (Windows recovery settings put back).\n");
