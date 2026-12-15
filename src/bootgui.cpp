@@ -36,7 +36,7 @@
 #include <vector>
 #include <algorithm>
 
-static const wchar_t* SK_BOOT_VER = L"0.6";
+static const wchar_t* SK_BOOT_VER = L"0.7";
 static const wchar_t* CREDIT_EN = L"Developed by Anis Ansari  \u00b7  anis.ansari1991@gmail.com";
 static const wchar_t* CREDIT_AR = L"تطوير أنيس أنصاري  \u00b7  Developed by Anis Ansari  \u00b7  anis.ansari1991@gmail.com";
 
@@ -603,7 +603,7 @@ static void layoutDone() {
     focus(item(restart ? ID_RESTART : ID_BACK));
 }
 static void layoutFail() {
-    frame(T(T_FAIL_TITLE), g_lastCode == 20 ? T(T_FAIL_PW) : (g_lastCode >= 80 && g_lastCode <= 87) ? T(T_FAIL_LIC) : F(T_FAIL_TEXT, g_lastCode));   // 0.7: licence / trial stop
+    frame(T(T_FAIL_TITLE), g_lastCode == 20 ? T(T_FAIL_PW) : (g_lastCode >= 80 && g_lastCode <= 89) ? T(T_FAIL_LIC) : F(T_FAIL_TEXT, g_lastCode));   // 0.7: licence / trial stop
     int m = Sx(28), top = listTop(true);
     HWND e = ctl(L"EDIT", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_BORDER, m, top, g_cw - 2 * m, navY() - Sx(14) - top, ID_DETAILS, g_fSmall);
     std::wstring t; for (auto& l : splitLines(g_details)) t += l + L"\r\n";

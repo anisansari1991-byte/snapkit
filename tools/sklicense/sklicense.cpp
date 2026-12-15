@@ -9,6 +9,10 @@
 //   sklicense key    --pack <pack file|text> --packkey <file> --serial <n> --request <request code>
 //                    [--edition home|pro|business] [--features <hex>] [--expires YYYY-MM-DD]   (prints SK1-... activation key)
 //   sklicense show   <key>                                   decode a key (no signature check)
+//   sklicense manifest --key <update-key file> --version <x.y.z> --url <https://... or /v1/download/name> --file <SnapKitSetup.exe>
+//                    [--min <x.y>] [--notes-en-file <utf-8 file>] [--notes-ar-file <utf-8 file>] [--out <file>]
+//                    0.7 F2: signed update manifest (UPDATE key, offline on Anis's PC) - upload it to the server (server/README.md)
+//   (the activation SERVER key and the UPDATE key are made with genkey too; "pub" prints their public halves for build.sh)
 //   --force          (tests only) also make keys that SnapKit must refuse: serial outside the pack, pack key not certified
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0601
@@ -47,7 +51,7 @@ static uint16_t parseDay(const std::string& s) {      // YYYY-MM-DD -> days sinc
 
 int wmain(int argc, wchar_t** argv) {
     fprintf(stderr, "sklicense - SnapKit licence tool (vendor / distributor only). Developed by Anis Ansari - anis.ansari1991@gmail.com\n");
-    if (argc < 2) { fprintf(stderr, "usage: sklicense genkey|pub|pack|key|show ...\n"); return 1; }
+    if (argc < 2) { fprintf(stderr, "usage: sklicense genkey|pub|pack|key|show|manifest ...\n"); return 1; }
     std::string cmd = narrow(argv[1]);
     std::vector<std::string> a; for (int i = 2; i < argc; ++i) a.push_back(narrow(argv[i]));
     auto opt = [&](const char* name) -> std::string { for (size_t i = 0; i + 1 < a.size(); ++i) if (a[i] == name) return a[i + 1]; return ""; };
@@ -98,6 +102,29 @@ int wmain(int argc, wchar_t** argv) {
         bool ok = skc::ecdsaSign(pk, h, k.sig); SecureZeroMemory(pk, 96);
         if (!ok) { fprintf(stderr, "signing failed\n"); return 2; }
         printf("%s\n", skl::licText(p, k).c_str());
+        return 0;
+    }
+    if (cmd == "manifest") {
+        uint8_t uk[96]; if (!readKey(opt("--key"), uk)) return 2;
+        std::string ver = opt("--version"), url = opt("--url"), file = opt("--file");
+        if (ver.empty() || url.empty() || file.empty()) { fprintf(stderr, "manifest needs --version, --url and --file\n"); return 1; }
+        for (char c : ver) if (!(isalnum((unsigned char)c) || c == '.' || c == '-')) { fprintf(stderr, "bad --version\n"); return 1; }
+        FILE* f = fopen(file.c_str(), "rb"); if (!f) { fprintf(stderr, "cannot open %s\n", file.c_str()); return 2; }
+        skc::Sha256 h; std::vector<uint8_t> b(1 << 20); size_t n, size = 0;
+        while ((n = fread(b.data(), 1, b.size(), f)) > 0) { h.update(b.data(), n); size += n; }
+        fclose(f); uint8_t dg[32]; h.final(dg);
+        auto oneLine = [&](const char* o) { std::string t, r; if (!opt(o).empty() && readFile(opt(o), t)) { if (t.size() >= 3 && (uint8_t)t[0] == 0xEF) t = t.substr(3); for (char c : t) r += (c == '\r' || c == '\n' || c == '\t') ? ' ' : c; } while (!r.empty() && r.back() == ' ') r.pop_back(); return r; };
+        std::string body = "SKUPD1\nversion=" + ver + "\nurl=" + url + "\nsize=" + std::to_string(size) + "\nsha256=" + skc::hexEnc(dg, 32) + "\n";
+        if (!opt("--min").empty()) body += "minver=" + opt("--min") + "\n";
+        std::string ne = oneLine("--notes-en-file"), na = oneLine("--notes-ar-file");
+        if (!ne.empty()) body += "notes_en=" + ne + "\n";
+        if (!na.empty()) body += "notes_ar=" + na + "\n";
+        skc::Sha256 m; const char* d = "SNAPKIT-UPDATE-1"; m.update(d, strlen(d)); m.update(body.data(), body.size()); uint8_t md[32]; m.final(md);
+        uint8_t sig[64]; bool ok = skc::ecdsaSign(uk, md, sig); SecureZeroMemory(uk, 96);
+        if (!ok) { fprintf(stderr, "signing failed\n"); return 2; }
+        std::string out = body + "sig=" + skc::hexEnc(sig, 64) + "\n";
+        if (!opt("--out").empty()) { FILE* o = fopen(opt("--out").c_str(), "wb"); if (!o) return 2; fwrite(out.data(), 1, out.size(), o); fclose(o); fprintf(stderr, "manifest written: %s\n", opt("--out").c_str()); }
+        else fwrite(out.data(), 1, out.size(), stdout);
         return 0;
     }
     if (cmd == "show") {

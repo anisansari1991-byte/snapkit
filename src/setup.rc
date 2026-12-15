@@ -16,8 +16,8 @@ IDR_SKBOOT32    RCDATA "../out/skboot32.exe"
 IDR_SKBOOT64    RCDATA "../out/skboot64.exe"
 IDR_RESTSTART   RCDATA "../winpe/restore-start.cmd"
 1 VERSIONINFO
-FILEVERSION 0,6,0,1
-PRODUCTVERSION 0,6,0,1
+FILEVERSION 0,7,0,1
+PRODUCTVERSION 0,7,0,1
 BEGIN
  BLOCK "StringFileInfo"
  BEGIN
@@ -25,9 +25,9 @@ BEGIN
   BEGIN
    VALUE "CompanyName", "Anis Ansari"
    VALUE "FileDescription", "SnapKit Setup"
-   VALUE "FileVersion", "0.6"
+   VALUE "FileVersion", "0.7"
    VALUE "ProductName", "SnapKit"
-   VALUE "ProductVersion", "0.6"
+   VALUE "ProductVersion", "0.7"
    VALUE "LegalCopyright", "Copyright (C) 2026 Anis Ansari"
    VALUE "Comments", "Developed by Anis Ansari - anis.ansari1991@gmail.com"
   END

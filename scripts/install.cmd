@@ -108,7 +108,7 @@ if /i "%MODE%"=="cross" (
 rem --- 6. "Apps and Features" entry -------------------------------------------
 set ARP=HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SnapKit
 reg add "%ARP%" /f /v DisplayName /d "SnapKit - Snapshot and Restore" >nul
-reg add "%ARP%" /f /v DisplayVersion /d "0.6" >nul
+reg add "%ARP%" /f /v DisplayVersion /d "0.7" >nul
 reg add "%ARP%" /f /v Publisher /d "Anis Ansari" >nul
 reg add "%ARP%" /f /v Contact /d "anis.ansari1991@gmail.com" >nul
 reg add "%ARP%" /f /v HelpLink /d "mailto:anis.ansari1991@gmail.com" >nul
@@ -121,12 +121,14 @@ reg add "%ARP%" /f /v NoRepair /t REG_DWORD /d 1 >nul
 rem --- 7. licence: the 15-day trial starts now (a reinstall on the same PC never restarts it) ------
 "%ProgramFiles%\SnapKit\%EXE%" license init >nul 2>&1
 if not "%SK_LICENSE_KEY%"=="" "%ProgramFiles%\SnapKit\%EXE%" license activate "%SK_LICENSE_KEY%" || echo WARNING: the activation key was not accepted - SnapKit runs as a trial.
+rem 0.7 F2: light daily check (online activation confirm + signed automatic updates), background priority
+"%ProgramFiles%\SnapKit\%EXE%" online task on >nul 2>&1
 rem --- first snapshot ---------------------------------------------------
 echo.
 echo Taking the first snapshot of %PROTECT% ...
 "%ProgramFiles%\SnapKit\%EXE%" create %PROTECT% --desc "First snapshot after install"
 set SKRC=%errorlevel%
-if %SKRC% GEQ 80 if %SKRC% LEQ 87 (
+if %SKRC% GEQ 80 if %SKRC% LEQ 89 (
   echo.
   echo SnapKit is installed, but it is not activated on this PC ^(trial ended^). Open SnapKit and press "Activate SnapKit".
   goto :afterfirst

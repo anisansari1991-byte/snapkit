@@ -96,7 +96,7 @@ static const uint32_t CHUNK      = 1u << 20;        // 1 MiB per chunk
 static const wchar_t* STORE_LABEL = L"SNAPSTORE";
 static const wchar_t* STORE_DIR   = L"snapkit";
 static const wchar_t* STORE_MARK  = L"snapkit.store";   // marker file: any volume with <root>\snapkit\snapkit.store is a store
-static const wchar_t* SK_VER      = L"0.6";
+static const wchar_t* SK_VER      = L"0.7";
 static const wchar_t* SK_CREDIT   = L"Developed by Anis Ansari  -  anis.ansari1991@gmail.com";
 static const wchar_t* ZSTD_NOTE   = L"Compression: zstd 1.5.7 (BSD licence) - Copyright (c) Meta Platforms, Inc. and affiliates. See 'snapkit licenses'.";
 
@@ -8192,8 +8192,15 @@ static int cmdAgent(const std::vector<std::wstring>&) { return 1; }
 // Licensing never touches snapshot files: images are not encrypted or bound with any licence / machine key, nothing is deleted,
 // and activating a key (here or on another PC) unlocks them again. The trial / licence markers are separate small files.
 #if SKF_LICENSE
-enum LicState { LS_LICENSED = 0, LS_TRIAL, LS_ENDED, LS_CLOCK, LS_PCCHANGED, LS_CHANGED };
-static const wchar_t* LIC_STATE_WORD[] = { L"licensed", L"trial", L"ended", L"clock", L"pcchanged", L"changed" };
+enum LicState { LS_LICENSED = 0, LS_TRIAL, LS_ENDED, LS_CLOCK, LS_PCCHANGED, LS_CHANGED, LS_DUPLICATE, LS_BLOCKED };   // 0.7 F2: duplicate / blocked = signed online answer
+static const wchar_t* LIC_STATE_WORD[] = { L"licensed", L"trial", L"ended", L"clock", L"pcchanged", L"changed", L"duplicate", L"blocked" };
+// 0.7 F2 online activation + update (W3_online.cpp)
+static int onlBlockKind(uint32_t serial);
+static int onlActivate(const std::string& lic, uint32_t serial, bool offlineOnly);
+static int onlCheck(bool force, bool quiet);
+static int cmdLicenseOnline(const std::vector<std::wstring>& a);
+static void onlStatusFields(uint32_t serial, std::wstring& state, std::wstring& confirmed);
+static std::string g_selfHashHex;   // this engine file's own SHA-256 (sent with the update check)
 // exit codes
 static const int LIC_RC_ENDED = 80, LIC_RC_CLOCK = 81, LIC_RC_BADKEY = 82, LIC_RC_RANGE = 83, LIC_RC_EXPIRED = 84, LIC_RC_WRONGPC = 85,
                  LIC_RC_CAP = 86, LIC_RC_CHANGED = 87;
@@ -8370,6 +8377,7 @@ static int licSelfCheck() {                                     // 0 ok, 1 chang
     if (at == std::string::npos) return cached = 1;
     memset(&f[at + 16], 0, 32);
     uint8_t h[32]; skc::sha256(f.data(), end, h);
+    g_selfHashHex = skc::hexEnc(h, 32);
     return cached = skc::ctEqual(h, want, 32) ? 0 : 1;
 }
 
@@ -8485,6 +8493,8 @@ static LicStatus licEval(bool writeBack = true) {
     }
     if (st.haveKey) {
         st.state = LS_LICENSED;
+        int bk = onlBlockKind(st.ki.key.serial);                // 0.7 F2: the server said duplicate / blacklisted (signed marker)
+        if (bk) st.state = bk == 2 ? LS_BLOCKED : LS_DUPLICATE;
         if (st.ki.diskChanged && !licInPE()) {                  // disk-only change (clone / new disk): keep working, log once per disk
             std::wstring flag = licDirPersist() + L"\\disk-" + fromUtf8(skc::hexEnc(m.disk, 4)) + licTag() + L".seen";
             if (!fileExists(flag)) {
@@ -8577,7 +8587,7 @@ static void licAddSnaps(int n) {                                 // trial snapsh
 
 // ---- messages (GUI shows its own EN + AR text for these exit codes)
 static int licStopCode(const LicStatus& s) {
-    switch (s.state) { case LS_ENDED: return LIC_RC_ENDED; case LS_CLOCK: return LIC_RC_CLOCK; case LS_PCCHANGED: return LIC_RC_WRONGPC; case LS_CHANGED: return LIC_RC_CHANGED; default: return 0; }
+    switch (s.state) { case LS_ENDED: return LIC_RC_ENDED; case LS_CLOCK: return LIC_RC_CLOCK; case LS_PCCHANGED: return LIC_RC_WRONGPC; case LS_CHANGED: return LIC_RC_CHANGED; case LS_DUPLICATE: return 88; case LS_BLOCKED: return 89; default: return 0; }
 }
 static void licStopMessage(const LicStatus& s) {
     switch (s.state) {
@@ -8587,6 +8597,8 @@ static void licStopMessage(const LicStatus& s) {
     case LS_PCCHANGED: epr(L"This PC's motherboard changed, so the licence (or trial) of the old PC does not apply. Activate a key for this PC:\n"
                            L"  snapkit license request   ->   send the code to your distributor   ->   snapkit license activate <key>\n"); break;
     case LS_CHANGED: epr(L"This SnapKit program file was changed or damaged. Reinstall SnapKit from the original setup. Your snapshots are safe.\n"); break;
+    case LS_DUPLICATE: epr(L"This activation key is activated on another PC (one key = one PC). SnapKit is stopped on this PC until it has its own key. Your snapshots are safe and kept.\n"); break;
+    case LS_BLOCKED: epr(L"This activation key is blocked by SnapKit (used on too many PCs). Contact your seller or Anis Ansari, anis.ansari1991@gmail.com. Your snapshots are safe and kept.\n"); break;
     default: break;
     }
 }
@@ -8595,7 +8607,7 @@ static bool licFree(const std::wstring& cmd, const std::vector<std::wstring>& a)
     std::wstring s0 = a.empty() ? L"" : lower(a[0]);
     static const wchar_t* freeCmds[] = { L"license", L"licenses", L"about", L"--version", L"help", L"selftest", L"list", L"info", L"stores", L"volumes", L"disks",
         L"diskof", L"checkdisk", L"copy-boot", L"store-init", L"store-plan", L"store-map", L"config", L"exclude", L"retention", L"schedule", L"password",
-        L"reset-request", L"reset-apply", L"nas-add", L"nas-list", L"nas-remove", L"audit", L"verify-log", L"space" };
+        L"reset-request", L"reset-apply", L"nas-add", L"nas-list", L"nas-remove", L"audit", L"verify-log", L"space", L"update", L"online" };   // update / online check themselves
     for (auto* c : freeCmds) if (cmd == c) return true;
     static const wchar_t* offSubs[] = { L"status", L"off", L"remove", L"clear", L"disconnect", L"unpair", L"list" };
     if (cmd == L"agent" || cmd == L"shield" || cmd == L"watch" || cmd == L"rescue" || cmd == L"boot-key" || cmd == L"telegram" || cmd == L"cloud" || cmd == L"console")
@@ -8658,10 +8670,13 @@ static int cmdLicense(const std::vector<std::wstring>& a) {
     if (sub == L"activate") {
         if (a.size() < 2) { epr(L"usage: snapkit license activate <key | key file>\n"); return 1; }
         if (licSelfCheck() == 1) { LicStatus x; x.state = LS_CHANGED; licStopMessage(x); return LIC_RC_CHANGED; }
-        std::string text = toUtf8(a[1]);
+        bool offlineOnly = false; std::vector<std::wstring> parts;
+        for (size_t i = 1; i < a.size(); ++i) { if (lower(a[i]) == L"--offline") offlineOnly = true; else parts.push_back(a[i]); }
+        if (parts.empty()) { epr(L"usage: snapkit license activate <key | key file> [--offline]\n"); return 1; }
+        std::string text = toUtf8(parts[0]);
         std::vector<uint8_t> fb;
-        if (fileExists(a[1]) && readBytes(a[1], fb, 8192)) text.assign(fb.begin(), fb.end());
-        for (size_t i = 2; i < a.size(); ++i) text += toUtf8(a[i]);       // key pasted as several arguments
+        if (fileExists(parts[0]) && readBytes(parts[0], fb, 8192)) text.assign(fb.begin(), fb.end());
+        for (size_t i = 1; i < parts.size(); ++i) text += toUtf8(parts[i]);   // key pasted as several arguments
         LicKeyInfo ki; std::wstring why;
         int rc = licVerifyText(text, ki, licNow(), why);
         if (rc) {
@@ -8671,6 +8686,9 @@ static int cmdLicense(const std::vector<std::wstring>& a) {
             return rc;
         }
         std::string clean = skl::licText(ki.pack, ki.key);
+        // 0.7 F2: ask the activation server first (one key = one PC); no server / no internet -> offline activation as before
+        int orc = onlActivate(clean, ki.key.serial, offlineOnly);
+        if (orc == 88 || orc == 89) { auditWrite(L"license-activate", L"fail(" + std::to_wstring(orc) + L")", L"refused by the activation server"); return orc; }
         std::wstring dir = licDirPersist(); CreateDirectoryW(dir.c_str(), nullptr); SetFileAttributesW(dir.c_str(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
         bool ok = writeBytes(dir + L"\\license" + licTag() + L".txt", clean.data(), clean.size());
         ok = licRegSet(L"K", std::vector<uint8_t>(clean.begin(), clean.end())) || ok;
@@ -8678,6 +8696,8 @@ static int cmdLicense(const std::vector<std::wstring>& a) {
         if (!ok) { epr(L"ERROR: the licence could not be saved (run as Administrator).\n"); return 1; }
         pr(L"SnapKit activated. Edition: %hs, serial %u, distributor %u, valid until: %ls.\n", skl::editionName(ki.key.edition), ki.key.serial, ki.pack.dist, licDayText(ki.key.expiry).c_str());
         if (ki.diskChanged) pr(L"Note: the Windows disk differs from the request code (motherboard matches) - accepted.\n");
+        pr(orc == 0 ? L"Activated online: the SnapKit server confirmed this key for this PC.\n"
+                    : L"Activated offline. It is confirmed online automatically when this PC has internet (light daily check).\n");
         pr(L"All snapshots on this PC can be restored again.\n");
         auditWrite(L"license-activate", L"ok", L"serial " + std::to_wstring(ki.key.serial) + L" distributor " + std::to_wstring(ki.pack.dist));
         return 0;
@@ -8690,14 +8710,17 @@ static int cmdLicense(const std::vector<std::wstring>& a) {
         auditWrite(L"license-remove", L"ok", L"");
         return 0;
     }
-    if (sub != L"status") { epr(L"usage: snapkit license status [--tsv] | activate <key|file> | request | remove | machine\n"); return 1; }
+    if (sub == L"online") return cmdLicenseOnline(a);
+    if (sub == L"check") { bool force = false; for (auto& x : a) if (lower(x) == L"--force" || lower(x) == L"--now") force = true; return onlCheck(force, g_opt.quiet); }
+    if (sub != L"status") { epr(L"usage: snapkit license status [--tsv] | activate <key|file> [--offline] | request | remove | machine | online [--tsv] | check [--force]\n"); return 1; }
     LicStatus s; if (licBypass()) s.daysLeft = SK_TRIAL_DAYS; else s = licEval(true);   // bypass: CI test builds only
     uint32_t cap = licMaxSnaps();
     if (g_opt.tsv) {
-        // state  daysLeft  trialDays  snapsUsed  snapsMax  edition  serial  distributor  expiry  requestCode  boardSource  diskChanged
-        pr(L"%ls\t%d\t%d\t%u\t%u\t%hs\t%u\t%u\t%ls\t%ls\t%ls\t%d\n", LIC_STATE_WORD[s.state], s.daysLeft, SK_TRIAL_DAYS, s.snaps, cap,
+        // state  daysLeft  trialDays  snapsUsed  snapsMax  edition  serial  distributor  expiry  requestCode  boardSource  diskChanged  online  onlineConfirmed
+        std::wstring ost = L"off", oconf; if (!licBypass()) onlStatusFields(s.haveKey ? s.ki.key.serial : 0, ost, oconf);
+        pr(L"%ls\t%d\t%d\t%u\t%u\t%hs\t%u\t%u\t%ls\t%ls\t%ls\t%d\t%ls\t%ls\n", LIC_STATE_WORD[s.state], s.daysLeft, SK_TRIAL_DAYS, s.snaps, cap,
            s.haveKey ? skl::editionName(s.ki.key.edition) : "", s.haveKey ? s.ki.key.serial : 0, s.haveKey ? s.ki.pack.dist : 0,
-           s.haveKey ? licDayText(s.ki.key.expiry).c_str() : L"", licRequestCode().c_str(), m.boardSrc.c_str(), s.haveKey && s.ki.diskChanged ? 1 : 0);
+           s.haveKey ? licDayText(s.ki.key.expiry).c_str() : L"", licRequestCode().c_str(), m.boardSrc.c_str(), s.haveKey && s.ki.diskChanged ? 1 : 0, ost.c_str(), oconf.c_str());
         return 0;
     }
     pr(L"SnapKit %ls - %ls\n", SK_VER, SK_CREDIT);
@@ -8711,8 +8734,15 @@ static int cmdLicense(const std::vector<std::wstring>& a) {
     case LS_CLOCK: pr(L"Status: STOPPED - the PC clock was set back. Correct the date and time.\n"); break;
     case LS_PCCHANGED: pr(L"Status: NOT ACTIVATED for this PC (motherboard changed) - activate a key made for this PC.\n"); break;
     case LS_CHANGED: pr(L"Status: STOPPED - this SnapKit program file was changed or damaged; reinstall SnapKit.\n"); break;
+    case LS_DUPLICATE: pr(L"Status: STOPPED - this key (serial %u) is activated on another PC; this PC needs its own key (snapshots are kept).\n", s.ki.key.serial); break;
+    case LS_BLOCKED: pr(L"Status: STOPPED - this key (serial %u) is blocked by SnapKit (snapshots are kept).\n", s.ki.key.serial); break;
     }
     if (!s.note.empty()) pr(L"%ls\n", s.note.c_str());
+    if (s.haveKey && !licBypass()) {
+        std::wstring ost, oconf; onlStatusFields(s.ki.key.serial, ost, oconf);
+        pr(L"Online: %ls\n", ost == L"ok" ? (L"confirmed by the SnapKit server" + (oconf.empty() ? L"" : L" (" + oconf + L")")).c_str() : ost == L"off" ? L"offline activation (no server in this build)" :
+                             ost == L"duplicate" ? L"key activated on another PC" : ost == L"blocked" ? L"key blocked" : L"not yet confirmed (checked automatically when online)");
+    }
     pr(L"Request code (for a key bound to this PC): %ls\n", licRequestCode().c_str());
     if (m.weak) pr(L"Note: this PC has blank motherboard serials; SnapKit uses %ls.\n", m.boardSrc.c_str());
 #if SK_LIC_MASTER_IS_TEST
@@ -8724,6 +8754,455 @@ static int cmdLicense(const std::vector<std::wstring>& a) {
 static int licGate(const std::wstring&, const std::vector<std::wstring>&, int, const std::vector<std::wstring>*) { return 0; }
 static void licGuard(const wchar_t*) {}
 static void licAddSnaps(int) {}
+#endif
+
+// ---------------------------------------------------------------- 0.7 feature 2: online activation + auto update
+// Server: server/ (Cloudflare Worker, free tier). Nothing here is required: without a server URL or without internet SnapKit
+// keeps the offline activation (0.7 F1) and simply tries again later.
+//  * Online activation: "license activate" asks the server first (key + this PC's motherboard id + a random install id).
+//    One key = one machine: the server binds the serial to the first motherboard; another motherboard with the same serial
+//    is refused (duplicate) and after a few such PCs the serial is blacklisted (leaked key). Offline activation stays the
+//    fallback when the server cannot be reached; it is confirmed later by the light daily check.
+//  * Every answer is signed by the SERVER key (ECDSA P-256, only its PUBLIC half is in SnapKit) and carries our nonce, so
+//    a fake server or a replayed old answer is ignored. A duplicate / blacklisted answer stops the licence (exit 88 / 89):
+//    small signed marker files, snapshot files are never opened, changed or deleted; "Activate" again after Anis unblocks.
+//  * Auto update: a manifest (version, URL, size, SHA-256) signed OFFLINE with Anis's UPDATE key; the setup file is
+//    downloaded, its size + SHA-256 checked, then SnapKitSetup.exe /update replaces only the program files.
+//    A changed SnapKit (self-hash fails) or a blocked key gets no update (checked here and on the server).
+#if SKF_LICENSE
+static const int LIC_RC_DUPLICATE = 88, LIC_RC_BLOCKED = 89;
+#ifndef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1
+#define WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1 0x00000200
+#endif
+#ifndef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2
+#define WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 0x00000800
+#endif
+static std::wstring onlUrl() {
+    std::wstring u = setting(L"onlineapi", fromUtf8(SK_ONLINE_URL_STR));
+    while (!u.empty() && (u.back() == L'/' || u.back() == L' ')) u.pop_back();
+    return lower(u) == L"off" ? L"" : u;
+}
+static uint64_t onlNow() { return licNow(); }
+static std::string onlHex(const void* p, size_t n) { return skc::hexEnc((const uint8_t*)p, n); }
+// ---- one HTTP(S) request; short time limits so a PC without internet never waits long. sink: body -> file (downloads)
+struct OnResp { int code = 0; std::string body; DWORD err = 0; uint64_t got = 0; };
+static int onlHttp(const std::wstring& method, const std::wstring& url, const std::string& body, OnResp& r, HANDLE sink = INVALID_HANDLE_VALUE, DWORD recvMs = 30000) {
+    r = OnResp();
+    URL_COMPONENTS uc{}; uc.dwStructSize = sizeof(uc);
+    std::vector<wchar_t> host(512), path(8192);
+    uc.lpszHostName = host.data(); uc.dwHostNameLength = 511; uc.lpszUrlPath = path.data(); uc.dwUrlPathLength = 8191;
+    std::vector<wchar_t> extra(8192); uc.lpszExtraInfo = extra.data(); uc.dwExtraInfoLength = 8191;
+    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) { r.err = GetLastError(); return 0; }
+    std::wstring full = std::wstring(path.data()) + extra.data();
+    HINTERNET s = WinHttpOpen((L"SnapKit/" + std::wstring(SK_VER) + L" (Anis Ansari)").c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!s) { r.err = GetLastError(); return 0; }
+    DWORD prot = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+    WinHttpSetOption(s, WINHTTP_OPTION_SECURE_PROTOCOLS, &prot, sizeof(prot));
+    WinHttpSetTimeouts(s, 8000, 8000, 15000, (int)recvMs);
+    if (HINTERNET c = WinHttpConnect(s, host.data(), uc.nPort, 0)) {
+        DWORD fl = uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0;
+        if (HINTERNET q = WinHttpOpenRequest(c, method.c_str(), full.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, fl)) {
+            const wchar_t* hdr = body.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : L"Content-Type: application/json\r\n";
+            if (WinHttpSendRequest(q, hdr, body.empty() ? 0 : (DWORD)-1L, (LPVOID)body.data(), (DWORD)body.size(), (DWORD)body.size(), 0) && WinHttpReceiveResponse(q, nullptr)) {
+                DWORD sc = 0, sz = sizeof(sc);
+                WinHttpQueryHeaders(q, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &sc, &sz, WINHTTP_NO_HEADER_INDEX);
+                r.code = (int)sc;
+                bool toFile = sink != INVALID_HANDLE_VALUE && r.code == 200;
+                std::vector<char> b(1 << 16); DWORD n = 0;
+                while (WinHttpReadData(q, b.data(), (DWORD)b.size(), &n) && n) {
+                    if (toFile) { if (!writeAll(sink, b.data(), n)) { r.err = GetLastError(); break; } r.got += n; }
+                    else if (r.body.size() < (1u << 20)) r.body.append(b.data(), n);
+                }
+            } else r.err = GetLastError();
+            WinHttpCloseHandle(q);
+        } else r.err = GetLastError();
+        WinHttpCloseHandle(c);
+    } else r.err = GetLastError();
+    WinHttpCloseHandle(s);
+    return r.code;
+}
+static std::wstring onlNetWhy(const OnResp& r) {
+    if (r.code) return L"the SnapKit server answered HTTP " + std::to_wstring(r.code);
+    if (r.err == 12175 || r.err == 12157) return L"secure connection (TLS) failed - on Windows 7 install update KB3140245 (TLS 1.2)";
+    return L"no connection to the SnapKit server (WinHTTP error " + std::to_wstring(r.err) + L") - no internet?";
+}
+static std::string onlJsonField(const std::string& s, const char* key) {     // flat JSON, plain values only (token, sig, status, why)
+    std::string k = std::string("\"") + key + "\""; size_t p = s.find(k); if (p == std::string::npos) return "";
+    p = s.find(':', p + k.size()); if (p == std::string::npos) return "";
+    ++p; while (p < s.size() && s[p] == ' ') ++p;
+    if (p < s.size() && s[p] == '"') { size_t e = s.find('"', p + 1); return e == std::string::npos ? "" : s.substr(p + 1, e - p - 1); }
+    size_t e = s.find_first_of(",}", p); return s.substr(p, e == std::string::npos ? std::string::npos : e - p);
+}
+// ---- state: %ProgramData%\SnapKitLicense (hidden; uninstall leaves it, like the licence itself)
+static std::wstring onlStatePath() { return licDirPersist() + L"\\online" + licTag() + L".txt"; }
+static std::map<std::wstring, std::wstring> onlLoad() {
+    std::map<std::wstring, std::wstring> m;
+    for (auto& l : readLines(onlStatePath())) { size_t e = l.find(L'='); if (e != std::wstring::npos) m[l.substr(0, e)] = l.substr(e + 1); }
+    return m;
+}
+static void onlSave(const std::map<std::wstring, std::wstring>& m) {
+    std::vector<std::wstring> v{L"# SnapKit online activation state - Developed by Anis Ansari - anis.ansari1991@gmail.com"};
+    for (auto& kv : m) v.push_back(kv.first + L"=" + kv.second);
+    CreateDirectoryW(licDirPersist().c_str(), nullptr); SetFileAttributesW(licDirPersist().c_str(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+    writeLines(onlStatePath(), v);
+}
+static std::string onlInstId() {                                // random id of this installation (sent with every call)
+    std::wstring p = licDirPersist() + L"\\inst" + licTag() + L".txt"; std::vector<uint8_t> b;
+    if (readBytes(p, b, 64) && b.size() >= 32) { std::string s(b.begin(), b.begin() + 32); bool ok = true; for (char c : s) if (!isxdigit((unsigned char)c)) ok = false; if (ok) return s; }
+    uint8_t r[16]; skc::randomBytes(r, 16); std::string s = onlHex(r, 16);
+    CreateDirectoryW(licDirPersist().c_str(), nullptr); writeBytes(p, s.data(), s.size());
+    return s;
+}
+// ---- signed answers
+struct OnAns { std::map<std::string, std::string> f; std::string token, sig; };
+static bool onlVerify(const std::string& token, const std::string& sigHex) {
+    std::vector<uint8_t> pub, sig;
+    if (!skc::hexDec(SK_ONLINE_PUBKEY_HEX, pub) || pub.size() != 64 || !skc::hexDec(sigHex, sig) || sig.size() != 64) return false;
+    skc::Sha256 h; const char* d = "SNAPKIT-ONLINE-1"; h.update(d, strlen(d)); h.update(token.data(), token.size());
+    uint8_t dg[32]; h.final(dg);
+    return skc::ecdsaVerify(pub.data(), dg, sig.data());
+}
+static bool onlParse(const std::string& token, const std::string& sig, OnAns& a) {
+    if (!onlVerify(token, sig)) return false;
+    a.token = token; a.sig = sig; a.f.clear();
+    size_t st = 0;
+    while (st <= token.size()) {
+        size_t e = token.find(';', st); if (e == std::string::npos) e = token.size();
+        std::string kv = token.substr(st, e - st); size_t q = kv.find('=');
+        if (q != std::string::npos) a.f[kv.substr(0, q)] = kv.substr(q + 1);
+        st = e + 1;
+    }
+    return a.f["v"] == "1" && !a.f["st"].empty();
+}
+// ---- block markers: the signed duplicate / blacklisted answer, kept where the licence copies are (never in a snapshot file)
+static std::wstring onlBlockStoreName() { return L"\\sk-block-" + licBoardHex(licMachine()) + licTag() + L".dat"; }
+static std::vector<std::wstring> onlBlockPaths() {
+    std::vector<std::wstring> v;
+    if (!licInPE()) v.push_back(licDirPersist() + L"\\online-block" + licTag() + L".dat");
+    for (auto& s : licLocalStores()) v.push_back(s + onlBlockStoreName());
+    return v;
+}
+// 0 none, 1 duplicate (key used on another PC), 2 blacklisted - for this serial and this motherboard, signed by the server
+static int onlBlockKind(uint32_t serial) {
+    std::vector<std::string> texts; std::vector<uint8_t> b;
+    for (auto& p : onlBlockPaths()) if (readBytes(p, b, 4096)) texts.push_back(std::string(b.begin(), b.end()));
+    if (!licInPE() && licRegGet(L"B", b)) texts.push_back(std::string(b.begin(), b.end()));
+    std::string board = toUtf8(licBoardHex(licMachine()));
+    for (auto& t : texts) {
+        size_t nl = t.find('\n'); if (nl == std::string::npos) continue;
+        std::string tok = t.substr(0, nl), sig = t.substr(nl + 1); while (!sig.empty() && (sig.back() == '\n' || sig.back() == '\r' || sig.back() == ' ')) sig.pop_back();
+        OnAns a; if (!onlParse(tok, sig, a)) continue;
+        if (strtoul(a.f["serial"].c_str(), nullptr, 10) != serial || a.f["board"] != board) continue;
+        if (a.f["st"] == "blacklisted") return 2;
+        if (a.f["st"] == "duplicate") return 1;
+    }
+    return 0;
+}
+static void onlBlockWrite(const OnAns& a) {
+    std::string t = a.token + "\n" + a.sig + "\n";
+    CreateDirectoryW(licDirPersist().c_str(), nullptr);
+    for (auto& p : onlBlockPaths()) licWriteHidden(p, t.data(), t.size());
+    licRegSet(L"B", std::vector<uint8_t>(t.begin(), t.end()));
+}
+static void onlBlockClear() {
+    for (auto& p : onlBlockPaths()) { SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_NORMAL); DeleteFileW(p.c_str()); }
+    licRegDel(L"B");
+}
+// ---- ask the server. 0 = signed answer in a; -1 no server configured; -2 no connection / server error; -3 answer not genuine
+static int onlClaim(const wchar_t* kind, const std::string& lic, OnAns& a, std::wstring& why) {
+    std::wstring base = onlUrl();
+    if (base.empty()) { why = L"no SnapKit activation server is set up in this build"; return -1; }
+    uint8_t nb[16]; skc::randomBytes(nb, 16); std::string nonce = onlHex(nb, 16);
+    const LicMachine& m = licMachine();
+    std::string body = "{\"lic\":\"" + lic + "\",\"board\":\"" + toUtf8(licBoardHex(m)) + "\",\"disk\":\"" + onlHex(m.disk, 4) + "\",\"inst\":\"" + onlInstId() +
+                       "\",\"nonce\":\"" + nonce + "\",\"ver\":\"" + toUtf8(SK_VER) + "\"}";
+    OnResp r;
+    if (onlHttp(L"POST", base + L"/v1/" + kind, body, r) != 200) { why = onlNetWhy(r); return -2; }
+    if (!onlParse(onlJsonField(r.body, "token"), onlJsonField(r.body, "sig"), a)) { why = L"the answer is not signed by the SnapKit server (ignored)"; return -3; }
+    if (a.f["nonce"] != nonce || a.f["board"] != toUtf8(licBoardHex(m))) { why = L"the answer was not made for this request (ignored)"; return -3; }
+    return 0;
+}
+// apply a signed answer: ok -> confirmed (block markers removed); duplicate / blacklisted -> licence stops (markers written)
+static int onlApply(const OnAns& a, uint32_t serial) {
+    auto st = onlLoad(); std::string s = a.f.at("st");
+    uint64_t now = onlNow(), next = strtoull(a.f.count("next") ? a.f.at("next").c_str() : "86400", nullptr, 10);
+    st[L"serial"] = std::to_wstring(serial); st[L"lasttry"] = std::to_wstring(now); st[L"why"] = fromUtf8(a.f.count("why") ? a.f.at("why") : "");
+    if (s == "ok") {
+        bool was = onlBlockKind(serial) != 0;
+        onlBlockClear();
+        st[L"state"] = L"ok"; st[L"confirmed"] = std::to_wstring(now); st[L"next"] = std::to_wstring(now + (next < 3600 ? 3600 : next));
+        onlSave(st);
+        if (was) { appendLog(L"license.log", nowText() + L"  online: key " + std::to_wstring(serial) + L" unblocked by the server"); auditWrite(L"license-online", L"ok", L"unblocked"); }
+        return 0;
+    }
+    if (s == "duplicate" || s == "blacklisted") {
+        onlBlockWrite(a);
+        st[L"state"] = s == "duplicate" ? L"duplicate" : L"blocked"; st[L"next"] = std::to_wstring(now + 86400);
+        onlSave(st);
+        appendLog(L"license.log", nowText() + L"  online: key " + std::to_wstring(serial) + L" " + fromUtf8(s) + L" - " + st[L"why"]);
+        auditWrite(L"license-online", fromUtf8(s), st[L"why"]);
+        return s == "duplicate" ? LIC_RC_DUPLICATE : LIC_RC_BLOCKED;
+    }
+    st[L"state"] = L"invalid"; st[L"next"] = std::to_wstring(now + 86400); onlSave(st);   // server does not know the key (misconfigured): offline licence kept
+    return 0;
+}
+static void onlRefuseMsg(int rc, const std::wstring& why) {
+    if (rc == LIC_RC_DUPLICATE) epr(L"This activation key is already activated on another PC (one key works on one PC only). %ls\n"
+                                    L"Ask your SnapKit seller for a key for this PC. Your snapshots are safe and kept.\n", why.c_str());
+    else epr(L"This activation key is blocked by SnapKit (%ls). Contact your seller or Anis Ansari, anis.ansari1991@gmail.com. Your snapshots are safe and kept.\n", why.c_str());
+}
+// called by "license activate" after the offline checks passed. 0 = activated online, 1 = offline fallback, 88/89 = refused
+static int onlActivate(const std::string& lic, uint32_t serial, bool offlineOnly) {
+    if (offlineOnly) { auto st = onlLoad(); st[L"state"] = L"pending"; st[L"serial"] = std::to_wstring(serial); st[L"next"] = L"0"; onlSave(st); return 1; }
+    OnAns a; std::wstring why;
+    int c = onlClaim(L"activate", lic, a, why);
+    if (c == 0) {
+        int rc = onlApply(a, serial);
+        if (rc) { onlRefuseMsg(rc, fromUtf8(a.f["why"])); return rc; }
+        if (a.f["st"] == "ok") return 0;
+        why = L"the server does not accept this key (" + fromUtf8(a.f["why"]) + L") - kept as an offline activation";
+    }
+    auto st = onlLoad(); st[L"state"] = c == -1 ? L"off" : L"pending"; st[L"serial"] = std::to_wstring(serial); st[L"lasttry"] = std::to_wstring(onlNow());
+    st[L"next"] = std::to_wstring(onlNow() + 3600); st[L"why"] = why; onlSave(st);
+    if (c != -1) pr(L"Online activation not possible now: %ls.\n", why.c_str());
+    return 1;
+}
+// light check (daily task / GUI): only when licensed and due (or force). 0 ok / nothing to do, 88/89 = stopped now
+static int onlCheck(bool force, bool quiet) {
+    if (licBypass()) return 0;
+    LicStatus s = licEval(false);
+    if (!s.haveKey) { if (!quiet) pr(L"Online check: no activation key on this PC (trial) - nothing to check.\n"); return 0; }
+    auto st = onlLoad();
+    uint64_t now = onlNow(), next = _wcstoui64(st[L"next"].c_str(), nullptr, 10);
+    if (!force && next && now < next && st[L"serial"] == std::to_wstring(s.ki.key.serial)) { if (!quiet) pr(L"Online check: not due yet.\n"); return 0; }
+    OnAns a; std::wstring why;
+    int c = onlClaim(L"check", s.ki.text.empty() ? "" : skl::licText(s.ki.pack, s.ki.key), a, why);
+    if (c != 0) {
+        st[L"lasttry"] = std::to_wstring(now); st[L"why"] = why; if (st[L"state"].empty() || st[L"state"] == L"off") st[L"state"] = c == -1 ? L"off" : L"pending";
+        st[L"next"] = std::to_wstring(now + 6 * 3600); onlSave(st);
+        if (!quiet) pr(L"Online check: %ls. SnapKit keeps working and tries again later.\n", why.c_str());
+        return 0;
+    }
+    int rc = onlApply(a, s.ki.key.serial);
+    if (rc) { onlRefuseMsg(rc, fromUtf8(a.f["why"])); return rc; }
+    if (!quiet) pr(L"Online check: licence confirmed by the SnapKit server.\n");
+    return 0;
+}
+static std::wstring onlDate(const std::wstring& unixText) {
+    uint64_t u = _wcstoui64(unixText.c_str(), nullptr, 10); if (!u) return L"";
+    time_t t = (time_t)u; struct tm g = *gmtime(&t); wchar_t b[24]; swprintf(b, 24, L"%04d-%02d-%02d %02d:%02d UTC", g.tm_year + 1900, g.tm_mon + 1, g.tm_mday, g.tm_hour, g.tm_min); return b;
+}
+// for "license status --tsv": online state (off|none|ok|pending|duplicate|blocked|invalid) + confirmed date
+static void onlStatusFields(uint32_t serial, std::wstring& state, std::wstring& confirmed) {
+    auto st = onlLoad(); confirmed = L"";
+    if (onlUrl().empty()) { state = L"off"; return; }
+    if (!serial || st[L"serial"] != std::to_wstring(serial)) { state = L"none"; return; }
+    int bk = onlBlockKind(serial);
+    state = bk == 2 ? L"blocked" : bk == 1 ? L"duplicate" : (st[L"state"].empty() ? L"pending" : st[L"state"]);
+    if (state == L"blocked" || state == L"duplicate") return;
+    confirmed = onlDate(st[L"confirmed"]).substr(0, 10);
+}
+// ---------------------------------------------------------------- auto update
+static std::wstring updDir() { return pdDir() + L"\\update"; }
+static std::vector<int> updVer(const std::string& v) { std::vector<int> o; size_t st = 0; while (st < v.size()) { o.push_back(atoi(v.c_str() + st)); size_t d = v.find('.', st); if (d == std::string::npos) break; st = d + 1; } while (o.size() < 4) o.push_back(0); return o; }
+static int updCmp(const std::string& a, const std::string& b) { auto x = updVer(a), y = updVer(b); for (size_t i = 0; i < 4; ++i) if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1; return 0; }
+struct UpdInfo { std::string state = "error", version, url, sha, notesEn, notesAr, minver; uint64_t size = 0; std::wstring why; std::string text; };
+// manifest: "SKUPD1\n" key=value lines, "sig=<hex>" last; signature by the UPDATE key over SHA-256("SNAPKIT-UPDATE-1" | text before "sig=")
+static bool updParse(const std::string& text, UpdInfo& u, std::wstring& why) {
+    size_t sp = text.rfind("\nsig=");
+    if (text.compare(0, 7, "SKUPD1\n") != 0 || sp == std::string::npos) { why = L"not a SnapKit update manifest"; return false; }
+    std::string body = text.substr(0, sp + 1), sigHex = text.substr(sp + 5);
+    while (!sigHex.empty() && (sigHex.back() == '\n' || sigHex.back() == '\r' || sigHex.back() == ' ')) sigHex.pop_back();
+    std::vector<uint8_t> pub, sig;
+    if (!skc::hexDec(SK_UPDATE_PUBKEY_HEX, pub) || pub.size() != 64 || !skc::hexDec(sigHex, sig) || sig.size() != 64) { why = L"update manifest signature missing"; return false; }
+    skc::Sha256 h; const char* d = "SNAPKIT-UPDATE-1"; h.update(d, strlen(d)); h.update(body.data(), body.size()); uint8_t dg[32]; h.final(dg);
+    if (!skc::ecdsaVerify(pub.data(), dg, sig.data())) { why = L"the update manifest is NOT signed by SnapKit - refused"; return false; }
+    size_t st = 7;
+    while (st < body.size()) {
+        size_t e = body.find('\n', st); if (e == std::string::npos) e = body.size();
+        std::string l = body.substr(st, e - st); if (!l.empty() && l.back() == '\r') l.pop_back();
+        size_t q = l.find('='); if (q != std::string::npos) {
+            std::string k = l.substr(0, q), v = l.substr(q + 1);
+            if (k == "version") u.version = v; else if (k == "url") u.url = v; else if (k == "sha256") u.sha = v; else if (k == "size") u.size = strtoull(v.c_str(), nullptr, 10);
+            else if (k == "notes_en") u.notesEn = v; else if (k == "notes_ar") u.notesAr = v; else if (k == "minver") u.minver = v;
+        }
+        st = e + 1;
+    }
+    std::vector<uint8_t> sh;
+    if (u.version.empty() || u.url.empty() || !skc::hexDec(u.sha, sh) || sh.size() != 32 || !u.size) { why = L"update manifest is incomplete"; return false; }
+    u.text = text;
+    return true;
+}
+static int updCheck(UpdInfo& u) {                                 // 0 = answered (u.state: uptodate|available|none), else exit code
+    if (licSelfCheck() == 1) { u.state = "refused"; u.why = L"this SnapKit program file was changed - updates are refused. Reinstall SnapKit from the original setup"; return LIC_RC_CHANGED; }
+    LicStatus s; if (!licBypass()) s = licEval(false);
+    if (s.haveKey) { int bk = onlBlockKind(s.ki.key.serial); if (bk) { u.state = "refused"; u.why = bk == 2 ? L"this activation key is blocked - no updates" : L"this activation key is activated on another PC - no updates"; return bk == 2 ? LIC_RC_BLOCKED : LIC_RC_DUPLICATE; } }
+    std::wstring base = onlUrl();
+    if (base.empty()) { u.state = "error"; u.why = L"no SnapKit update server is set up in this build"; return 2; }
+    const LicMachine& m = licMachine();
+    wchar_t q[600];
+    swprintf(q, 600, L"/v1/update?raw=1&ver=%ls&arch=%ls&serial=%u&board=%ls&inst=%hs&self=%hs", SK_VER, sizeof(void*) == 8 ? L"64" : L"32",
+             s.haveKey ? s.ki.key.serial : 0, licBoardHex(m).c_str(), onlInstId().c_str(), g_selfHashHex.c_str());
+    OnResp r; int code = onlHttp(L"GET", base + q, "", r);
+    if (code == 404) { u.state = "none"; u.why = L"no update has been published yet"; return 0; }
+    if (code == 403) {
+        std::string st = onlJsonField(r.body, "status"); u.state = "refused"; u.why = L"the SnapKit server refused the update: " + fromUtf8(onlJsonField(r.body, "why"));
+        return st == "modified" ? LIC_RC_CHANGED : st == "duplicate" ? LIC_RC_DUPLICATE : LIC_RC_BLOCKED;
+    }
+    if (code != 200) { u.state = "error"; u.why = onlNetWhy(r); return 2; }
+    std::wstring why;
+    if (!updParse(r.body, u, why)) { u.state = "error"; u.why = why; return 3; }
+    if (!u.minver.empty() && updCmp(toUtf8(SK_VER), u.minver) < 0) { u.state = "error"; u.why = L"this update needs SnapKit " + fromUtf8(u.minver) + L" or newer - install it with the full setup"; return 3; }
+    u.state = updCmp(u.version, toUtf8(SK_VER)) > 0 ? "available" : "uptodate";
+    if (u.state == "available") {
+        CreateDirectoryW(pdDir().c_str(), nullptr); CreateDirectoryW(updDir().c_str(), nullptr);
+        writeBytes(updDir() + L"\\manifest.txt", u.text.data(), u.text.size());
+    }
+    return 0;
+}
+static std::wstring updField(const std::string& s) { std::wstring w = fromUtf8(s); for (auto& c : w) if (c == L'\t' || c == L'\r' || c == L'\n') c = L' '; return w; }
+static void updPrint(const UpdInfo& u) {
+    if (g_opt.tsv) {   // state  current  latest  size  notes_en  notes_ar  why
+        pr(L"%hs\t%ls\t%ls\t%llu\t%ls\t%ls\t%ls\n", u.state.c_str(), SK_VER, updField(u.version).c_str(), (unsigned long long)u.size, updField(u.notesEn).c_str(), updField(u.notesAr).c_str(), u.why.c_str());
+        return;
+    }
+    if (u.state == "available") pr(L"Update available: SnapKit %hs (you have %ls), %.1f MB.\n%ls%ls", u.version.c_str(), SK_VER, u.size / 1048576.0,
+                                   u.notesEn.empty() ? L"" : (L"What is new: " + fromUtf8(u.notesEn)).c_str(), u.notesEn.empty() ? L"" : L"\n");
+    else if (u.state == "uptodate") pr(L"SnapKit %ls is up to date.\n", SK_VER);
+    else if (u.state == "none") pr(L"SnapKit %ls - %ls.\n", SK_VER, u.why.c_str());
+    else epr(L"Update check: %ls.\n", u.why.c_str());
+}
+static bool updSha(const std::wstring& path, uint8_t out[32], uint64_t& size) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    skc::Sha256 s; std::vector<uint8_t> b(1 << 20); DWORD n = 0; size = 0;
+    while (ReadFile(h, b.data(), (DWORD)b.size(), &n, nullptr) && n) { s.update(b.data(), n); size += n; }
+    CloseHandle(h); s.final(out); return true;
+}
+static std::wstring selfDir() { wchar_t p[MAX_PATH] = {0}; GetModuleFileNameW(nullptr, p, MAX_PATH); std::wstring s = p; size_t i = s.find_last_of(L'\\'); return i == std::wstring::npos ? L"." : s.substr(0, i); }
+// download + verify + start SnapKitSetup.exe /update (wait: wait for it and return its exit code)
+static int updInstall(bool wait) {
+    UpdInfo u; int rc = updCheck(u);
+    if (rc) { updPrint(u); return rc; }
+    if (u.state != "available") { updPrint(u); return 0; }
+    std::wstring url = fromUtf8(u.url);
+    if (!url.empty() && url[0] == L'/') url = onlUrl() + url;                // file hosted by the SnapKit server itself (KV)
+    if (lower(url).compare(0, 8, L"https://") != 0 && lower(url).compare(0, 7, L"http://") != 0) { epr(L"Update: bad download address.\n"); return 3; }
+    CreateDirectoryW(pdDir().c_str(), nullptr); CreateDirectoryW(updDir().c_str(), nullptr);
+    std::wstring part = updDir() + L"\\SnapKitSetup-" + fromUtf8(u.version) + L".part", exe = updDir() + L"\\SnapKitSetup-" + fromUtf8(u.version) + L".exe";
+    for (auto& v : u.version) if (!(isalnum((unsigned char)v) || v == '.' || v == '-')) { epr(L"Update: bad version text.\n"); return 3; }
+    pr(L"Downloading SnapKit %hs (%.1f MB)...\n", u.version.c_str(), u.size / 1048576.0);
+    HANDLE h = CreateFileW(part.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) { epr(L"Update: cannot write %ls (run as Administrator).\n", part.c_str()); return 1; }
+    OnResp r; int code = onlHttp(L"GET", url, "", r, h, 120000); CloseHandle(h);
+    if (code != 200 || r.err) { DeleteFileW(part.c_str()); epr(L"Update download failed: %ls.\n", onlNetWhy(r).c_str()); return 2; }
+    uint8_t dg[32]; uint64_t sz = 0; std::vector<uint8_t> want; skc::hexDec(u.sha, want);
+    if (!updSha(part, dg, sz) || sz != u.size || !skc::ctEqual(dg, want.data(), 32)) {
+        DeleteFileW(part.c_str());
+        epr(L"Update refused: the downloaded file does not match the signed manifest (size %llu / %llu, SHA-256 %hs). Nothing was installed.\n",
+            (unsigned long long)sz, (unsigned long long)u.size, skc::hexEnc(dg, 32).c_str());
+        auditWrite(L"update", L"fail", L"hash mismatch " + fromUtf8(u.version));
+        return 4;
+    }
+    std::vector<uint8_t> mz; if (!readBytes(part, mz, 2) || mz.size() < 2 || mz[0] != 'M' || mz[1] != 'Z') { DeleteFileW(part.c_str()); epr(L"Update refused: not a program file.\n"); return 4; }
+    DeleteFileW(exe.c_str());
+    if (!MoveFileW(part.c_str(), exe.c_str())) { epr(L"Update: cannot prepare %ls.\n", exe.c_str()); return 1; }
+    pr(L"Verified: size and SHA-256 match the signed manifest.\n");
+    if (licTestEnv(L"SK_UPD_TEST_NOLAUNCH") == L"1") { pr(L"(test) setup not started: %ls\n", exe.c_str()); return 0; }
+    std::wstring dir = setting(L"updatedir", selfDir()), log = updDir() + L"\\update.log";
+    std::wstring cmd = L"\"" + exe + L"\" /update /dir \"" + dir + L"\" /log \"" + log + L"\"";
+    STARTUPINFOW si{}; si.cb = sizeof(si); si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE; PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> cl(cmd.begin(), cmd.end()); cl.push_back(0);
+    if (!CreateProcessW(nullptr, cl.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | (wait ? 0 : DETACHED_PROCESS), nullptr, updDir().c_str(), &si, &pi)) {
+        epr(L"Update: could not start the setup (error %lu).\n", GetLastError()); return 1;
+    }
+    appendLog(L"update.log", nowText() + L"  installing SnapKit " + fromUtf8(u.version) + L" over " + std::wstring(SK_VER) + L" in " + dir);
+    auditWrite(L"update", L"start", fromUtf8(u.version));
+    DWORD x = 0;
+    if (wait) { WaitForSingleObject(pi.hProcess, 15 * 60 * 1000); GetExitCodeProcess(pi.hProcess, &x); }
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    if (wait) { pr(x == 0 ? L"SnapKit %hs is installed. Restart SnapKit to use it.\n" : L"The update setup stopped with code %hs.\n", x == 0 ? u.version.c_str() : std::to_string(x).c_str()); return x ? 5 : 0; }
+    pr(L"The update is being installed in the background (log: %ls). Restart SnapKit when it is done.\n", log.c_str());
+    return 0;
+}
+// ---------------------------------------------------------------- scheduled light check (once a day, background priority)
+static std::wstring onlTaskName() { return L"SnapKit Online Check"; }
+static int onlTask(bool on) {
+    wchar_t self[MAX_PATH] = {0}; GetModuleFileNameW(nullptr, self, MAX_PATH);
+    std::wstring cmd;
+    if (on) {
+        std::string inst = onlInstId(); unsigned mins = (unsigned)(strtoul(inst.substr(0, 4).c_str(), nullptr, 16) % 420);   // spread over 10:00-16:59
+        wchar_t st[8]; swprintf(st, 8, L"%02u:%02u", 10 + mins / 60, mins % 60);
+        cmd = L"schtasks /create /f /tn \"" + onlTaskName() + L"\" /sc daily /st " + st + L" /ru SYSTEM /rl HIGHEST /tr \"\\\"" + std::wstring(self) + L"\\\" online tick\"";
+    } else cmd = L"schtasks /delete /f /tn \"" + onlTaskName() + L"\"";
+    std::wstring full = cmd;                                     // schtasks.exe directly (no console output: handles are not inherited)
+    STARTUPINFOW si{}; si.cb = sizeof(si); PROCESS_INFORMATION pi{}; std::vector<wchar_t> cl(full.begin(), full.end()); cl.push_back(0);
+    DWORD x = 1;
+    if (CreateProcessW(nullptr, cl.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) { WaitForSingleObject(pi.hProcess, 60000); GetExitCodeProcess(pi.hProcess, &x); CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
+    return (int)x;
+}
+static int onlTick() {
+    SetPriorityClass(GetCurrentProcess(), PROCESS_MODE_BACKGROUND_BEGIN);   // low CPU + disk priority: never slows the PC
+    int rc = onlCheck(false, true);
+    uint64_t now = onlNow(), last = _wcstoui64(setting(L"updatelast", L"0").c_str(), nullptr, 10);
+    uint64_t every = (uint64_t)_wtoi(setting(L"updatehours", L"24").c_str()) * 3600; if (every < 3600) every = 3600;
+    if (lower(setting(L"autoupdate", L"on")) != L"off" && now >= last + every && !onlUrl().empty()) {
+        saveSetting(L"updatelast", std::to_wstring(now));
+        UpdInfo u; int c = updCheck(u);
+        if (c == 0 && u.state == "available") { appendLog(L"update.log", nowText() + L"  automatic update to " + fromUtf8(u.version)); updInstall(false); }
+    }
+    return rc;
+}
+// ---------------------------------------------------------------- commands
+static int cmdOnline(const std::vector<std::wstring>& a) {
+    std::wstring sub = a.empty() ? L"status" : lower(a[0]);
+    if (sub == L"tick") return onlTick();
+    if (sub == L"task") { bool on = a.size() < 2 || lower(a[1]) != L"off"; int x = onlTask(on); pr(L"Online check task %ls%ls.\n", on ? L"on" : L"off", x ? L" (schtasks failed)" : L""); return x ? 1 : 0; }
+    if (sub == L"status") {
+        std::vector<std::wstring> b{L"online"}; return cmdLicenseOnline(b);
+    }
+    if (sub == L"server") {                                       // where the activation / update server is (default: built in)
+        if (a.size() >= 2) { std::wstring v = lower(a[1]) == L"default" ? L"" : a[1]; saveSetting(L"onlineapi", v); }
+        pr(L"Activation / update server: %ls\n", onlUrl().empty() ? L"(none - offline activation only)" : onlUrl().c_str()); return 0;
+    }
+    epr(L"usage: snapkit online status [--tsv] | server <https://...|default|off> | task on|off | tick\n"); return 1;
+}
+static int cmdLicenseOnline(const std::vector<std::wstring>&) {
+    LicStatus s; if (!licBypass()) s = licEval(false);
+    auto st = onlLoad(); std::wstring state, conf; onlStatusFields(s.haveKey ? s.ki.key.serial : 0, state, conf);
+    if (g_opt.tsv) {   // state  confirmed  lastTry  nextCheck  server  why
+        pr(L"%ls\t%ls\t%ls\t%ls\t%ls\t%ls\n", state.c_str(), onlDate(st[L"confirmed"]).c_str(), onlDate(st[L"lasttry"]).c_str(), onlDate(st[L"next"]).c_str(), onlUrl().c_str(), st[L"why"].c_str());
+        return 0;
+    }
+    pr(L"SnapKit online activation - %ls\nServer: %ls\n", SK_CREDIT, onlUrl().empty() ? L"(none set up - offline activation only)" : onlUrl().c_str());
+    if (!s.haveKey) pr(L"Status: no activation key on this PC (trial or ended).\n");
+    else if (state == L"ok") pr(L"Status: CONFIRMED ONLINE (key %u) - last confirmed %ls. Next light check after %ls.\n", s.ki.key.serial, onlDate(st[L"confirmed"]).c_str(), onlDate(st[L"next"]).c_str());
+    else if (state == L"duplicate") pr(L"Status: STOPPED - this key is activated on another PC. Your snapshots are safe.\n");
+    else if (state == L"blocked") pr(L"Status: STOPPED - this key is blocked by SnapKit. Your snapshots are safe.\n");
+    else if (state == L"off") pr(L"Status: offline activation (no server in this build).\n");
+    else pr(L"Status: activated offline, not yet confirmed online (%ls). SnapKit keeps working and checks again automatically.\n", st[L"why"].empty() ? L"waiting for internet" : st[L"why"].c_str());
+    return 0;
+}
+static int cmdUpdate(const std::vector<std::wstring>& a, bool yes) {
+    std::wstring sub = a.empty() ? L"check" : lower(a[0]);
+    bool wait = false; for (auto& x : a) if (lower(x) == L"--wait") wait = true;
+    if (sub == L"check") { UpdInfo u; int rc = updCheck(u); updPrint(u); saveSetting(L"updatelast", std::to_wstring(onlNow())); return rc; }
+    if (sub == L"install") {
+        if (!yes && !g_opt.quiet) { epr(L"usage: snapkit update install --yes [--wait]   (downloads, checks the signature + SHA-256, installs)\n"); return 1; }
+        return updInstall(wait);
+    }
+    if (sub == L"auto") {
+        if (a.size() >= 2 && (lower(a[1]) == L"on" || lower(a[1]) == L"off")) { saveSetting(L"autoupdate", lower(a[1])); pr(L"Automatic updates: %ls\n", lower(a[1]).c_str()); return 0; }
+        pr(L"Automatic updates: %ls\n", lower(setting(L"autoupdate", L"on")) == L"off" ? L"off" : L"on"); return 0;
+    }
+    if (sub == L"dir") {                                          // folder the update installs into (default: the folder of this engine)
+        if (a.size() >= 2) saveSetting(L"updatedir", lower(a[1]) == L"default" ? L"" : a[1]);
+        pr(L"Update installs into: %ls\n", setting(L"updatedir", selfDir()).c_str()); return 0;
+    }
+    epr(L"usage: snapkit update check [--tsv] | install --yes [--wait] | auto on|off|status | dir <folder|default>\n"); return 1;
+}
+#else
+static int onlBlockKind(uint32_t) { return 0; }
 #endif
 // built-in crypto self test (CI): SHA-256, PBKDF2 (CNG vs own), AES-GCM (NIST vectors + tamper), ECDSA, base32
 static int cmdSelftest() {
@@ -8860,7 +9339,9 @@ L"  snapkit watch on|off|status|gap <min>|drives <C: D:|auto>|store <store|defau
 L"  snapkit restore-deleted <#> [path] [--preview] [--tsv] [--changed-to <folder>] [--yes]   (only missing files back, no overwrite)\n"
 L"  snapkit diff <#old> <#new|live> [path] [--tsv|--csv] [--out <file>] [--deep]   (files added / changed / deleted)\n"
 L"  snapkit audit [N] [--tsv] | verify | export <file> [--csv]   (who / when / what; tamper-evident hash chain)\n"
-L"  snapkit license status [--tsv] | activate <key|file> | request | remove | machine   (15-day trial, then a key for this PC)\n"
+L"  snapkit license status [--tsv] | activate <key|file> [--offline] | request | remove | machine | online | check [--force]\n"
+L"                                     (15-day trial, then a key for this PC; online activation when there is internet)\n"
+L"  snapkit update check [--tsv] | install --yes [--wait] | auto on|off     (signed automatic updates)\n"
 L"  snapkit store-encrypt on|off       snapkit stores | volumes | disks | info <#> | restore-at-boot | selftest | licenses | about\n\n"
 L"Without --store, snapshots are listed from every store on the PC (hidden SNAPSTORE, marked drives, NAS stores).\n"
 L"A restore password (if set) is needed for restore and delete: --password, SK_PASSWORD, or typed.\n"
@@ -8996,6 +9477,8 @@ static int dispatch(const std::wstring& cmd, std::vector<std::wstring>& poss, co
     if (cmd == L"copy-boot") { if (pos.empty()) { usage(); return 1; } return cmdCopyBoot(pos); }
     if (cmd == L"licenses") return cmdLicenses();
     if (SKF_LICENSE && cmd == L"license") return cmdLicense(poss);
+    if (SKF_LICENSE && cmd == L"update") return cmdUpdate(poss, yes);
+    if (SKF_LICENSE && cmd == L"online") return cmdOnline(poss);
     if (cmd == L"config")  return cmdConfig(poss);
     if (SKF_EXCLUDE && cmd == L"exclude") return cmdExclude(poss);
     if (SKF_GFS && cmd == L"retention") return cmdRetention(poss);

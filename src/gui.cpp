@@ -78,11 +78,15 @@ enum Str {
     S_ACTIVATE, S_LIC_TITLE, S_LIC_INFO, S_LIC_ST_LICENSED, S_LIC_ST_TRIAL, S_LIC_ST_SNAPS, S_LIC_ST_ENDED, S_LIC_ST_CLOCK, S_LIC_ST_PC, S_LIC_ST_CHANGED,
     S_LIC_REQ, S_LIC_KEY, S_LIC_ACT_BTN, S_LIC_COPY, S_LIC_REMOVE, S_LIC_OK, S_LIC_BAD, S_LIC_E82, S_LIC_E83, S_LIC_E84, S_LIC_E85, S_LIC_E86,
     S_LIC_T_TRIAL, S_LIC_T_ENDED, S_LIC_T_ACT, S_LIC_OPEN, S_LIC_SAFE, S_LIC_DISK, S_LIC_NEED_KEY, S_LIC_REMOVE_CONFIRM, S_LIC_COPIED,
+    // 0.7 F2 online activation + updates
+    S_LIC_ST_DUP, S_LIC_ST_BLOCKED, S_LIC_ON_OK, S_LIC_ON_PENDING, S_LIC_T_STOP, S_LIC_OK_ONLINE,
+    S_UPDATES, S_UPD_TITLE, S_UPD_CURRENT, S_UPD_INFO, S_UPD_CHECK, S_UPD_INSTALL, S_UPD_AUTO, S_UPD_UPTODATE, S_UPD_AVAIL, S_UPD_NONE,
+    S_UPD_ERR, S_UPD_REFUSED, S_UPD_NOTES, S_UPD_CONFIRM, S_UPD_PRESS,
     S_COUNT
 };
 struct StrRow { Str id; const wchar_t* en; const wchar_t* ar; };
 static const StrRow STRINGS[] = {
-    {S_TITLE, L"SnapKit 0.6 - Developed by Anis Ansari", L"SnapKit 0.6 - تطوير أنيس أنصاري - Developed by Anis Ansari"},
+    {S_TITLE, L"SnapKit 0.7 - Developed by Anis Ansari", L"SnapKit 0.7 - تطوير أنيس أنصاري - Developed by Anis Ansari"},
     {S_REFRESH, L"Refresh", L"تحديث"},
     {S_CREATE, L"Create snapshot...", L"إنشاء لقطة..."},
     {S_VERIFY, L"Verify", L"تحقق"},
@@ -144,8 +148,8 @@ static const StrRow STRINGS[] = {
     {S_RESET_CODE, L"Reset code:", L"رمز إعادة التعيين:"},
     {S_REQUEST_CODE, L"Request code:", L"رمز الطلب:"},
     {S_FOOTER, L"Developed by Anis Ansari  -  anis.ansari1991@gmail.com", L"تطوير أنيس أنصاري  -  Developed by Anis Ansari  -  anis.ansari1991@gmail.com"},
-    {S_ABOUT_TEXT, L"SnapKit 0.6 - driver-free snapshot & restore for Windows 7 to 11\n\nDeveloped by Anis Ansari\nanis.ansari1991@gmail.com\n\nCompression: zstd 1.5.7 (BSD licence, Copyright (c) Meta Platforms, Inc. and affiliates)",
-                   L"SnapKit 0.6 - لقطات واستعادة بدون تعريفات لنظام ويندوز 7 إلى 11\n\nتطوير أنيس أنصاري\nDeveloped by Anis Ansari\nanis.ansari1991@gmail.com\n\nالضغط: zstd 1.5.7 (ترخيص BSD، حقوق النشر Meta Platforms, Inc. and affiliates)"},
+    {S_ABOUT_TEXT, L"SnapKit 0.7 - driver-free snapshot & restore for Windows 7 to 11\n\nDeveloped by Anis Ansari\nanis.ansari1991@gmail.com\n\nCompression: zstd 1.5.7 (BSD licence, Copyright (c) Meta Platforms, Inc. and affiliates)",
+                   L"SnapKit 0.7 - لقطات واستعادة بدون تعريفات لنظام ويندوز 7 إلى 11\n\nتطوير أنيس أنصاري\nDeveloped by Anis Ansari\nanis.ansari1991@gmail.com\n\nالضغط: zstd 1.5.7 (ترخيص BSD، حقوق النشر Meta Platforms, Inc. and affiliates)"},
     {S_NO_DRIVES, L"Select at least one drive.", L"اختر قرصاً واحداً على الأقل."},
     {S_STORES_TITLE, L"Stores and disks", L"المخازن والأقراص"},
     {S_EXTRACTED, L"Extraction finished.", L"اكتمل الاستخراج."},
@@ -429,6 +433,32 @@ static const StrRow STRINGS[] = {
     {S_LIC_NEED_KEY, L"Paste the activation key first.", L"الصق مفتاح التفعيل أولاً."},
     {S_LIC_REMOVE_CONFIRM, L"Remove the licence from this PC? Snapshots are not touched.", L"هل تريد إزالة الترخيص من هذا الجهاز؟ لن تُمس اللقطات."},
     {S_LIC_COPIED, L"The request code was copied. Paste it into a message to your seller.", L"تم نسخ رمز الطلب. الصقه في رسالة إلى البائع."},
+    // ---- 0.7 F2 online activation + updates
+    {S_LIC_ST_DUP, L"Stopped: this key is already activated on another PC. One key works on one PC only. Your snapshots are safe and kept.",
+     L"متوقف: هذا المفتاح مُفعّل بالفعل على جهاز آخر. المفتاح الواحد يعمل على جهاز واحد فقط. لقطاتك آمنة ومحفوظة."},
+    {S_LIC_ST_BLOCKED, L"Stopped: this key is blocked by SnapKit. Contact your seller. Your snapshots are safe and kept.",
+     L"متوقف: هذا المفتاح محظور من SnapKit. تواصل مع البائع. لقطاتك آمنة ومحفوظة."},
+    {S_LIC_ON_OK, L"Online: confirmed by the SnapKit server (%ls).", L"عبر الإنترنت: تم التأكيد من خادم SnapKit (%ls)."},
+    {S_LIC_ON_PENDING, L"Online: not confirmed yet - SnapKit keeps working and checks again by itself when the PC has internet.",
+     L"عبر الإنترنت: لم يتم التأكيد بعد - يستمر SnapKit في العمل ويتحقق تلقائياً عند توفر الإنترنت."},
+    {S_LIC_T_STOP, L"Stopped - see Activate", L"متوقف - انظر التفعيل"},
+    {S_LIC_OK_ONLINE, L"SnapKit is activated and confirmed online. All snapshots on this PC can be restored again.", L"تم تفعيل SnapKit وتأكيده عبر الإنترنت. يمكن استعادة كل اللقطات على هذا الجهاز مرة أخرى."},
+    {S_UPDATES, L"Updates...", L"التحديثات..."},
+    {S_UPD_TITLE, L"SnapKit updates", L"تحديثات SnapKit"},
+    {S_UPD_CURRENT, L"Installed version: %ls", L"الإصدار المثبت: %ls"},
+    {S_UPD_INFO, L"Updates are signed by SnapKit. Before installing, SnapKit checks the signature and the file (SHA-256). Your snapshots, settings and licence are kept.",
+     L"التحديثات موقّعة من SnapKit. قبل التثبيت يتحقق SnapKit من التوقيع ومن الملف (SHA-256). تبقى لقطاتك وإعداداتك وترخيصك كما هي."},
+    {S_UPD_CHECK, L"Check for updates", L"البحث عن تحديثات"},
+    {S_UPD_INSTALL, L"Download and install", L"تنزيل وتثبيت"},
+    {S_UPD_AUTO, L"Install updates automatically (recommended)", L"تثبيت التحديثات تلقائياً (موصى به)"},
+    {S_UPD_UPTODATE, L"SnapKit is up to date.", L"SnapKit محدّث."},
+    {S_UPD_AVAIL, L"New version %ls is available (%ls MB).", L"الإصدار الجديد %ls متاح (%ls ميغابايت)."},
+    {S_UPD_NONE, L"No update has been published yet.", L"لم يُنشر أي تحديث بعد."},
+    {S_UPD_ERR, L"Could not check for updates: %ls", L"تعذّر البحث عن تحديثات: %ls"},
+    {S_UPD_REFUSED, L"Updates are refused for this copy: %ls", L"التحديثات مرفوضة لهذه النسخة: %ls"},
+    {S_UPD_NOTES, L"What is new:", L"ما الجديد:"},
+    {S_UPD_CONFIRM, L"Download and install SnapKit %ls now? Snapshots, settings and licence are kept.", L"هل تريد تنزيل SnapKit %ls وتثبيته الآن؟ تبقى اللقطات والإعدادات والترخيص."},
+    {S_UPD_PRESS, L"Press \"Check for updates\".", L"اضغط \"البحث عن تحديثات\"."},
 };
 static int g_lang = 0;                       // 0 English, 1 Arabic
 static const wchar_t* T(Str id) {
@@ -541,11 +571,11 @@ static std::vector<std::wstring> splitTab(const std::wstring& s) {
 
 // ---------------------------------------------------------------- main window state
 enum { ID_LIST = 100, ID_LOG, ID_STATUS, ID_BTN0 = 200 };
-static const Str BUTTONS[] = { S_REFRESH, S_CREATE, S_VERIFY, S_RESTORE, S_BROWSE, S_DELETE, S_LABEL, S_LOCK, S_PASSWORD, S_STORES, S_SETTINGS, S_HEALTH, S_DIFF, S_AUDIT, S_PROTECT, S_DATASHIFT, S_CONSOLE, S_ACTIVATE, S_ABOUT, S_LANG };
+static const Str BUTTONS[] = { S_REFRESH, S_CREATE, S_VERIFY, S_RESTORE, S_BROWSE, S_DELETE, S_LABEL, S_LOCK, S_PASSWORD, S_STORES, S_SETTINGS, S_HEALTH, S_DIFF, S_AUDIT, S_PROTECT, S_DATASHIFT, S_CONSOLE, S_ACTIVATE, S_UPDATES, S_ABOUT, S_LANG };
 static const int NBUTTONS = sizeof(BUTTONS) / sizeof(BUTTONS[0]);
 static HWND g_main, g_list, g_log, g_status, g_btn[NBUTTONS];
 // 0.7 licence state shown in the title and the Activate screen ('license status --tsv')
-struct LicInfo { std::wstring state = L"", edition, serial, expiry, request, boardSrc; int daysLeft = 0, trialDays = 15, snaps = 0, snapsMax = 0; bool diskChanged = false; };
+struct LicInfo { std::wstring state = L"", edition, serial, expiry, request, boardSrc, online, onlineDate; int daysLeft = 0, trialDays = 15, snaps = 0, snapsMax = 0; bool diskChanged = false; };
 static LicInfo g_lic;
 static void licRefresh();
 static HFONT g_font, g_mono;
@@ -631,24 +661,30 @@ static LicInfo licParse(const std::wstring& tsv) {
         auto f = splitTab(l); if (f.size() < 12) continue;
         li.state = f[0]; li.daysLeft = _wtoi(f[1].c_str()); li.trialDays = _wtoi(f[2].c_str()); li.snaps = _wtoi(f[3].c_str()); li.snapsMax = _wtoi(f[4].c_str());
         li.edition = f[5]; li.serial = f[6]; li.expiry = f[8]; li.request = f[9]; li.boardSrc = f[10]; li.diskChanged = f[11] == L"1";
+        if (f.size() >= 13) li.online = f[12];
+        if (f.size() >= 14) li.onlineDate = f[13];
         break;
     }
     return li;
 }
 static std::wstring licStatusText(const LicInfo& li) {
     std::wstring t;
-    if (li.state == L"licensed") { t = F(S_LIC_ST_LICENSED, li.edition.c_str(), li.serial.c_str(), li.expiry == L"never" ? (g_lang ? L"دائم" : L"no end date") : li.expiry.c_str()); if (li.diskChanged) t += std::wstring(L"\n") + T(S_LIC_DISK); }
+    if (li.state == L"licensed") { t = F(S_LIC_ST_LICENSED, li.edition.c_str(), li.serial.c_str(), li.expiry == L"never" ? (g_lang ? L"دائم" : L"no end date") : li.expiry.c_str()); if (li.diskChanged) t += std::wstring(L"\n") + T(S_LIC_DISK);
+                                   if (li.online == L"ok") t += L"\n" + F(S_LIC_ON_OK, li.onlineDate.c_str()); else if (li.online == L"pending" || li.online == L"invalid") t += std::wstring(L"\n") + T(S_LIC_ON_PENDING); }
     else if (li.state == L"trial") { t = F(S_LIC_ST_TRIAL, li.daysLeft, li.trialDays); if (li.snapsMax > 0) t += L"\n" + F(S_LIC_ST_SNAPS, li.snaps >= li.snapsMax ? 0 : li.snapsMax - li.snaps, li.snapsMax); }
     else if (li.state == L"ended") t = T(S_LIC_ST_ENDED);
     else if (li.state == L"clock") t = T(S_LIC_ST_CLOCK);
     else if (li.state == L"pcchanged") t = T(S_LIC_ST_PC);
     else if (li.state == L"changed") t = T(S_LIC_ST_CHANGED);
+    else if (li.state == L"duplicate") t = T(S_LIC_ST_DUP);
+    else if (li.state == L"blocked") t = T(S_LIC_ST_BLOCKED);
     return t;
 }
 static std::wstring titleText() {
     std::wstring t = T(S_TITLE);
     if (g_lic.state == L"trial") t += L"  -  " + F(S_LIC_T_TRIAL, g_lic.daysLeft);
     else if (g_lic.state == L"licensed") t += std::wstring(L"  -  ") + T(S_LIC_T_ACT);
+    else if (g_lic.state == L"duplicate" || g_lic.state == L"blocked" || g_lic.state == L"changed") t += std::wstring(L"  -  ") + T(S_LIC_T_STOP);
     else if (!g_lic.state.empty()) t += std::wstring(L"  -  ") + T(S_LIC_T_ENDED);
     return t;
 }
@@ -663,6 +699,8 @@ static std::wstring licCodeText(int rc) {
     case 85: return T(S_LIC_E85);
     case 86: return T(S_LIC_E86);
     case 87: return T(S_LIC_ST_CHANGED);
+    case 88: return T(S_LIC_ST_DUP);
+    case 89: return T(S_LIC_ST_BLOCKED);
     }
     return L"";
 }
@@ -1897,7 +1935,7 @@ static void actLicense() {
             if (k.empty()) { msg(h, T(S_LIC_NEED_KEY), MB_ICONINFORMATION); return false; }
             HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT)); rc = runEngine(L"license activate " + quoteArg(k), o); SetCursor(old);
             appendLog(o);
-            if (rc == 0) { msg(h, T(S_LIC_OK), MB_ICONINFORMATION); SetWindowTextW(ui.key, L""); }
+            if (rc == 0) { msg(h, o.find(L"Activated online") != std::wstring::npos ? T(S_LIC_OK_ONLINE) : T(S_LIC_OK), MB_ICONINFORMATION); SetWindowTextW(ui.key, L""); }
             else { std::wstring why = licCodeText(rc); msg(h, std::wstring(T(S_LIC_BAD)) + L"\n\n" + (why.empty() ? o : why), MB_ICONERROR); }
         } else if (id == 425) {
             if (msg(h, T(S_LIC_REMOVE_CONFIRM), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return false;
@@ -1909,6 +1947,75 @@ static void actLicense() {
     };
     runModal(g_main, ui.d, st);
     SetWindowTextW(g_main, titleText().c_str());
+}
+// ---- 0.7 F2: Updates screen (installed version, check, what is new, download + install, automatic switch, credit)
+struct UpdState { std::wstring state, current, latest, notesEn, notesAr, why; unsigned long long size = 0; };
+static UpdState updParse(const std::wstring& tsv) {   // 'update check --tsv': state current latest size notes_en notes_ar why
+    UpdState u;
+    for (auto& l : splitLines(tsv)) { auto f = splitTab(l); if (f.size() < 7) continue;
+        u.state = f[0]; u.current = f[1]; u.latest = f[2]; u.size = _wcstoui64(f[3].c_str(), nullptr, 10); u.notesEn = f[4]; u.notesAr = f[5]; u.why = f[6]; break; }
+    return u;
+}
+static std::wstring updStatusText(const UpdState& u) {
+    if (u.state == L"available") { wchar_t mb[32]; swprintf(mb, 32, L"%.1f", u.size / 1048576.0); return F(S_UPD_AVAIL, u.latest.c_str(), mb); }
+    if (u.state == L"uptodate") return T(S_UPD_UPTODATE);
+    if (u.state == L"none") return T(S_UPD_NONE);
+    if (u.state == L"refused") return F(S_UPD_REFUSED, u.why.c_str());
+    if (u.state.empty()) return T(S_UPD_PRESS);
+    return F(S_UPD_ERR, u.why.c_str());
+}
+struct UpdUi { HWND d = nullptr, status = nullptr, cur = nullptr, notes = nullptr, aut = nullptr, credit = nullptr; UpdState u; };
+static HWND buildUpdatesDialog(DlgState& st, UpdUi& ui) {
+    int W = 600, H = 430, y = 12;
+    ui.d = newDialog(g_main, T(S_UPD_TITLE), W, H, &st);
+    ui.cur = addCtl(ui.d, L"STATIC", F(S_UPD_CURRENT, L"?"), 0, 12, y, W - 24, 22, 430); y += 28;
+    ui.status = addCtl(ui.d, L"STATIC", T(S_UPD_PRESS), 0, 12, y, W - 24, 44, 431); y += 50;
+    addCtl(ui.d, L"STATIC", T(S_UPD_NOTES), 0, 12, y, W - 24, 20, -1); y += 22;
+    ui.notes = addCtl(ui.d, L"EDIT", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL, 12, y, W - 24, 110, 432, WS_EX_CLIENTEDGE); y += 118;
+    ui.aut = addCtl(ui.d, L"BUTTON", T(S_UPD_AUTO), WS_TABSTOP | BS_AUTOCHECKBOX, 12, y, W - 24, 24, 433); y += 30;
+    addCtl(ui.d, L"STATIC", T(S_UPD_INFO), 0, 12, y, W - 24, 40, -1);
+    ui.credit = addCtl(ui.d, L"STATIC", T(S_FOOTER), 0, 12, H - 74, W - 24, 20, -1);
+    addCtl(ui.d, L"BUTTON", T(S_UPD_CHECK), WS_TABSTOP | BS_DEFPUSHBUTTON, 12, H - 46, 200, 32, 434);
+    HWND inst = addCtl(ui.d, L"BUTTON", T(S_UPD_INSTALL), WS_TABSTOP, 220, H - 46, 200, 32, 435);
+    EnableWindow(inst, FALSE);
+    addCtl(ui.d, L"BUTTON", T(S_CLOSE), WS_TABSTOP, W - 152, H - 46, 140, 32, IDCANCEL);
+    return ui.d;
+}
+static void showUpdates(UpdUi& ui, const UpdState& u, const std::wstring& current, bool autoOn) {
+    ui.u = u;
+    SetWindowTextW(ui.cur, F(S_UPD_CURRENT, current.c_str()).c_str());
+    SetWindowTextW(ui.status, updStatusText(u).c_str());
+    std::wstring n = g_lang && !u.notesAr.empty() ? u.notesAr : u.notesEn;
+    SetWindowTextW(ui.notes, u.state == L"available" ? n.c_str() : L"");
+    SendMessageW(ui.aut, BM_SETCHECK, autoOn ? BST_CHECKED : BST_UNCHECKED, 0);
+    EnableWindow(GetDlgItem(ui.d, 435), u.state == L"available");
+}
+static std::wstring engineVersion() { std::wstring o; runEngine(L"about", o); size_t p = o.find(L"SnapKit "); if (p == std::wstring::npos) return L"?"; size_t e = o.find_first_of(L" \r\n", p + 8); return o.substr(p + 8, e == std::wstring::npos ? std::wstring::npos : e - p - 8); }
+static bool autoUpdateOn() { std::wstring o; runEngine(L"update auto", o); return o.find(L": off") == std::wstring::npos; }
+static void actUpdates() {
+    DlgState st; UpdUi ui;
+    buildUpdatesDialog(st, ui);
+    std::wstring cur = engineVersion();
+    showUpdates(ui, UpdState(), cur, autoUpdateOn());
+    bool started = false;
+    st.onCommand = [&](HWND h, int id) {
+        std::wstring o;
+        if (id == IDCANCEL) return true;
+        if (id == 433) { runEngine(SendMessageW(ui.aut, BM_GETCHECK, 0, 0) == BST_CHECKED ? L"update auto on" : L"update auto off", o); appendLog(o); return false; }
+        if (id == 434) {
+            HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT)); runEngine(L"update check --tsv", o); SetCursor(old);
+            UpdState u = updParse(o); if (u.state.empty()) { u.state = L"error"; u.why = o; }
+            showUpdates(ui, u, cur, SendMessageW(ui.aut, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            return false;
+        }
+        if (id == 435 && ui.u.state == L"available") {
+            if (msg(h, F(S_UPD_CONFIRM, ui.u.latest.c_str()), MB_YESNO | MB_ICONQUESTION) != IDYES) return false;
+            started = true; return true;
+        }
+        return false;
+    };
+    runModal(g_main, ui.d, st);
+    if (started) startJob(L"update install --yes");   // download, signature + SHA-256 check, then SnapKitSetup.exe /update (log in the main window)
 }
 static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
@@ -1935,6 +2042,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             case S_DATASHIFT: actDatashift(); break;
             case S_CONSOLE: actConsole(); break;
             case S_ACTIVATE: actLicense(); break;
+            case S_UPDATES: actUpdates(); break;
             case S_ABOUT: actAbout(); break;
             case S_LANG: setLanguage(g_lang ? 0 : 1); break;
             default: break;
@@ -2246,6 +2354,52 @@ static int selftest(const std::wstring& logPath) {
             DlgState st; LicUi ui; HWND d = buildLicenseDialog(st, ui); loadLicense(ui);
             wchar_t b[160]; swprintf(b, 160, L"0.7: Activate screen loads state '%ls' + request code from the engine", want);
             check(b, ui.li.state == want && ui.li.request.size() >= 24 && text(ui.status) == licStatusText(ui.li) && !text(ui.status).empty());
+            DestroyWindow(d);
+        }
+    }
+    for (int lang = 0; lang < 2; ++lang) {   // 0.7 F2: online activation texts + Updates screen
+        setLanguage(lang);
+        const wchar_t* L_ = lang ? L"Arabic" : L"English";
+        auto isRtl = [](HWND h) { return (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_LAYOUTRTL) != 0; };
+        HWND ub = btnOf(S_UPDATES);
+        DlgState st; UpdUi ui; HWND d = buildUpdatesDialog(st, ui);
+        showUpdates(ui, updParse(L"available\t0.7\t0.7.1\t4220928\tFaster restore\tاستعادة أسرع\t\r\n"), L"0.7", true);
+        bool ok = ub && text(ub) == T(S_UPDATES) && isRtl(ub) == (lang == 1) && d && text(d) == T(S_UPD_TITLE) && isRtl(d) == (lang == 1) &&
+                  GetDlgItem(d, 430) == ui.cur && GetDlgItem(d, 431) == ui.status && GetDlgItem(d, 432) == ui.notes && GetDlgItem(d, 433) == ui.aut && GetDlgItem(d, 434) && GetDlgItem(d, 435) &&
+                  text(GetDlgItem(d, 434)) == T(S_UPD_CHECK) && text(GetDlgItem(d, 435)) == T(S_UPD_INSTALL) && isRtl(GetDlgItem(d, 435)) == (lang == 1) &&
+                  text(ui.credit).find(CREDIT) != std::wstring::npos && text(ui.credit).find(EMAIL) != std::wstring::npos;
+        check((std::wstring(L"0.7 F2 GUI: Updates screen (version, status, what is new, automatic switch, check, download + install, credit) - ") + L_).c_str(), ok);
+        check((std::wstring(L"0.7 F2 GUI: update available -> version + size + notes in this language, install enabled, automatic on - ") + L_).c_str(),
+              text(ui.status) == F(S_UPD_AVAIL, L"0.7.1", L"4.0") && text(ui.notes) == (lang ? L"استعادة أسرع" : L"Faster restore") && IsWindowEnabled(GetDlgItem(d, 435)) &&
+              SendMessageW(ui.aut, BM_GETCHECK, 0, 0) == BST_CHECKED && text(ui.cur) == F(S_UPD_CURRENT, L"0.7"));
+        showUpdates(ui, updParse(L"uptodate\t0.7\t0.7\t1\t\t\t\n"), L"0.7", false);
+        bool up = text(ui.status) == T(S_UPD_UPTODATE) && !IsWindowEnabled(GetDlgItem(d, 435)) && SendMessageW(ui.aut, BM_GETCHECK, 0, 0) == BST_UNCHECKED && text(ui.notes).empty();
+        showUpdates(ui, updParse(L"refused\t0.7\t\t0\t\t\tthis activation key is blocked - no updates\n"), L"0.7", true);
+        check((std::wstring(L"0.7 F2 GUI: up to date / refused (blocked or changed copy) texts, install disabled - ") + L_).c_str(),
+              up && text(ui.status) == F(S_UPD_REFUSED, L"this activation key is blocked - no updates") && !IsWindowEnabled(GetDlgItem(d, 435)));
+        DestroyWindow(d);
+        DlgState st2; LicUi lu; HWND ld = buildLicenseDialog(st2, lu);
+        showLicense(lu, licParse(L"licensed\t15\t15\t0\t0\tPro\t1001\t7\tnever\tABCDE\tx\t0\tok\t2026-12-15\n"));
+        bool onOk = text(lu.status).find(F(S_LIC_ON_OK, L"2026-12-15")) != std::wstring::npos;
+        showLicense(lu, licParse(L"licensed\t15\t15\t0\t0\tPro\t1001\t7\tnever\tABCDE\tx\t0\tpending\t\n"));
+        bool onPend = text(lu.status).find(T(S_LIC_ON_PENDING)) != std::wstring::npos;
+        showLicense(lu, licParse(L"duplicate\t0\t15\t0\t0\tPro\t1001\t7\tnever\tABCDE\tx\t0\tduplicate\t\n"));
+        bool dup = text(lu.status) == T(S_LIC_ST_DUP);
+        showLicense(lu, licParse(L"blocked\t0\t15\t0\t0\tPro\t1001\t7\tnever\tABCDE\tx\t0\tblocked\t\n"));
+        check((std::wstring(L"0.7 F2 GUI: Activate screen shows online confirmed / not yet / duplicate / blocked - ") + L_).c_str(), onOk && onPend && dup && text(lu.status) == T(S_LIC_ST_BLOCKED) && isRtl(ld) == (lang == 1));
+        DestroyWindow(ld);
+    }
+    {
+        g_lic = licParse(L"blocked\t0\t15\t0\t0\tPro\t5\t1\tnever\tX\tx\t0\tblocked\t\n"); std::wstring t3 = titleText(); g_lic = LicInfo();
+        check(L"0.7 F2 GUI: exit codes 88 (key on another PC) and 89 (key blocked) have plain words EN + AR; title says stopped",
+              licCodeText(88) == T(S_LIC_ST_DUP) && licCodeText(89) == T(S_LIC_ST_BLOCKED) && *STRINGS[S_LIC_ST_DUP].ar && *STRINGS[S_LIC_ST_BLOCKED].ar && *STRINGS[S_UPD_INFO].ar &&
+              t3.find(T(S_LIC_T_STOP)) != std::wstring::npos && t3.find(CREDIT) != std::wstring::npos);
+        wchar_t want[32] = {0};
+        if (GetEnvironmentVariableW(L"SK_SELFTEST_UPDATE", want, 32)) {   // run by t07_online: the screen asks the real engine (local test server)
+            DlgState st; UpdUi ui; HWND d = buildUpdatesDialog(st, ui); std::wstring o; runEngine(L"update check --tsv", o);
+            UpdState u = updParse(o); showUpdates(ui, u, engineVersion(), autoUpdateOn());
+            wchar_t b[200]; swprintf(b, 200, L"0.7 F2 GUI: Updates screen loads '%ls' from the engine (version %ls)", want, engineVersion().c_str());
+            check(b, u.state == want && text(ui.status) == updStatusText(u) && engineVersion() == L"0.7" && IsWindowEnabled(GetDlgItem(d, 435)) == (u.state == L"available"));
             DestroyWindow(d);
         }
     }

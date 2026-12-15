@@ -5,6 +5,7 @@
 # Output goes to out/ (git-ignored). CI builds from source and throws the binaries away; nothing is signed here.
 #   SK_RESET_PUBKEY=<128 hex chars>  build with the REAL password-reset public key (default: TEST key, see tests/keys)
 #   SK_LICENSE_PUBKEY=<128 hex chars> build with the REAL licence MASTER public key (default: TEST key = test-only switches on)
+#   SK_ONLINE_PUBKEY / SK_UPDATE_PUBKEY=<128 hex>, SK_ONLINE_URL=https://...  0.7 F2 online activation + update (default: TEST keys, no server)
 set -e
 cd "$(dirname "$0")"
 OUT=${OUT:-out}; mkdir -p "$OUT"
@@ -13,6 +14,10 @@ KEYDEF=""
 [ -n "$SK_RESET_PUBKEY" ] && KEYDEF="-DSK_RESET_PUBKEY_HEX=\"$SK_RESET_PUBKEY\""
 [ -n "$SK_LICENSE_PUBKEY" ] && KEYDEF="$KEYDEF -DSK_LIC_MASTER_PUBKEY_HEX=\"$SK_LICENSE_PUBKEY\""
 [ -z "$SK_LICENSE_PUBKEY" ] && echo "NOTE: TEST licence master key (CI build) - never ship this build"
+# 0.7 F2: online activation server answers key, update manifest key, server address (defaults: TEST keys, no server)
+[ -n "$SK_ONLINE_PUBKEY" ] && KEYDEF="$KEYDEF -DSK_ONLINE_PUBKEY_HEX=\"$SK_ONLINE_PUBKEY\""
+[ -n "$SK_UPDATE_PUBKEY" ] && KEYDEF="$KEYDEF -DSK_UPDATE_PUBKEY_HEX=\"$SK_UPDATE_PUBKEY\""
+[ -n "$SK_ONLINE_URL" ] && KEYDEF="$KEYDEF -DSK_ONLINE_URL_STR=\"$SK_ONLINE_URL\""
 # zstd 1.5.7 (BSD, vendored unchanged in third_party/zstd): built per arch, single-threaded, no assembler (Win7 + mingw)
 ZSRC="third_party/zstd/lib/common/*.c third_party/zstd/lib/compress/*.c third_party/zstd/lib/decompress/*.c"
 for t in x86_64:64 i686:32; do

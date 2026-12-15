@@ -11,7 +11,7 @@ if defined PROCESSOR_ARCHITEW6432 set EXE=%ProgramFiles%\SnapKit\snapkit64.exe
 if exist "%EXE%" "%EXE%" schedule remove all >nul 2>&1
 if exist "%EXE%" "%EXE%" agent off >nul 2>&1
 netsh advfirewall firewall delete rule name="SnapKit LAN Agent" >nul 2>&1
-for %%T in ("SnapKit Daily Snapshot" "SnapKit Weekly Verify" "SnapKit Health Check" "SnapKit LAN Agent") do schtasks /delete /f /tn %%T >nul 2>&1
+for %%T in ("SnapKit Daily Snapshot" "SnapKit Weekly Verify" "SnapKit Health Check" "SnapKit LAN Agent" "SnapKit Online Check") do schtasks /delete /f /tn %%T >nul 2>&1
 reg delete "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SnapKit" /f >nul 2>&1
 if exist "%ProgramData%\SnapKit" rmdir /s /q "%ProgramData%\SnapKit"
 cd /d "%TEMP%"

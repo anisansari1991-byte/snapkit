@@ -1,0 +1,27 @@
+# SnapKit activation + update server - Cloudflare Workers (free plan). Developed by Anis Ansari (anis.ansari1991@gmail.com).
+# Steps: server/README.md. Replace every REPLACE_... value before "npx wrangler deploy".
+name = "snapkit-activation"
+main = "src/worker.js"
+compatibility_date = "2024-11-01"
+workers_dev = true
+
+[vars]
+# PUBLIC keys only (128 hex each, printed by "sklicense pub <file>"). The TEST keys from tests/keys are refused here.
+MASTER_PUBKEY = "REPLACE_WITH_REAL_LICENCE_MASTER_PUBLIC_KEY"
+UPDATE_PUBKEY = "REPLACE_WITH_REAL_UPDATE_PUBLIC_KEY"
+# how many OTHER motherboards may try one serial before it is blacklisted as leaked (2 = blocked on the 3rd PC)
+MAX_OTHER_PCS = "2"
+# how often an activated SnapKit confirms its key (hours)
+CHECK_HOURS = "24"
+# optional: comma-separated SHA-256 self-hashes of your original engine builds; other copies get no update. Empty = off.
+GENUINE_SELF = ""
+
+[[d1_databases]]
+binding = "DB"
+database_name = "snapkit-activation"
+database_id = "REPLACE_WITH_ID_FROM_wrangler_d1_create"
+
+# optional: hosts SnapKitSetup.exe itself (free, up to 25 MB per file). Remove this block to host the setup elsewhere.
+[[kv_namespaces]]
+binding = "FILES"
+id = "REPLACE_WITH_ID_FROM_wrangler_kv_namespace_create"

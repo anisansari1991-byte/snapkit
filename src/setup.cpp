@@ -274,10 +274,67 @@ static bool buildFromWinRE(const wstring& work, const wstring& exeName, wstring&
     return true;
 }
 
+// ---- 0.7 F2: /update [/dir <folder>] - replaces ONLY the program files of an existing installation (engine, window app,
+// scripts). Started by "snapkit update install" after the download was checked against the signed manifest (size + SHA-256).
+// Partition, boot entry, settings, licence and snapshots are not touched. Each old file is first renamed to <name>.old
+// (Windows allows renaming a running program), the new one put in place; on any failure every file is put back.
+// Exit codes: 0 updated, 11 SnapKit not installed in that folder, 12 a file could not be replaced (everything rolled back).
+static const wchar_t* SETUP_VER = L"0.7";
+static int doUpdate(wstring dir) {
+    bool isDefault = dir.empty();
+    if (isDefault) {
+        wchar_t pfd[MAX_PATH]; ExpandEnvironmentStringsW(g_os64 ? L"%ProgramW6432%" : L"%ProgramFiles%", pfd, MAX_PATH);
+        dir = pfd; if (dir.find(L'%') != wstring::npos) { ExpandEnvironmentStringsW(L"%ProgramFiles%", pfd, MAX_PATH); dir = pfd; }
+        dir += L"\\SnapKit";
+    }
+    while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/')) dir.pop_back();
+    wprintf(L"SnapKit update %ls -> %ls\n", SETUP_VER, dir.c_str());
+    if (!exists(dir + L"\\snapkit64.exe") && !exists(dir + L"\\snapkit32.exe")) { wprintf(L"  ! SnapKit is not installed in %ls - use the full setup.\n", dir.c_str()); return 11; }
+    Sleep(1500);   // let the engine that started this update exit
+    struct F { int id; const wchar_t* name; bool always; } files[] = {
+        {IDR_SNAPKIT32, L"snapkit32.exe", true}, {IDR_SNAPKIT64, L"snapkit64.exe", true}, {IDR_GUI, L"SnapKit.exe", true},
+        {IDR_SNAPNOW, L"snapshot-now.cmd", false}, {IDR_DAILY, L"schedule-daily.cmd", false}, {IDR_UNINSTALL, L"uninstall.cmd", false},
+        {IDR_TRUST, L"trust-cert.cmd", false}, {IDR_MAKEUSB, L"make-rescue-usb.cmd", false}, {IDR_CER, L"SnapKit.cer", false} };
+    std::vector<wstring> done;   // names whose old copy is now <name>.old
+    bool ok = true;
+    for (auto& f : files) {
+        wstring cur = dir + L"\\" + f.name, nw = cur + L".new", old = cur + L".old";
+        if (!f.always && !exists(cur)) continue;
+        if (!extractRes(f.id, nw)) { wprintf(L"  ! could not unpack %ls\n", f.name); ok = false; break; }
+        DeleteFileW(old.c_str());
+        bool had = exists(cur), moved = false;
+        for (int t = 0; t < 20 && had && !moved; ++t) { moved = MoveFileExW(cur.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING) != 0; if (!moved) Sleep(500); }
+        if (had && !moved) { wprintf(L"  ! %ls is in use and could not be replaced (error %lu)\n", f.name, GetLastError()); DeleteFileW(nw.c_str()); ok = false; break; }
+        if (!MoveFileExW(nw.c_str(), cur.c_str(), MOVEFILE_REPLACE_EXISTING)) { wprintf(L"  ! could not put the new %ls in place\n", f.name); if (moved) MoveFileExW(old.c_str(), cur.c_str(), MOVEFILE_REPLACE_EXISTING); ok = false; break; }
+        done.push_back(f.name);
+        wprintf(L"  updated %ls\n", f.name);
+    }
+    if (!ok) {
+        for (auto& n : done) { wstring cur = dir + L"\\" + n; MoveFileExW((cur + L".old").c_str(), cur.c_str(), MOVEFILE_REPLACE_EXISTING); }
+        wprintf(L"  ! Update stopped - the previous SnapKit files were put back. Nothing else was changed.\n");
+        return 12;
+    }
+    for (auto& n : done) {   // old copies: delete now, or at the next restart when still running
+        wstring old = dir + L"\\" + n + L".old";
+        if (!DeleteFileW(old.c_str())) MoveFileExW(old.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+    }
+    std::string v = "0.7\r\n"; HANDLE h = CreateFileW((dir + L"\\version.txt").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    if (h != INVALID_HANDLE_VALUE) { DWORD w; WriteFile(h, v.data(), (DWORD)v.size(), &w, nullptr); CloseHandle(h); }
+    if (isDefault) {
+        HKEY k; if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\SnapKit", 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &k) == ERROR_SUCCESS) {
+            RegSetValueExW(k, L"DisplayVersion", 0, REG_SZ, (const BYTE*)SETUP_VER, (DWORD)((wcslen(SETUP_VER) + 1) * sizeof(wchar_t))); RegCloseKey(k);
+        }
+        run(L"\"" + dir + (g_os64 ? L"\\snapkit64.exe" : L"\\snapkit32.exe") + L"\" online task on", nullptr, false);   // daily light check (licence + updates)
+    }
+    wprintf(L"SnapKit is updated to %ls (%zu files). Snapshots, settings and the licence were not touched.\n"
+            L"SnapKit - Developed by Anis Ansari - anis.ansari1991@gmail.com\n", SETUP_VER, done.size());
+    return 0;
+}
+
 int wmain(int argc, wchar_t** argv) {
     SetConsoleTitleW(L"SnapKit Setup");
     // ---- 0.6 switches: /silent /config <file> /log <file> /dryrun /makeconfig <file> /help ----
-    wstring cfgPath, logPath, makeCfg, buildImg; bool help = false;
+    wstring cfgPath, logPath, makeCfg, buildImg, updDir; bool help = false, update = false;
     for (int i = 1; i < argc; i++) {
         wstring a = lowerW(argv[i]);
         if (!a.empty() && a[0] == L'-') a[0] = L'/';
@@ -287,6 +344,8 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"/log" && i + 1 < argc) logPath = argv[++i];
         else if (a == L"/makeconfig" && i + 1 < argc) makeCfg = argv[++i];
         else if (a == L"/buildimage" && i + 1 < argc) buildImg = argv[++i];
+        else if (a == L"/update") { update = true; g_silent = true; }
+        else if (a == L"/dir" && i + 1 < argc) updDir = argv[++i];
         else if (a == L"/help" || a == L"/?" || a == L"/h") help = true;
         else { fwprintf(stdout, L"Unknown option: %ls  (SnapKitSetup.exe /help)\n", argv[i]); return 10; }
     }
@@ -295,7 +354,7 @@ int wmain(int argc, wchar_t** argv) {
         if (!g_logf) { fwprintf(stdout, L"Cannot write the log file %ls\n", logPath.c_str()); return 10; }
     }
     wprintf(L"==============================================\n"
-            L"   SnapKit Setup 0.6  -  snapshot & restore\n"
+            L"   SnapKit Setup 0.7  -  snapshot & restore\n"
             L"   Developed by Anis Ansari\n"
             L"   Contact: anis.ansari1991@gmail.com\n"
             L"==============================================\n\n");
@@ -306,6 +365,8 @@ int wmain(int argc, wchar_t** argv) {
                 L"      silent install / mass deploy: no questions, answers from the config file\n"
                 L"      (snapkit-deploy.ini next to the exe is used automatically), defaults otherwise\n"
                 L"  SnapKitSetup.exe /makeconfig file.ini    write a commented example config\n"
+                L"  SnapKitSetup.exe /update [/dir folder] [/log file]   replace only the program files of an\n"
+                L"      existing SnapKit (used by automatic updates; snapshots, settings, licence untouched)\n"
                 L"  SnapKitSetup.exe /buildimage <folder>    only build the restore system (boot.wim + boot.sdi) from this PC's\n"
                 L"      Windows Recovery image into <folder> (nothing is installed)\n"
                 L"  /dryrun  check the config and show what would be done, change nothing\n"
@@ -366,6 +427,7 @@ int wmain(int argc, wchar_t** argv) {
         wprintf(L"Restore system built: %ls  %ls\n", wim.c_str(), sdi.c_str());
         return finish(0);
     }
+    if (update) return finish(doUpdate(updDir));   // 0.7 F2: automatic update - program files only
 
     // ---- questions --------------------------------------------------------------------
     auto usedGBof = [](wchar_t L, uint64_t* freeOut) -> uint64_t {
