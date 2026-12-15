@@ -26,7 +26,10 @@ snapkit cloud list | download <#> [--store X:] | prune [--keep N] | delete <#> |
 snapkit cloud keep 3              (copies kept per drive)      snapkit cloud auto on   (upload after the daily snapshot)
 snapkit cloud metered allow|pause (default: pause on mobile data / metered Wi-Fi)
 ```
-GUI: Protection -> "Google Drive copy..." (English / Arabic).
+GUI: Protection -> "Google Drive copy..." (English / Arabic). Everything is on one simple screen: "How do I get this key?"
+(step-by-step help for the free Google key), "Sign in with browser" or "Sign in with a code (phone)", the cloud password,
+keep-N, automatic upload and metered on/off (Save), and the list of copies in your Drive with "Upload now",
+"Download (to restore)" and "Delete". After a download the snapshot is in the main list; press Restore there.
 
 - Uploads run at low priority, pause on battery power and on a metered connection, and continue after an interruption
   (power cut, no internet) from the byte Google already has. Incremental snapshots take their parents along.

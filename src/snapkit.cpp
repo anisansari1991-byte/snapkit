@@ -7297,8 +7297,8 @@ static int cmdCloud(const std::vector<std::wstring>& a, const std::wstring& stor
         int nPending = 0; WIN32_FIND_DATAW fd; HANDLE fh = FindFirstFileW((clDir() + L"\\up_*.state").c_str(), &fd);
         if (fh != INVALID_HANDLE_VALUE) { do ++nPending; while (FindNextFileW(fh, &fd)); FindClose(fh); }
         bool pwSlot = !k.get("ck_by_pw").empty(), rp = clPasswordOk(k) && !pwSlot;
-        if (g_opt.tsv) { pr(L"%ls\t%ls\t%ls\t%ls\t%ls\t%d\n", connected ? L"connected" : L"not connected", setting(L"cloudkeep", L"3").c_str(), setting(L"cloudauto", L"off").c_str(),
-                            pwSlot ? L"cloudpw" : rp ? L"restorepw" : L"nopw", fromUtf8(c.get("client_id")).c_str(), nPending); return connected ? 0 : 1; }
+        if (g_opt.tsv) { pr(L"%ls\t%ls\t%ls\t%ls\t%ls\t%d\t%ls\n", connected ? L"connected" : L"not connected", setting(L"cloudkeep", L"3").c_str(), setting(L"cloudauto", L"off").c_str(),
+                            pwSlot ? L"cloudpw" : rp ? L"restorepw" : L"nopw", fromUtf8(c.get("client_id")).c_str(), nPending, setting(L"cloudmetered", L"pause").c_str()); return connected ? 0 : 1; }
         pr(L"Google Drive copy: %ls\n", connected ? L"CONNECTED" : L"not connected");
         if (!c.get("client_id").empty()) pr(L"OAuth client: %ls (your own Google Cloud project)\n", clMask(c.get("client_id")).c_str());
         if (connected) pr(L"Folder: %ls (id %ls)\n", CL_FOLDERW, fromUtf8(c.get("folder")).c_str());

@@ -166,6 +166,7 @@ New-Item -ItemType File -Force "$pd\test-metered" | Out-Null
 $r = Run $sk @('cloud','upload','latest','--for','T:','--max-wait','4')
 Result 'metered connection: upload pauses (exit 63)' ($r.code -eq 63 -and $r.out -match 'metered' -and (GStats).sessions -eq $ses)
 Run $sk @('cloud','metered','allow') | Out-Null
+$ts = Run $sk @('cloud','status','--tsv'); Result 'status --tsv shows the metered setting for the GUI (allow)' (($ts.out.Trim() -split "`t")[6] -eq 'allow')
 $r = Run $sk @('cloud','upload','latest','--for','T:'); Run $sk @('cloud','metered','pause') | Out-Null; Remove-Item "$pd\test-metered" -Force
 Result 'metered allowed: upload goes on' ($r.code -eq 0 -and (GFiles | Where-Object { $_.appProperties.label -eq 'cloud-4' }))
 
@@ -207,12 +208,18 @@ $a = Run $sk @('audit','0','--tsv')
 Result 'audit: cloud connect / upload / download / failed download / delete recorded' ($a.out -match "`tcloud-connect`tok`t" -and $a.out -match "`tcloud-upload`tok`t" -and $a.out -match "`tcloud-download`tok`t" -and
     $a.out -match "`tcloud-download`tfail\(65\)`t" -and $a.out -match "`tcloud-delete`tok`t" -and $a.out -match "`tcloud-upload`tfail\(64\)`t")
 Result 'audit never holds the client secret, tokens or passwords' ($a.out -notmatch 'GOCSPX' -and $a.out -notmatch "`trt-0" -and $a.out -notmatch 'CloudPass' -and $a.out -notmatch 'RestorePw')
+$env:SK_SELFTEST_CLOUD = '1'   # the GUI screen must load the 1 copy now in the mock Drive through the real engine
 foreach ($gx in 'SnapKit.exe', 'SnapKit-x86.exe') {
     $glog = "$logs\gui06-cloud-$gx.txt"
     $p = Start-Process (Join-Path $bin $gx) -ArgumentList @('--selftest', "`"$glog`"") -Wait -PassThru
     $t2 = if (Test-Path $glog) { Get-Content $glog -Raw } else { '' }
+    ($t2 -split "`r?`n") | Where-Object { $_ -match '0\.6 F5 GUI|FAIL' } | ForEach-Object { Log "    $_" }
     Result "GUI $gx : Google Drive copy button + form EN + AR, secrets by environment" ($p.ExitCode -eq 0 -and ([regex]::Matches($t2, 'PASS\s+0\.6: Protection dialog - Google Drive copy')).Count -eq 2 -and $t2 -match 'PASS\s+0\.6: Google Drive copy - secrets go by environment')
+    Result "GUI $gx : Google Drive screen EN + AR - copies list, Download/Restore, Delete, phone code, keep / auto / metered" (([regex]::Matches($t2, 'PASS\s+0\.6 F5 GUI: Google Drive copy screen')).Count -eq 2 -and ([regex]::Matches($t2, 'PASS\s+0\.6 F5 GUI: copies list filled')).Count -eq 2 -and $t2 -match 'PASS\s+0\.6 F5 GUI: copy rows')
+    Result "GUI $gx : step-by-step helper for the free Google key (EN + AR), Save sends only changes, plain status" (([regex]::Matches($t2, 'PASS\s+0\.6 F5 GUI: step-by-step helper')).Count -eq 2 -and $t2 -match 'PASS\s+0\.6 F5 GUI: Save sends only what changed' -and $t2 -match 'PASS\s+0\.6 F5 GUI: plain status text')
+    Result "GUI $gx : the screen loads status + the cloud copy from the real engine (mock Drive)" ($t2 -match 'PASS\s+0\.6 F5 GUI: screen loads status \+ 1 copy')
 }
+Remove-Item Env:SK_SELFTEST_CLOUD -ErrorAction SilentlyContinue
 
 # ---- clean up
 Run $sk @('cloud','disconnect') | Out-Null

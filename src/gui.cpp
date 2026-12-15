@@ -65,6 +65,10 @@ enum Str {
     S_DATASHIFT, S_DS_TITLE, S_DS_INFO, S_DS_STEP1, S_DS_STEP2, S_DS_TO, S_DS_APPDATA, S_DS_REPLACE, S_DS_PREVIEW, S_DS_COPY, S_DS_APPS,
     S_DS_WINGET, S_DS_CONFIRM, S_DS_WINGET_CONFIRM, S_DS_NEED_SRC,
     S_CLOUD, S_CL_INFO, S_CL_ID, S_CL_SECRET, S_CL_PW, S_CL_KEEP, S_CL_AUTO, S_CL_CONNECT, S_CL_UPLOAD, S_CL_DISCONNECT, S_CL_BROWSER, S_CL_STATUS,
+    S_CL_TITLE, S_CL_SIMPLE, S_CL_STEP1, S_CL_HELP_BTN, S_CL_HELP, S_CL_HELP_OPEN, S_CL_BROWSER_BTN, S_CL_DEVICE_BTN, S_CL_DEVICE_INFO, S_CL_CODE_SHOW,
+    S_CL_STEP2, S_CL_KEEPN, S_CL_AUTO_CHK, S_CL_METERED_CHK, S_CL_SAVE, S_CL_COPIES, S_CL_COL_PC, S_CL_COL_HERE, S_CL_YES, S_CL_NO, S_CL_INC,
+    S_CL_DOWNLOAD, S_CL_DL_DONE, S_CL_DEL_CONFIRM, S_CL_SELECT, S_CL_ST_ON, S_CL_ST_OFF, S_CL_ST_PW_CLOUD, S_CL_ST_PW_RESTORE, S_CL_ST_PW_NONE, S_CL_NEED_ID,
+    S_CL_REFRESH_LIST,
     S_COUNT
 };
 struct StrRow { Str id; const wchar_t* en; const wchar_t* ar; };
@@ -300,6 +304,40 @@ static const StrRow STRINGS[] = {
     {S_CL_DISCONNECT, L"Disconnect", L"قطع الاتصال"},
     {S_CL_BROWSER, L"A browser window opens: sign in to Google and allow SnapKit. Progress is shown in the main window.", L"ستفتح نافذة المتصفح: سجّل الدخول إلى Google واسمح لـ SnapKit. يظهر التقدم في النافذة الرئيسية."},
     {S_CL_STATUS, L"Status: %ls", L"الحالة: %ls"},
+    {S_CL_TITLE, L"Google Drive copy", L"نسخة على Google Drive"},
+    {S_CL_SIMPLE, L"SnapKit can keep a locked (encrypted) copy of your snapshots in your own Google Drive. Only you can open it. If this PC is lost or broken, you can bring a snapshot back from here.",
+     L"يمكن لـ SnapKit حفظ نسخة مقفلة (مشفرة) من لقطاتك في Google Drive الخاص بك. أنت وحدك تستطيع فتحها. إذا ضاع هذا الجهاز أو تعطل، يمكنك إرجاع لقطة من هنا."},
+    {S_CL_STEP1, L"Step 1 - Your free Google sign-in key (Client ID and Client secret):", L"الخطوة 1 - مفتاح تسجيل الدخول المجاني من Google (Client ID و Client secret):"},
+    {S_CL_HELP_BTN, L"How do I get this key?", L"كيف أحصل على هذا المفتاح؟"},
+    {S_CL_HELP, L"Make your free Google sign-in key (about 5 minutes, one time only):\n\n1. Open console.cloud.google.com and sign in with your Google account. It is free.\n2. At the top, create a new project. Any name is fine, for example SnapKit.\n3. Go to APIs & Services > Library. Search for Google Drive API and press Enable.\n4. Go to OAuth consent screen (Google Auth Platform). Choose External, type an app name (SnapKit) and your email, and save.\n5. Under Audience press Publish app. If you skip this, Google signs SnapKit out after 7 days.\n6. Go to Clients (Credentials) > Create client. Application type: Desktop app. Press Create.\n   For the phone-code sign-in choose TVs and Limited Input devices instead.\n7. Copy the Client ID and the Client secret into SnapKit, then press Sign in with browser.\n\nGoogle may say the app is not verified: this is your own key, so press Advanced > Go to SnapKit.",
+     L"أنشئ مفتاح تسجيل الدخول المجاني من Google (حوالي 5 دقائق، مرة واحدة فقط):\n\n1. افتح console.cloud.google.com وسجّل الدخول بحساب Google الخاص بك. هذا مجاني.\n2. في الأعلى، أنشئ مشروعاً جديداً. أي اسم مناسب، مثلاً SnapKit.\n3. اذهب إلى APIs & Services > Library. ابحث عن Google Drive API واضغط Enable.\n4. اذهب إلى OAuth consent screen (Google Auth Platform). اختر External، واكتب اسم التطبيق (SnapKit) وبريدك، ثم احفظ.\n5. في Audience اضغط Publish app. إذا تخطيت هذا، يقوم Google بتسجيل خروج SnapKit بعد 7 أيام.\n6. اذهب إلى Clients (Credentials) > Create client. نوع التطبيق: Desktop app. اضغط Create.\n   لتسجيل الدخول برمز على الهاتف اختر TVs and Limited Input devices بدلاً من ذلك.\n7. انسخ Client ID و Client secret إلى SnapKit، ثم اضغط تسجيل الدخول بالمتصفح.\n\nقد يقول Google إن التطبيق غير موثّق: هذا مفتاحك الخاص، فاضغط Advanced > Go to SnapKit."},
+    {S_CL_HELP_OPEN, L"Open the Google Cloud page now?", L"هل تريد فتح صفحة Google Cloud الآن؟"},
+    {S_CL_BROWSER_BTN, L"Sign in with browser", L"تسجيل الدخول بالمتصفح"},
+    {S_CL_DEVICE_BTN, L"Sign in with a code (phone)", L"تسجيل الدخول برمز (الهاتف)"},
+    {S_CL_DEVICE_INFO, L"SnapKit will show a short code. Open google.com/device on your phone, type the code and allow SnapKit.", L"سيعرض SnapKit رمزاً قصيراً. افتح google.com/device على هاتفك، واكتب الرمز واسمح لـ SnapKit."},
+    {S_CL_CODE_SHOW, L"On your phone (or any PC) open  %ls  and type this code:\n\n        %ls\n\nThen allow SnapKit. You can close this message - SnapKit keeps waiting.", L"على هاتفك (أو أي جهاز) افتح  %ls  واكتب هذا الرمز:\n\n        %ls\n\nثم اسمح لـ SnapKit. يمكنك إغلاق هذه الرسالة - SnapKit يواصل الانتظار."},
+    {S_CL_STEP2, L"Step 2 - Cloud password (8 or more characters). Write it down: it opens your copies on a new PC.", L"الخطوة 2 - كلمة مرور السحابة (8 أحرف أو أكثر). اكتبها واحفظها: فهي تفتح نسخك على جهاز جديد."},
+    {S_CL_KEEPN, L"Keep the newest copies per drive:", L"الاحتفاظ بأحدث النسخ لكل قرص:"},
+    {S_CL_AUTO_CHK, L"Upload automatically after the daily snapshot", L"الرفع تلقائياً بعد اللقطة اليومية"},
+    {S_CL_METERED_CHK, L"Also upload on a limited (metered / paid) internet connection", L"الرفع أيضاً على اتصال إنترنت محدود (بالتكلفة)"},
+    {S_CL_SAVE, L"Save", L"حفظ"},
+    {S_CL_COPIES, L"Your copies in Google Drive:", L"نسخك في Google Drive:"},
+    {S_CL_COL_PC, L"PC", L"الجهاز"},
+    {S_CL_COL_HERE, L"On this PC", L"على هذا الجهاز"},
+    {S_CL_YES, L"Yes", L"نعم"},
+    {S_CL_NO, L"No", L"لا"},
+    {S_CL_INC, L"Incremental", L"تزايدية"},
+    {S_CL_DOWNLOAD, L"Download (to restore)", L"تنزيل (للاستعادة)"},
+    {S_CL_DL_DONE, L"Download finished. The snapshot is back in the list: select it and press Restore.", L"اكتمل التنزيل. عادت اللقطة إلى القائمة: اخترها واضغط استعادة."},
+    {S_CL_DEL_CONFIRM, L"Delete this copy from Google Drive? Snapshots on this PC are not touched.", L"هل تريد حذف هذه النسخة من Google Drive؟ لا تتأثر اللقطات الموجودة على هذا الجهاز."},
+    {S_CL_SELECT, L"Select a copy in the list first.", L"اختر نسخة من القائمة أولاً."},
+    {S_CL_ST_ON, L"Connected to Google Drive.", L"متصل بـ Google Drive."},
+    {S_CL_ST_OFF, L"Not connected yet - do step 1.", L"غير متصل بعد - قم بالخطوة 1."},
+    {S_CL_ST_PW_CLOUD, L"Copies open on a new PC with your cloud password.", L"تُفتح النسخ على جهاز جديد بكلمة مرور السحابة."},
+    {S_CL_ST_PW_RESTORE, L"Copies open on a new PC with your restore password.", L"تُفتح النسخ على جهاز جديد بكلمة مرور الاستعادة."},
+    {S_CL_ST_PW_NONE, L"Set a cloud password (step 2) - without it the copies open only on this PC.", L"عيّن كلمة مرور السحابة (الخطوة 2) - بدونها تُفتح النسخ على هذا الجهاز فقط."},
+    {S_CL_NEED_ID, L"Enter the Client ID and Client secret first (press \"How do I get this key?\").", L"أدخل Client ID و Client secret أولاً (اضغط \"كيف أحصل على هذا المفتاح؟\")."},
+    {S_CL_REFRESH_LIST, L"Refresh list", L"تحديث القائمة"},
 };
 static int g_lang = 0;                       // 0 English, 1 Arabic
 static const wchar_t* T(Str id) {
@@ -419,7 +457,7 @@ static HFONT g_font, g_mono;
 static bool g_busy = false, g_selftest = false;
 struct Row { std::wstring num, date, drive, label, path; unsigned long long size = 0; bool locked = false, enc = false, complete = true; std::wstring kind, parent; };
 static std::vector<Row> g_rows;
-static const UINT WM_APP_LOG = WM_APP + 1, WM_APP_DONE = WM_APP + 2, WM_APP_START = WM_APP + 3, WM_APP_STATUS = WM_APP + 4;
+static const UINT WM_APP_LOG = WM_APP + 1, WM_APP_DONE = WM_APP + 2, WM_APP_START = WM_APP + 3, WM_APP_STATUS = WM_APP + 4, WM_APP_CODE = WM_APP + 5;
 
 static DWORD rtlEx() { return g_lang ? WS_EX_LAYOUTRTL : 0; }
 static UINT mbFlags() { return g_lang ? (MB_RTLREADING | MB_RIGHT) : 0; }
@@ -678,9 +716,13 @@ static bool passwordEnv(HWND owner, EnvList& env) {
 
 // ---------------------------------------------------------------- background jobs
 struct Job { std::wstring args; EnvList env; };
+static std::wstring g_jobArgs;
 static DWORD WINAPI jobThread(LPVOID p) {
-    Job* j = (Job*)p; std::wstring out;
-    int rc = runEngine(j->args, out, j->env, [](const std::wstring& l) {
+    Job* j = (Job*)p; std::wstring out, url = L"google.com/device";
+    int rc = runEngine(j->args, out, j->env, [&url](const std::wstring& l) {
+        size_t a = l.find(L" open  "), b = l.find(L"  and enter the code");
+        if (a != std::wstring::npos && b != std::wstring::npos && b > a + 7) url = l.substr(a + 7, b - a - 7);
+        if (l.compare(0, 13, L"DEVICE-CODE: ") == 0) PostMessageW(g_main, WM_APP_CODE, 0, (LPARAM)new std::wstring(F(S_CL_CODE_SHOW, url.c_str(), l.substr(13).c_str())));
         bool progress = l.size() > 3 && l[0] == L' ' && l[1] == L' ' && l.find(L'%') != std::wstring::npos;
         PostMessageW(g_main, progress ? WM_APP_STATUS : WM_APP_LOG, 0, (LPARAM)new std::wstring(l));
     });
@@ -694,6 +736,7 @@ static void startJob(const std::wstring& args, const EnvList& env = {}) {
     for (int i = 0; i < NBUTTONS; ++i) EnableWindow(g_btn[i], BUTTONS[i] == S_LANG || BUTTONS[i] == S_ABOUT);
     setStatus(T(S_WORKING));
     appendLog(L"> snapkit " + args);
+    g_jobArgs = args;
     Job* j = new Job{args, env};
     HANDLE t = CreateThread(nullptr, 0, jobThread, j, 0, nullptr);
     if (t) CloseHandle(t); else { delete j; g_busy = false; }
@@ -1106,25 +1149,120 @@ static EnvList cloudEnv(const std::wstring& id, const std::wstring& secret, cons
     if (!pw.empty()) env.push_back({L"SK_CLOUD_PASSWORD", hexPw(pw)});
     return env;
 }
-static bool actCloud(HWND owner) {   // true = a background job was started (the caller closes its dialog)
-    std::wstring o, keep = L"3", aut = L"off", state = L"not connected", cid;
-    int src = runEngine(L"cloud status --tsv", o);
-    for (auto& l : splitLines(o)) { auto f = splitTab(l); if (f.size() >= 5) { state = f[0]; keep = f[1]; aut = f[2]; cid = f[4]; } }
+// one row per cloud copy (engine: cloud list --tsv = # id created pc drive size full|inc local|cloud-only snapid label)
+static std::vector<std::vector<std::wstring>> cloudRows(const std::wstring& tsv, std::vector<std::wstring>* ids = nullptr) {
+    std::vector<std::vector<std::wstring>> rows; if (ids) ids->clear();
+    for (auto& l : splitLines(tsv)) {
+        auto f = splitTab(l); if (f.size() < 10 || f[0].empty() || !iswdigit(f[0][0])) continue;
+        rows.push_back({f[2], f[3], f[4], f[6] == L"inc" ? T(S_CL_INC) : T(S_TYPE_FULL), sizeText(_wcstoui64(f[5].c_str(), nullptr, 10)), f[7] == L"local" ? T(S_CL_YES) : T(S_CL_NO), f[9]});
+        if (ids) ids->push_back(f[1]);
+    }
+    return rows;
+}
+// plain status line from 'cloud status --tsv' (state keep auto pwslot clientid pending metered)
+struct CloudState { bool connected = false; std::wstring keep = L"3", aut = L"off", pw = L"nopw", cid, metered = L"pause"; };
+static CloudState cloudParse(const std::wstring& tsv) {
+    CloudState c;
+    for (auto& l : splitLines(tsv)) { auto f = splitTab(l); if (f.size() >= 5) { c.connected = f[0] == L"connected"; c.keep = f[1]; c.aut = f[2]; c.pw = f[3]; c.cid = f[4]; if (f.size() >= 7) c.metered = f[6]; } }
+    return c;
+}
+static std::wstring cloudStatusText(const CloudState& c) {
+    return std::wstring(T(c.connected ? S_CL_ST_ON : S_CL_ST_OFF)) + L"  " + T(c.pw == L"cloudpw" ? S_CL_ST_PW_CLOUD : c.pw == L"restorepw" ? S_CL_ST_PW_RESTORE : S_CL_ST_PW_NONE);
+}
+// engine commands for the Save button (only what changed)
+static std::vector<std::wstring> cloudSaveCmds(const CloudState& old, const std::wstring& keep, bool aut, bool metered) {
     std::vector<std::wstring> v;
-    int r = formDialog(owner, T(S_CLOUD), std::wstring(T(S_CL_INFO)) + L"  " + F(S_CL_STATUS, state.c_str()),
-                       {{T(S_CL_ID), false, cid}, {T(S_CL_SECRET), true, L""}, {T(S_CL_PW), true, L""}, {T(S_CL_KEEP), false, keep}, {T(S_CL_AUTO), false, aut}}, v,
-                       {{360, T(S_CL_CONNECT)}, {361, T(S_CL_UPLOAD)}, {362, T(S_CL_DISCONNECT)}});
-    if (v.size() < 5 || r == IDCANCEL) return false;
-    std::wstring all; int rc = 0;
-    if (!v[2].empty() && r != 360) { rc |= runEngine(L"cloud password", o, cloudEnv(L"", L"", v[2])); all += o; }
-    if (!v[3].empty() && v[3] != keep) { rc |= runEngine(L"cloud keep " + quoteArg(v[3]), o); all += o; }
-    if (r == 360) { msg(owner, T(S_CL_BROWSER), MB_ICONINFORMATION); startJob(L"cloud connect", cloudEnv(v[0], v[1], v[2])); return true; }
-    if (r == 361) { startJob(L"cloud upload latest"); return true; }
-    if (r == 362) { rc |= runEngine(L"cloud disconnect", o); all += o; }
-    if (r == IDOK && src == 0 && !v[4].empty() && v[4] != aut) { rc |= runEngine(L"cloud auto " + quoteArg(v[4]), o); all += o; }
-    appendLog(all);
-    msg(owner, rc ? F(S_FAILED, rc) + L"\n" + all : std::wstring(T(S_DONE)) + L"\n" + all, rc ? MB_ICONERROR : MB_ICONINFORMATION);
-    return false;
+    if (!keep.empty() && _wtoi(keep.c_str()) >= 1 && keep != old.keep) v.push_back(L"cloud keep " + std::to_wstring(_wtoi(keep.c_str())));
+    if (aut != (old.aut == L"on") && (old.connected || !aut)) v.push_back(aut ? L"cloud auto on" : L"cloud auto off");
+    if (metered != (old.metered == L"allow")) v.push_back(metered ? L"cloud metered allow" : L"cloud metered pause");
+    return v;
+}
+static std::wstring cloudConnectArgs(bool device) { return device ? L"cloud connect --device" : L"cloud connect"; }
+struct CloudUi { HWND d = nullptr, status = nullptr, list = nullptr, aut = nullptr, metered = nullptr, credit = nullptr; std::vector<std::wstring> ids; CloudState cs; };
+static HWND buildCloudDialog(DlgState& st, CloudUi& ui) {
+    int W = 860, H = 640, y = 10;
+    ui.d = newDialog(g_main, T(S_CL_TITLE), W, H, &st);
+    addCtl(ui.d, L"STATIC", T(S_CL_SIMPLE), 0, 12, y, W - 24, 36, -1); y += 40;
+    ui.status = addCtl(ui.d, L"STATIC", L"", 0, 12, y, W - 24, 20, 380); y += 28;
+    addCtl(ui.d, L"STATIC", T(S_CL_STEP1), 0, 12, y, W - 220, 20, -1);
+    addCtl(ui.d, L"BUTTON", T(S_CL_HELP_BTN), WS_TABSTOP, W - 212, y - 4, 200, 26, 370); y += 24;
+    addCtl(ui.d, L"STATIC", L"Client ID:", 0, 12, y + 4, 100, 20, -1);
+    st.edits.push_back(addCtl(ui.d, L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, 116, y, W - 128, 24, 390, WS_EX_CLIENTEDGE)); y += 30;
+    addCtl(ui.d, L"STATIC", L"Client secret:", 0, 12, y + 4, 100, 20, -1);
+    st.edits.push_back(addCtl(ui.d, L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL | ES_PASSWORD, 116, y, W - 128, 24, 391, WS_EX_CLIENTEDGE)); y += 32;
+    addCtl(ui.d, L"BUTTON", T(S_CL_BROWSER_BTN), WS_TABSTOP, 12, y, 230, 30, 371);
+    addCtl(ui.d, L"BUTTON", T(S_CL_DEVICE_BTN), WS_TABSTOP, 250, y, 250, 30, 372);
+    addCtl(ui.d, L"BUTTON", T(S_CL_DISCONNECT), WS_TABSTOP, W - 172, y, 160, 30, 373); y += 42;
+    addCtl(ui.d, L"STATIC", T(S_CL_STEP2), 0, 12, y, W - 24, 20, -1); y += 22;
+    st.edits.push_back(addCtl(ui.d, L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL | ES_PASSWORD, 12, y, 300, 24, 392, WS_EX_CLIENTEDGE));
+    addCtl(ui.d, L"STATIC", T(S_CL_KEEPN), 0, 330, y + 4, 300, 20, -1);
+    st.edits.push_back(addCtl(ui.d, L"EDIT", L"3", WS_TABSTOP | ES_NUMBER, 640, y, 60, 24, 393, WS_EX_CLIENTEDGE)); y += 32;
+    ui.aut = addCtl(ui.d, L"BUTTON", T(S_CL_AUTO_CHK), WS_TABSTOP | BS_AUTOCHECKBOX, 12, y, W - 200, 22, 376); y += 26;
+    ui.metered = addCtl(ui.d, L"BUTTON", T(S_CL_METERED_CHK), WS_TABSTOP | BS_AUTOCHECKBOX, 12, y, W - 200, 22, 377);
+    addCtl(ui.d, L"BUTTON", T(S_CL_SAVE), WS_TABSTOP, W - 172, y - 16, 160, 30, 374); y += 32;
+    addCtl(ui.d, L"STATIC", T(S_CL_COPIES), 0, 12, y, W - 24, 20, -1); y += 22;
+    ui.list = addList(ui.d, 12, y, W - 24, H - y - 96, {{S_COL_DATE, 130}, {S_CL_COL_PC, 140}, {S_COL_DRIVE, 55}, {S_TYPE, 100}, {S_COL_SIZE, 90}, {S_CL_COL_HERE, 90}, {S_COL_LABEL, 210}});
+    ui.credit = addCtl(ui.d, L"STATIC", T(S_FOOTER), 0, 12, H - 80, W - 24, 20, -1);
+    const std::pair<int, Str> btns[] = { {379, S_CL_REFRESH_LIST}, {381, S_CL_UPLOAD}, {382, S_CL_DOWNLOAD}, {383, S_DELETE}, {IDCANCEL, S_CLOSE} };
+    int x = 12, bw = (W - 24 - 4 * 8) / 5;
+    for (auto& b : btns) { addCtl(ui.d, L"BUTTON", T(b.second), WS_TABSTOP, x, H - 50, bw, 32, b.first); x += bw + 8; }
+    return ui.d;
+}
+static void loadCloud(CloudUi& ui, DlgState& st, bool withList) {
+    std::wstring o; HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
+    runEngine(L"cloud status --tsv", o); ui.cs = cloudParse(o);
+    SetWindowTextW(ui.status, cloudStatusText(ui.cs).c_str());
+    if (st.edits.size() >= 4) { if (!ui.cs.cid.empty()) SetWindowTextW(st.edits[0], ui.cs.cid.c_str()); SetWindowTextW(st.edits[3], ui.cs.keep.c_str()); }
+    SendMessageW(ui.aut, BM_SETCHECK, ui.cs.aut == L"on" ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(ui.metered, BM_SETCHECK, ui.cs.metered == L"allow" ? BST_CHECKED : BST_UNCHECKED, 0);
+    if (withList) { std::wstring t; if (ui.cs.connected) runEngine(L"cloud list --tsv", t); listSet(ui.list, cloudRows(t, &ui.ids)); }
+    SetCursor(old);
+}
+static bool actCloud(HWND owner) {   // true = a background job was started (the caller closes its dialog)
+    DlgState st; CloudUi ui;
+    buildCloudDialog(st, ui);
+    loadCloud(ui, st, true);
+    std::wstring job; EnvList jobEnv;
+    st.onCommand = [&](HWND h, int id) {
+        if (id == IDCANCEL) return true;
+        if (id == 376 || id == 377 || id < 300) return false;
+        std::wstring o; int rc = 0;
+        auto v = [&](size_t i) { return i < st.values.size() ? st.values[i] : std::wstring(); };
+        int sel = ListView_GetNextItem(ui.list, -1, LVNI_SELECTED);
+        if (id == 370) {
+            if (msg(h, std::wstring(T(S_CL_HELP)) + L"\n\n" + T(S_CL_HELP_OPEN), MB_YESNO | MB_ICONINFORMATION) == IDYES)
+                ShellExecuteW(h, L"open", L"https://console.cloud.google.com/apis/credentials", nullptr, nullptr, SW_SHOWNORMAL);
+            return false;
+        }
+        if (id == 371 || id == 372) {
+            if (v(0).empty() || (v(1).empty() && ui.cs.cid != v(0))) { msg(h, T(S_CL_NEED_ID), MB_ICONINFORMATION); return false; }
+            msg(h, T(id == 371 ? S_CL_BROWSER : S_CL_DEVICE_INFO), MB_ICONINFORMATION);
+            job = cloudConnectArgs(id == 372); jobEnv = cloudEnv(v(0), v(1), v(2)); return true;
+        }
+        if (id == 373) { rc = runEngine(L"cloud disconnect", o); }
+        else if (id == 374) {
+            if (!v(2).empty()) { std::wstring o2; rc |= runEngine(L"cloud password", o2, cloudEnv(L"", L"", v(2))); o += o2; SetWindowTextW(st.edits[2], L""); }
+            for (auto& c : cloudSaveCmds(ui.cs, v(3), SendMessageW(ui.aut, BM_GETCHECK, 0, 0) == BST_CHECKED, SendMessageW(ui.metered, BM_GETCHECK, 0, 0) == BST_CHECKED)) {
+                std::wstring o2; rc |= runEngine(c, o2); o += o2;
+            }
+        }
+        else if (id == 379) { loadCloud(ui, st, true); return false; }
+        else if (id == 381) { job = L"cloud upload latest"; return true; }
+        else if (id == 382 || id == 383) {
+            if (sel < 0 || sel >= (int)ui.ids.size()) { msg(h, T(S_CL_SELECT), MB_ICONINFORMATION); return false; }
+            if (id == 382) { job = L"cloud download " + quoteArg(ui.ids[(size_t)sel]); return true; }
+            if (msg(h, T(S_CL_DEL_CONFIRM), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return false;
+            HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT)); rc = runEngine(L"cloud delete " + quoteArg(ui.ids[(size_t)sel]), o); SetCursor(old);
+        } else return false;
+        appendLog(o);
+        msg(h, rc ? F(S_FAILED, rc) + L"\n" + o : std::wstring(T(S_DONE)) + (o.empty() ? L"" : L"\n" + o), rc ? MB_ICONERROR : MB_ICONINFORMATION);
+        loadCloud(ui, st, id != 374);
+        return false;
+    };
+    runModal(owner, ui.d, st);
+    if (job.empty()) return false;
+    startJob(job, jobEnv);
+    return true;
 }
 // ---- 0.5c: Protection dialog (install watcher; later features add their rows here)
 struct ProtUi { HWND d = nullptr, watch = nullptr, gap = nullptr, bootkey = nullptr, bootmenu = nullptr, rescue = nullptr, shield = nullptr, tg = nullptr, report = nullptr, cloud = nullptr; int y = 0; };
@@ -1458,12 +1596,14 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_APP_LOG: { std::wstring* s = (std::wstring*)l; appendLog(*s); delete s; return 0; }
     case WM_APP_STATUS: { std::wstring* s = (std::wstring*)l; setStatus(*s); delete s; return 0; }
+    case WM_APP_CODE: { std::wstring* s = (std::wstring*)l; appendLog(*s); if (!g_selftest) msg(h, *s, MB_ICONINFORMATION); delete s; return 0; }
     case WM_APP_DONE:
         g_busy = false;
         for (int i = 0; i < NBUTTONS; ++i) EnableWindow(g_btn[i], TRUE);
         appendLog((int)w == 0 ? T(S_DONE) : F(S_FAILED, (int)w));
         refresh();
         setStatus((int)w == 0 ? T(S_DONE) : F(S_FAILED, (int)w));
+        if ((int)w == 0 && g_jobArgs.compare(0, 14, L"cloud download") == 0 && !g_selftest) msg(h, T(S_CL_DL_DONE), MB_ICONINFORMATION);
         return 0;
     case WM_APP_START: refresh(); return 0;
     case WM_CLOSE: DestroyWindow(h); return 0;
@@ -1633,6 +1773,47 @@ static int selftest(const std::wstring& logPath) {
               wcsstr(STRINGS[S_DS_INFO].en, L"programs do NOT move") && wcsstr(STRINGS[S_DS_INFO].en, L"32/64-bit") && wcsstr(STRINGS[S_DS_INFO].ar, L"32/64") &&
               wcslen(T(S_DS_INFO)) > 150 && *STRINGS[S_DS_CONFIRM].ar && *STRINGS[S_DS_WINGET_CONFIRM].ar);
         DestroyWindow(d);
+    }
+    for (int lang = 0; lang < 2; ++lang) {   // 0.6 F5 GUI: Google Drive copy screen (copies list, download/restore, delete, phone code, keep, auto, metered, helper)
+        setLanguage(lang);
+        const wchar_t* L_ = lang ? L"Arabic" : L"English";
+        auto isRtl = [](HWND h) { return (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_LAYOUTRTL) != 0; };
+        DlgState st; CloudUi ui; HWND d = buildCloudDialog(st, ui);
+        bool ok = d && text(d) == T(S_CL_TITLE) && isRtl(d) == (lang == 1) && st.edits.size() == 4 && colCount(ui.list) == 7 && isRtl(ui.list) == (lang == 1) &&
+                  GetDlgItem(d, 370) && GetDlgItem(d, 371) && GetDlgItem(d, 372) && GetDlgItem(d, 373) && GetDlgItem(d, 374) && GetDlgItem(d, 379) && GetDlgItem(d, 381) &&
+                  GetDlgItem(d, 382) && GetDlgItem(d, 383) && text(GetDlgItem(d, 382)) == T(S_CL_DOWNLOAD) && text(GetDlgItem(d, 383)) == T(S_DELETE) &&
+                  text(GetDlgItem(d, 372)) == T(S_CL_DEVICE_BTN) && ui.aut == GetDlgItem(d, 376) && ui.metered == GetDlgItem(d, 377) && text(ui.metered) == T(S_CL_METERED_CHK) &&
+                  isRtl(ui.aut) == (lang == 1) && text(ui.credit).find(CREDIT) != std::wstring::npos && text(ui.credit).find(EMAIL) != std::wstring::npos;
+        check((std::wstring(L"0.6 F5 GUI: Google Drive copy screen - copies list + Download/Restore + Delete + phone code + keep/auto/metered - ") + L_).c_str(), ok);
+        listSet(ui.list, cloudRows(L"1\tfid1\t2026-12-15 10:00\tPC1\tC:\t1048576\tfull\tlocal\tab12\tmonday\n2\tfid2\t2026-12-15 11:00\tPC1\tC:\t2048\tinc\tcloud-only\tcd34\t\n", &ui.ids));
+        check((std::wstring(L"0.6 F5 GUI: copies list filled from 'cloud list --tsv' - ") + L_).c_str(), ListView_GetItemCount(ui.list) == 2 && ui.ids.size() == 2 && ui.ids[1] == L"fid2");
+        check((std::wstring(L"0.6 F5 GUI: step-by-step helper for the free Google sign-in key - ") + L_).c_str(),
+              wcsstr(T(S_CL_HELP), L"console.cloud.google.com") && wcsstr(T(S_CL_HELP), L"Google Drive API") && wcsstr(T(S_CL_HELP), L"Desktop app") &&
+              wcsstr(T(S_CL_HELP), L"Publish app") && wcsstr(T(S_CL_HELP), L"TVs and Limited Input devices") && wcsstr(T(S_CL_HELP), L"7"));
+        DestroyWindow(d);
+    }
+    {
+        auto r = cloudRows(L"1\tfid1\t2026-12-15 10:00\tPC1\tC:\t1048576\tfull\tlocal\tab12\tmonday\n2\tfid2\t2026-12-15 11:00\tPC1\tD:\t2048\tinc\tcloud-only\tcd34\t\nxx\n");
+        check(L"0.6 F5 GUI: copy rows (date, PC, drive, full/incremental, size, on this PC yes/no, label)",
+              r.size() == 2 && r[0][0] == L"2026-12-15 10:00" && r[0][1] == L"PC1" && r[0][3] == T(S_TYPE_FULL) && r[0][5] == T(S_CL_YES) && r[0][6] == L"monday" &&
+              r[1][2] == L"D:" && r[1][3] == T(S_CL_INC) && r[1][5] == T(S_CL_NO));
+        CloudState c = cloudParse(L"connected\t3\toff\tcloudpw\tx.apps.googleusercontent.com\t0\tpause\r\n");
+        auto cmds = cloudSaveCmds(c, L"5", true, true);
+        auto none = cloudSaveCmds(c, L"3", false, false);
+        CloudState off = cloudParse(L"not connected\t3\toff\tnopw\t\t0\tpause\n");
+        check(L"0.6 F5 GUI: Save sends only what changed (keep N, auto on/off, metered allow/pause)",
+              c.connected && c.pw == L"cloudpw" && c.metered == L"pause" && cmds.size() == 3 && cmds[0] == L"cloud keep 5" && cmds[1] == L"cloud auto on" &&
+              cmds[2] == L"cloud metered allow" && none.empty() && cloudSaveCmds(off, L"3", true, false).empty());
+        check(L"0.6 F5 GUI: plain status text + sign-in by browser or phone code",
+              cloudStatusText(c) == std::wstring(T(S_CL_ST_ON)) + L"  " + T(S_CL_ST_PW_CLOUD) && cloudStatusText(off).find(T(S_CL_ST_PW_NONE)) != std::wstring::npos &&
+              cloudConnectArgs(true) == L"cloud connect --device" && cloudConnectArgs(false) == L"cloud connect");
+        wchar_t want[16] = {0};
+        if (GetEnvironmentVariableW(L"SK_SELFTEST_CLOUD", want, 16)) {   // run by t06_cloud while the mock Drive holds copies: the screen loads them from the real engine
+            DlgState st; CloudUi ui; HWND d = buildCloudDialog(st, ui); loadCloud(ui, st, true);
+            wchar_t b[160]; swprintf(b, 160, L"0.6 F5 GUI: screen loads status + %ls copy(ies) from the engine", want);
+            check(b, ui.cs.connected && ListView_GetItemCount(ui.list) == _wtoi(want) && (int)ui.ids.size() == _wtoi(want) && text(ui.status).find(T(S_CL_ST_ON)) != std::wstring::npos);
+            DestroyWindow(d);
+        }
     }
     { EnvList e = cloudEnv(L"id.apps.googleusercontent.com", L"", L"pw12345678");
       check(L"0.6: Google Drive copy - secrets go by environment (hex), never on the command line", e.size() == 2 && e[0].first == L"SK_CLOUD_CLIENT_ID" && e[1].first == L"SK_CLOUD_PASSWORD" &&
