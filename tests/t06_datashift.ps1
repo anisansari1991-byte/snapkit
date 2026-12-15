@@ -5,6 +5,7 @@
 Log "---- 0.6: data shift wizard (datashift) ----"
 Update-HostStorageCache -ErrorAction SilentlyContinue
 function DFree() { [char[]](72..89) | Where-Object { -not (Test-Path "$($_):\") } | Select-Object -First 1 }
+function DTime($f) { if (Test-Path -LiteralPath $f) { (Get-Item -LiteralPath $f -Force).LastWriteTimeUtc.ToString('o') } else { 'none' } }
 function DSha($f) { if (Test-Path -LiteralPath $f) { (Get-FileHash -LiteralPath $f -Algorithm SHA1).Hash } else { 'none' } }
 function DPut($f, $text, $utc) {
     New-Item -ItemType Directory -Force (Split-Path $f) | Out-Null
@@ -129,7 +130,7 @@ Result 'datashift --list-apps: 64-bit + 32-bit + per-user programs, free ones wi
 Result 'datashift --list-apps: paid apps listed without winget; updates, system components, child entries left out' ($la -match "WinRAR 6\.24 \(64-bit\).*maker's site" -and $la -match "Tally\.ERP 9.*maker's site" -and $la -notmatch 'Security Update|Hidden Runtime|VLC Child Update')
 Result 'datashift --list-apps: 8 programs, 6 free with winget; says programs do not move + version/bitness unchanged' ($la -match '8 program\(s\) found on the old Windows; 6 of them' -and $la -match 'installed programs' -and $la -match '32/64-bit' -and $la -match 'Developed by Anis Ansari')
 $r = Run $sk @('datashift', $O, '--to', $N, '--list-apps', '--tsv'); Result 'datashift --list-apps --tsv: 8 tab rows' ($r.code -eq 0 -and @($r.out -split "`n" | Where-Object { ($_ -split "`t").Count -eq 6 }).Count -eq 8)
-$r = Run $sk32 @('datashift', $O, '--to', $N, '--list-apps'); Result 'datashift --list-apps (32-bit engine): same list' ($r.code -eq 0 -and $r.out -match '8 program\(s\) found' -and $r.out -match 'AnyDesk\.AnyDesk')
+$r = Run (Join-Path $bin 'snapkit32.exe') @('datashift', $O, '--to', $N, '--list-apps'); Result 'datashift --list-apps (32-bit engine): same list' ($r.code -eq 0 -and $r.out -match '8 program\(s\) found' -and $r.out -match 'AnyDesk\.AnyDesk')
 $env:SK_WINGET = 'none'
 $r = Run $sk @('datashift', $O, '--to', $N, '--winget', '--yes'); Result 'datashift --winget without winget (Windows 7 / old Windows 10): only the list, exit 0' ($r.code -eq 0 -and $r.out -match 'winget is not on this Windows' -and $r.out -match 'VLC media player')
 $wgLog = "$vdir\dswinget.log"; Remove-Item $wgLog -ErrorAction SilentlyContinue
@@ -159,7 +160,7 @@ Result 'datashift: real run exit 0' ($r.code -eq 0 -and $ro -match 'Done:') ("{0
 Result 'datashift: Desktop files copied (sub folders, file past MAX_PATH), new desktop.ini kept' ((DSha "$N2\Desktop\a.txt") -eq (DSha "$A\Desktop\a.txt") -and (Test-Path "$N2\Desktop\sub\deep.txt") -and
     (Test-Path -LiteralPath ($long.Replace($A, $N2) + '\far.txt')) -and (Get-Content "$N2\Desktop\desktop.ini" -Raw) -match 'new=1')
 Result 'datashift: OneDrive\Documents of the old PC -> Documents (identical), junction "My Music" not followed' ((DSha "$N2\Documents\report.docx") -eq (DSha "$A\OneDrive\Documents\report.docx") -and (Test-Path "$N2\Documents\notes.txt") -and -not (Test-Path "$N2\Documents\My Music"))
-Result 'datashift: file time kept (setup.exe last-write time + content)' ((DSha "$N2\Downloads\setup.exe") -eq (DSha "$A\Downloads\setup.exe") -and [math]::Abs(((Get-Item "$N2\Downloads\setup.exe").LastWriteTimeUtc - $T0).TotalSeconds) -le 2)
+Result 'datashift: file time kept (setup.exe last-write time + content)' ((DSha "$N2\Downloads\setup.exe") -eq (DSha "$A\Downloads\setup.exe") -and (DTime "$N2\Downloads\setup.exe") -eq (DTime "$A\Downloads\setup.exe")) "new $(DTime "$N2\Downloads\setup.exe") old $(DTime "$A\Downloads\setup.exe") T0 $($T0.ToString('o')) sha $(DSha "$N2\Downloads\setup.exe") / $(DSha "$A\Downloads\setup.exe")"
 Result 'datashift: never overwrites - newer file kept, older one kept + old copy saved as "older (old PC).txt"' ((DSha "$N2\Downloads\newer.txt") -eq $shaNewer -and (DSha "$N2\Downloads\older.txt") -eq $shaOlder -and
     (DSha "$N2\Downloads\older (old PC).txt") -eq (DSha "$A\Downloads\older.txt") -and -not (Test-Path "$N2\Downloads\newer (old PC).txt") -and -not (Test-Path "$N2\Downloads\same (old PC).txt"))
 Result 'datashift: Pictures + Music copied; other old user ravi -> ravi; Public / Default not copied' ((Test-Path "$N2\Pictures\p1.jpg") -and (Test-Path "$N2\Music\song.mp3") -and (Test-Path "$N\Users\ravi\Desktop\r.txt") -and -not (Test-Path "$N\Users\Public") -and -not (Test-Path "$N\Users\Default"))
@@ -193,7 +194,7 @@ Result 'datashift from a snapshot: software list read from the snapshot''s SOFTW
 $r = Run $sk @('datashift', '1', '--store', $st, '--to', $N3, '--yes') $null 600
 Result 'datashift from a snapshot: default mapping anis -> anis, Desktop + OneDrive Documents + Chrome + Tally copied with times' ($r.code -eq 0 -and (DSha "$N3\Users\anis\Desktop\a.txt") -eq (DSha "$A\Desktop\a.txt") -and
     (DSha "$N3\Users\anis\Documents\report.docx") -eq (DSha "$A\OneDrive\Documents\report.docx") -and (Test-Path "$N3\Users\anis\AppData\Local\Google\Chrome\User Data\Default\Bookmarks") -and
-    (Test-Path "$N3\TallyPrime\Data\10001\Company.900") -and [math]::Abs(((Get-Item "$N3\Users\anis\Desktop\a.txt").LastWriteTimeUtc - $T0).TotalSeconds) -le 2) "exit $($r.code)"
+    (Test-Path "$N3\TallyPrime\Data\10001\Company.900") -and (DTime "$N3\Users\anis\Desktop\a.txt") -eq (DTime "$A\Desktop\a.txt")) "exit $($r.code) a.txt $(DTime "$N3\Users\anis\Desktop\a.txt") / $(DTime "$A\Desktop\a.txt") sha $(DSha "$N3\Users\anis\Desktop\a.txt") / $(DSha "$A\Desktop\a.txt") docx $(DSha "$N3\Users\anis\Documents\report.docx") / $(DSha "$A\OneDrive\Documents\report.docx") chrome $(Test-Path "$N3\Users\anis\AppData\Local\Google\Chrome\User Data\Default\Bookmarks")"
 Result 'datashift from a snapshot: old users without a same-name user reported (ravi, sam)' ($r.out -match 'Old user ravi has no user of the same name' -and $r.out -match 'Old user sam')
 
 # ---- GUI wizard (EN + AR, from the GUI selftest logs of the smoke section)

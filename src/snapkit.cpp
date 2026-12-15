@@ -5898,6 +5898,14 @@ struct DsFolderSrc : DsSrc {
             e.size = e.dir ? 0 : ((uint64_t)fd.nFileSizeHigh << 32 | fd.nFileSizeLow);
             e.mtime = (uint64_t)fd.ftLastWriteTime.dwHighDateTime << 32 | fd.ftLastWriteTime.dwLowDateTime;
             e.ctime = (uint64_t)fd.ftCreationTime.dwHighDateTime << 32 | fd.ftCreationTime.dwLowDateTime;
+            if (!e.dir) {   // the folder listing can carry an older copy of the times: take them from the file itself
+                WIN32_FILE_ATTRIBUTE_DATA a;
+                if (GetFileAttributesExW(dsLong(dsJoin(abs(rel), n)).c_str(), GetFileExInfoStandard, &a)) {
+                    e.mtime = (uint64_t)a.ftLastWriteTime.dwHighDateTime << 32 | a.ftLastWriteTime.dwLowDateTime;
+                    e.ctime = (uint64_t)a.ftCreationTime.dwHighDateTime << 32 | a.ftCreationTime.dwLowDateTime;
+                    e.size = (uint64_t)a.nFileSizeHigh << 32 | a.nFileSizeLow;
+                }
+            }
             out.push_back(e);
         } while (FindNextFileW(h, &fd));
         FindClose(h);
