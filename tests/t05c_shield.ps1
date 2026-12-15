@@ -36,7 +36,8 @@ $a = Run $sk @('audit','10','--tsv')
 Result 'shield: alert in alerts.log and the audit log' ($al -match 'RANSOMWARE SHIELD' -and $a.out -match "`tshield-alarm`talarm`t")
 $r = Run $sk @('shield','resume',"$($ps.Id)"); Result 'shield resume <pid> lets the paused process go on' ($r.code -eq 0)
 Stop-Process -Id $ps.Id -Force -ErrorAction SilentlyContinue
-# canary: one touch is enough (after the 60 s alarm pause)
+# canary: one touch is enough (after the 60 s alarm pause). Pause off first: the top writer at that moment would be this test runner itself
+Run $sk @('shield','pause','off') | Out-Null
 Start-Sleep 62
 'tampered' | Set-Content 'T:\$SnapKit-Canary\!0000-Important-Contract.docx' -ErrorAction SilentlyContinue
 $cn = $false; for ($i = 0; $i -lt 10 -and -not $cn; $i++) { Start-Sleep 2; $cn = (Get-Content $wl -Raw) -match 'canary file touched' }
