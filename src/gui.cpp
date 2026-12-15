@@ -64,6 +64,7 @@ enum Str {
     S_HWFIX, S_HWFIX_INFO, S_HWFIX_DRIVE, S_HWFIX_DRIVERS, S_HWFIX_CONFIRM,
     S_DATASHIFT, S_DS_TITLE, S_DS_INFO, S_DS_STEP1, S_DS_STEP2, S_DS_TO, S_DS_APPDATA, S_DS_REPLACE, S_DS_PREVIEW, S_DS_COPY, S_DS_APPS,
     S_DS_WINGET, S_DS_CONFIRM, S_DS_WINGET_CONFIRM, S_DS_NEED_SRC,
+    S_CLOUD, S_CL_INFO, S_CL_ID, S_CL_SECRET, S_CL_PW, S_CL_KEEP, S_CL_AUTO, S_CL_CONNECT, S_CL_UPLOAD, S_CL_DISCONNECT, S_CL_BROWSER, S_CL_STATUS,
     S_COUNT
 };
 struct StrRow { Str id; const wchar_t* en; const wchar_t* ar; };
@@ -286,6 +287,19 @@ static const StrRow STRINGS[] = {
     {S_DS_CONFIRM, L"Copy these files now? Existing files are never overwritten.", L"هل تريد نسخ هذه الملفات الآن؟ لا تتم الكتابة فوق أي ملف موجود."},
     {S_DS_WINGET_CONFIRM, L"Install these free apps with winget now?", L"هل تريد تثبيت هذه البرامج المجانية باستخدام winget الآن؟"},
     {S_DS_NEED_SRC, L"Enter the old Windows first (snapshot number, drive or folder).", L"أدخل ويندوز القديم أولاً (رقم اللقطة أو القرص أو المجلد)."},
+    {S_CLOUD, L"Google Drive copy...", L"نسخة على Google Drive..."},
+    {S_CL_INFO, L"Optional: an encrypted (AES-256) copy of your snapshots in YOUR own Google Drive. Create a free OAuth client (Desktop app) in your Google Cloud project and enter it here. SnapKit sees only its own files. Keep the cloud password safe: it opens the copies on a new PC.",
+     L"اختياري: نسخة مشفرة (AES-256) من لقطاتك في Google Drive الخاص بك. أنشئ عميل OAuth مجاني (تطبيق سطح مكتب) في مشروع Google Cloud الخاص بك وأدخله هنا. يرى SnapKit ملفاته فقط. احفظ كلمة مرور السحابة جيداً: فهي تفتح النسخ على جهاز جديد."},
+    {S_CL_ID, L"OAuth client id (...apps.googleusercontent.com):", L"معرّف عميل OAuth (...apps.googleusercontent.com):"},
+    {S_CL_SECRET, L"OAuth client secret:", L"سر عميل OAuth:"},
+    {S_CL_PW, L"Cloud password (8+ characters; empty = keep / use the restore password):", L"كلمة مرور السحابة (8 أحرف أو أكثر؛ فارغ = إبقاء الحالية / استخدام كلمة مرور الاستعادة):"},
+    {S_CL_KEEP, L"Copies to keep in the cloud per drive:", L"عدد النسخ المحفوظة في السحابة لكل قرص:"},
+    {S_CL_AUTO, L"Upload after the daily snapshot (on / off):", L"الرفع بعد اللقطة اليومية (on / off):"},
+    {S_CL_CONNECT, L"Connect", L"اتصال"},
+    {S_CL_UPLOAD, L"Upload now", L"ارفع الآن"},
+    {S_CL_DISCONNECT, L"Disconnect", L"قطع الاتصال"},
+    {S_CL_BROWSER, L"A browser window opens: sign in to Google and allow SnapKit. Progress is shown in the main window.", L"ستفتح نافذة المتصفح: سجّل الدخول إلى Google واسمح لـ SnapKit. يظهر التقدم في النافذة الرئيسية."},
+    {S_CL_STATUS, L"Status: %ls", L"الحالة: %ls"},
 };
 static int g_lang = 0;                       // 0 English, 1 Arabic
 static const wchar_t* T(Str id) {
@@ -614,7 +628,7 @@ static int formDialog(HWND owner, const std::wstring& title, const std::wstring&
                       std::vector<std::wstring>& values, const std::vector<std::pair<int, std::wstring>>& extra = {}, const std::wstring& readonlyText = L"",
                       bool showOkCancel = true) {
     DlgState st;
-    int W = 460, y = 12, textH = text.empty() ? 0 : (text.size() > 90 ? 60 : 36);
+    int W = 460, y = 12, textH = text.empty() ? 0 : (text.size() > 200 ? 120 : text.size() > 90 ? 60 : 36);
     int H = 12 + textH + (readonlyText.empty() ? 0 : 34) + (int)fields.size() * 52 + 56;
     HWND d = newDialog(owner, title, W, H, &st);
     if (textH) { addCtl(d, L"STATIC", text, 0, 12, y, W - 24, textH, -1); y += textH; }
@@ -1084,8 +1098,36 @@ static void actTelegram(HWND owner) {
     if (r == 350 && rc == 0) { std::wstring o2; rc = runEngine(L"telegram test", o2); o += o2; }
     if (r == IDOK || r == 350) msg(owner, rc ? F(S_FAILED, rc) + L"\n" + o : std::wstring(T(S_DONE)) + L"\n" + o, rc ? MB_ICONERROR : MB_ICONINFORMATION);
 }
+// ---- 0.6: encrypted copy to the customer's own Google Drive (engine: cloud ...)
+static EnvList cloudEnv(const std::wstring& id, const std::wstring& secret, const std::wstring& pw) {
+    EnvList env;
+    if (!id.empty()) env.push_back({L"SK_CLOUD_CLIENT_ID", hexPw(id)});
+    if (!secret.empty()) env.push_back({L"SK_CLOUD_SECRET", hexPw(secret)});
+    if (!pw.empty()) env.push_back({L"SK_CLOUD_PASSWORD", hexPw(pw)});
+    return env;
+}
+static bool actCloud(HWND owner) {   // true = a background job was started (the caller closes its dialog)
+    std::wstring o, keep = L"3", aut = L"off", state = L"not connected", cid;
+    int src = runEngine(L"cloud status --tsv", o);
+    for (auto& l : splitLines(o)) { auto f = splitTab(l); if (f.size() >= 5) { state = f[0]; keep = f[1]; aut = f[2]; cid = f[4]; } }
+    std::vector<std::wstring> v;
+    int r = formDialog(owner, T(S_CLOUD), std::wstring(T(S_CL_INFO)) + L"  " + F(S_CL_STATUS, state.c_str()),
+                       {{T(S_CL_ID), false, cid}, {T(S_CL_SECRET), true, L""}, {T(S_CL_PW), true, L""}, {T(S_CL_KEEP), false, keep}, {T(S_CL_AUTO), false, aut}}, v,
+                       {{360, T(S_CL_CONNECT)}, {361, T(S_CL_UPLOAD)}, {362, T(S_CL_DISCONNECT)}});
+    if (v.size() < 5 || r == IDCANCEL) return false;
+    std::wstring all; int rc = 0;
+    if (!v[2].empty() && r != 360) { rc |= runEngine(L"cloud password", o, cloudEnv(L"", L"", v[2])); all += o; }
+    if (!v[3].empty() && v[3] != keep) { rc |= runEngine(L"cloud keep " + quoteArg(v[3]), o); all += o; }
+    if (r == 360) { msg(owner, T(S_CL_BROWSER), MB_ICONINFORMATION); startJob(L"cloud connect", cloudEnv(v[0], v[1], v[2])); return true; }
+    if (r == 361) { startJob(L"cloud upload latest"); return true; }
+    if (r == 362) { rc |= runEngine(L"cloud disconnect", o); all += o; }
+    if (r == IDOK && src == 0 && !v[4].empty() && v[4] != aut) { rc |= runEngine(L"cloud auto " + quoteArg(v[4]), o); all += o; }
+    appendLog(all);
+    msg(owner, rc ? F(S_FAILED, rc) + L"\n" + all : std::wstring(T(S_DONE)) + L"\n" + all, rc ? MB_ICONERROR : MB_ICONINFORMATION);
+    return false;
+}
 // ---- 0.5c: Protection dialog (install watcher; later features add their rows here)
-struct ProtUi { HWND d = nullptr, watch = nullptr, gap = nullptr, bootkey = nullptr, bootmenu = nullptr, rescue = nullptr, shield = nullptr, tg = nullptr, report = nullptr; int y = 0; };
+struct ProtUi { HWND d = nullptr, watch = nullptr, gap = nullptr, bootkey = nullptr, bootmenu = nullptr, rescue = nullptr, shield = nullptr, tg = nullptr, report = nullptr, cloud = nullptr; int y = 0; };
 static HWND buildProtectDialog(DlgState& st, ProtUi& ui) {
     int W = 620, H = 470;
     ui.d = newDialog(g_main, T(S_PROTECT_TITLE), W, H, &st);
@@ -1102,6 +1144,7 @@ static HWND buildProtectDialog(DlgState& st, ProtUi& ui) {
     ui.y += 40;
     ui.tg = addCtl(ui.d, L"BUTTON", T(S_TELEGRAM), WS_TABSTOP, 12, ui.y, 200, 30, 340);
     ui.report = addCtl(ui.d, L"BUTTON", T(S_REPORT), WS_TABSTOP, 224, ui.y, 220, 30, 341);
+    ui.cloud = addCtl(ui.d, L"BUTTON", T(S_CLOUD), WS_TABSTOP, 12, ui.y + 38, 260, 30, 342);
     addCtl(ui.d, L"STATIC", T(S_FOOTER), 0, 12, H - 76, W - 24, 20, -1);
     addCtl(ui.d, L"BUTTON", T(S_APPLY), WS_TABSTOP | BS_DEFPUSHBUTTON, W - 264, H - 44, 120, 30, IDOK);
     addCtl(ui.d, L"BUTTON", T(S_CLOSE), WS_TABSTOP, W - 136, H - 44, 120, 30, IDCANCEL);
@@ -1123,6 +1166,7 @@ static void actProtect() {
     bool wasKey = SendMessageW(ui.bootkey, BM_GETCHECK, 0, 0) == BST_CHECKED, wasMenu = SendMessageW(ui.bootmenu, BM_GETCHECK, 0, 0) == BST_CHECKED;
     st.onCommand = [&](HWND h, int id) {
         if (id == 340) { actTelegram(h); return false; }
+        if (id == 342) return actCloud(h);   // a started job closes this dialog (progress in the main window)
         if (id == 341) {
             wchar_t docs[MAX_PATH] = {0}; SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr, 0, docs);
             std::vector<std::wstring> v;
@@ -1518,6 +1562,8 @@ static int selftest(const std::wstring& logPath) {
         check((std::wstring(L"0.5c: Protection dialog - ransomware shield - ") + L_).c_str(), ui.shield && GetDlgItem(d, 335) == ui.shield && text(ui.shield) == T(S_SHIELD_ON));
         check((std::wstring(L"0.5c: Protection dialog - Telegram alerts button - ") + L_).c_str(), ui.tg && GetDlgItem(d, 340) == ui.tg && text(ui.tg) == T(S_TELEGRAM) && *STRINGS[S_TG_TOKEN].ar && *STRINGS[S_TG_PIN].ar);
         check((std::wstring(L"0.5c: Protection dialog - health report PDF button - ") + L_).c_str(), ui.report && GetDlgItem(d, 341) == ui.report && text(ui.report) == T(S_REPORT));
+        check((std::wstring(L"0.6: Protection dialog - Google Drive copy button + form EN/AR - ") + L_).c_str(), ui.cloud && GetDlgItem(d, 342) == ui.cloud && text(ui.cloud) == T(S_CLOUD) &&
+              isRtl(ui.cloud) == (lang == 1) && *STRINGS[S_CL_ID].ar && *STRINGS[S_CL_PW].ar && *STRINGS[S_CL_CONNECT].ar && wcsstr(STRINGS[S_CL_INFO].en, L"AES-256") && wcsstr(STRINGS[S_CL_INFO].ar, L"AES-256"));
         DestroyWindow(d);
         { DlgState st2; StoresUi su; HWND sd = buildStoresDialog(st2, su); HWND cb = GetDlgItem(sd, 305);
           check((std::wstring(L"0.6: Stores dialog - Clone disk button - ") + L_).c_str(),
@@ -1588,6 +1634,9 @@ static int selftest(const std::wstring& logPath) {
               wcslen(T(S_DS_INFO)) > 150 && *STRINGS[S_DS_CONFIRM].ar && *STRINGS[S_DS_WINGET_CONFIRM].ar);
         DestroyWindow(d);
     }
+    { EnvList e = cloudEnv(L"id.apps.googleusercontent.com", L"", L"pw12345678");
+      check(L"0.6: Google Drive copy - secrets go by environment (hex), never on the command line", e.size() == 2 && e[0].first == L"SK_CLOUD_CLIENT_ID" && e[1].first == L"SK_CLOUD_PASSWORD" &&
+            e[1].second == hexPw(L"pw12345678") && e[1].second.compare(0, 4, L"hex:") == 0); }
     check(L"0.6: Data shift wizard command line",
           dsArgs({L" E: ", L"anis=anis2  old", L""}, true, false) == L"datashift \"E:\" --user \"anis=anis2\" --user \"old\"" &&
           dsArgs({L"3", L"", L"T:\\new"}, false, true) == L"datashift \"3\" --to \"T:\\new\" --no-appdata --replace-appdata");

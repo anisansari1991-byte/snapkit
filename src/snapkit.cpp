@@ -14,6 +14,9 @@
 #endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <shellapi.h>
 #include <winioctl.h>
 #include <winnetwk.h>
 #include <wtsapi32.h>
@@ -25,6 +28,7 @@
 #include <vss.h>
 #include <vswriter.h>
 #include <vsbackup.h>
+#include <netlistmgr.h>
 #include <cstdio>
 #include <cstdint>
 #include <cwchar>
@@ -72,6 +76,7 @@
 #define SKF_CLONE    1   // 0.6: disk clone HDD -> SSD (VSS, used blocks only, grow/shrink, new ids, bcdboot)
 #define SKF_HWFIX    1   // 0.6: restore to different hardware (boot-start storage drivers, DISM drivers, MountedDevices, bcdboot)
 #define SKF_DATASHIFT 1  // 0.6: data shift wizard (user folders + app data old user -> new user, never overwrite; software list + winget)
+#define SKF_CLOUD    1   // 0.6: encrypted copy to the customer's own Google Drive (OAuth installed app, resumable upload, AES-256-GCM)
 
 static const char*    SK_MAGIC   = "SNAPKIT1";
 static const uint32_t SK_VERSION = 1;          // plain image (0.4)
@@ -249,6 +254,7 @@ struct Options {
     std::wstring dsTo;             // 0.6: --to <X:|folder> (datashift target, default this Windows)
     std::vector<std::wstring> users;   // 0.6: every --user value (datashift: old=new, may repeat)
     bool listApps = false, winget = false, replaceAppdata = false, noAppdata = false;   // 0.6: datashift options
+    int maxWait = 0;               // 0.6: --max-wait N (cloud upload: give up after N s paused on battery / metered; continues next time)
     int threads = -1;
 };
 static Options g_opt;
@@ -6569,6 +6575,916 @@ static int cmdDatashift(const std::wstring& srcArg, const std::wstring& storeOpt
 #else
 static int cmdDatashift(const std::wstring&, const std::wstring&, bool) { return 1; }
 #endif
+
+// ---------------------------------------------------------------- 0.6 feature 5: encrypted copy to the customer's OWN Google Drive
+// Optional. The customer makes a free OAuth client in their own Google Cloud project (SnapKit cannot ship a verified
+// Google app on a zero budget) and enters its client id + secret. "snapkit cloud connect" signs in with the installed-app
+// flow: the browser opens Google's consent page and Google sends the code back to http://127.0.0.1:<port> on this PC
+// (PKCE S256), or --device shows a code to type at google.com/device on any phone. Scope: drive.file only (SnapKit sees
+// only the files it made itself, nothing else in the Drive). The refresh token, client id/secret and the cloud key are
+// stored DPAPI-encrypted (machine scope) in %ProgramData%\SnapKit\cloud.dat / cloudkey.dat - never in plain text.
+//
+// Container (.skc) uploaded for each snapshot file: 4096-byte header + 4 MiB segments, each AES-256-GCM (Windows CNG) with
+// a random per-file key FK. FK is wrapped by the PC's cloud key CK; CK is wrapped in the header by the cloud password
+// (PBKDF2-SHA256) and/or by SnapKit's master key (which the restore password opens), so a copy can be opened on a NEW PC
+// after this one is lost. The header is authenticated (HMAC-SHA256 with FK) and every segment's GCM tag is bound to the
+// header and to its index + "last" flag, so a changed, cut or reordered file is refused. The plain SHA-256 is checked too.
+//
+// Upload: Drive resumable upload in chunks (multiple of 256 KiB), low priority, pauses on battery and on a metered
+// connection, survives an interruption (state kept DPAPI-encrypted; the same bytes are made again from FK, so it continues
+// from the byte Google has). Keeps the last N copies per drive in the cloud (parents of a kept incremental are kept too).
+// Download: resumable (Range), decrypt, check, put the snapshot back into the local store, then a full SnapKit verify.
+// Written from scratch: WinHTTP + CNG + DPAPI + Winsock; no third-party code.
+#if SKF_CLOUD
+static std::vector<std::wstring> splitDrives(const std::wstring& a);
+#ifndef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1
+#define WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1 0x00000200
+#endif
+#ifndef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2
+#define WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 0x00000800
+#endif
+static const char*    CL_MAGIC  = "SKCLOUD1";
+static const uint32_t CL_SEG    = 4u << 20;
+static const wchar_t* CL_SCOPE  = L"https://www.googleapis.com/auth/drive.file";
+static const char*    CL_FOLDER = "SnapKit Backups";
+static const wchar_t* CL_FOLDERW = L"SnapKit Backups";
+enum : uint32_t { CF_PW = 1, CF_MK = 2 };
+#pragma pack(push, 1)
+struct ClHeader {
+    char     magic[8];
+    uint32_t version, headerSize, segSize, flags;     // flags: CF_PW | CF_MK (which key slots are filled)
+    uint64_t plainSize, segCount;
+    uint8_t  plainSha[32];                            // SHA-256 of the snapshot file
+    uint8_t  ckId[8], fkByCk[60], noncePrefix[4];
+    uint8_t  pwSalt[16]; uint32_t pwIters; uint8_t ckByPw[60];                         // CK wrapped by the cloud password
+    uint8_t  mkId[8], mkSalt[16]; uint32_t mkIters; uint8_t mkByPw[60], ckByMk[60];    // CK wrapped by SnapKit's master key
+    uint64_t uploadedFt, snapCreated;
+    uint8_t  snapId[16], parentId[16];
+    uint64_t volumeSerial;
+    wchar_t  fileName[128], pc[64], letter[8], label[128];
+    uint8_t  pad[4096 - 1116];
+    uint8_t  mac[32];                                 // HMAC-SHA256(FK, all bytes before)
+};
+#pragma pack(pop)
+static_assert(sizeof(ClHeader) == 4096, "cloud header size");
+
+struct ClCfg { std::map<std::string, std::string> v; std::string get(const char* k) const { auto i = v.find(k); return i == v.end() ? "" : i->second; } };
+static std::wstring clDir() { return pdDir() + L"\\cloud"; }
+static bool clLoadKv(const std::wstring& path, ClCfg& c) {
+    std::vector<uint8_t> enc, plain;
+    if (!readBytes(path, enc) || !skc::dpapiUnprotect(enc, plain)) return false;
+    std::string s(plain.begin(), plain.end()); SecureZeroMemory(plain.data(), plain.size());
+    size_t st = 0;
+    while (st < s.size()) { size_t e = s.find('\n', st); if (e == std::string::npos) e = s.size(); std::string l = s.substr(st, e - st); size_t q = l.find('=');
+        if (q != std::string::npos) c.v[l.substr(0, q)] = l.substr(q + 1); st = e + 1; }
+    SecureZeroMemory(&s[0], s.size());
+    return true;
+}
+static bool clSaveKv(const std::wstring& path, const ClCfg& c) {
+    std::string s; for (auto& kv : c.v) if (!kv.second.empty()) s += kv.first + "=" + kv.second + "\n";
+    std::vector<uint8_t> plain(s.begin(), s.end()), enc;
+    CreateDirectoryW(pdDir().c_str(), nullptr);
+    bool ok = skc::dpapiProtect(plain, enc) && writeBytes(path, enc.data(), enc.size());
+    SecureZeroMemory(plain.data(), plain.size()); if (!s.empty()) SecureZeroMemory(&s[0], s.size());
+    return ok;
+}
+static std::wstring clCfgPath() { return pdDir() + L"\\cloud.dat"; }
+static std::wstring clKeyPath() { return pdDir() + L"\\cloudkey.dat"; }
+static void clCkId(const uint8_t ck[32], uint8_t id[8]) { uint8_t b[38], h[32]; memcpy(b, "SKCKID", 6); memcpy(b + 6, ck, 32); skc::sha256(b, 38, h); memcpy(id, h, 8); }
+// the PC's cloud key (made once, kept when Google is disconnected so old copies still open here without a password)
+static bool clLoadKey(ClCfg& k, uint8_t ck[32], bool create) {
+    std::vector<uint8_t> b;
+    if (clLoadKv(clKeyPath(), k) && skc::hexDec(k.get("ck"), b) && b.size() == 32) { memcpy(ck, b.data(), 32); SecureZeroMemory(b.data(), 32); return true; }
+    if (!create) return false;
+    k.v.clear(); if (!skc::randomBytes(ck, 32)) return false;
+    k.v["ck"] = hexOf(ck, 32);
+    return clSaveKv(clKeyPath(), k);
+}
+static std::string urlEncA(const std::string& s) {
+    static const char* H = "0123456789ABCDEF"; std::string r;
+    for (unsigned char c : s) { if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') r += (char)c; else { r += '%'; r += H[c >> 4]; r += H[c & 15]; } }
+    return r;
+}
+static std::string urlDecA(const std::string& s) {
+    std::string r;
+    for (size_t i = 0; i < s.size(); ++i) { if (s[i] == '+') r += ' '; else if (s[i] == '%' && i + 2 < s.size()) { r += (char)strtoul(s.substr(i + 1, 2).c_str(), nullptr, 16); i += 2; } else r += s[i]; }
+    return r;
+}
+static std::wstring urlEnc(const std::wstring& s) { return fromUtf8(urlEncA(toUtf8(s))); }
+static std::string b64url(const uint8_t* p, size_t n) {
+    static const char* A = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"; std::string r;
+    for (size_t i = 0; i < n; i += 3) {
+        uint32_t v = (uint32_t)p[i] << 16 | (i + 1 < n ? (uint32_t)p[i + 1] << 8 : 0) | (i + 2 < n ? p[i + 2] : 0);
+        r += A[v >> 18 & 63]; r += A[v >> 12 & 63]; if (i + 1 < n) r += A[v >> 6 & 63]; if (i + 2 < n) r += A[v & 63];
+    }
+    return r;
+}
+// ---- endpoints (setting "cloudapi" = one base URL for every endpoint: the local mock server on CI)
+static std::wstring clBase() { std::wstring b = setting(L"cloudapi", L""); while (!b.empty() && b.back() == L'/') b.pop_back(); return b; }
+static std::wstring clEp(const wchar_t* which) {
+    std::wstring b = clBase(), w = which;
+    if (w == L"auth")   return b.empty() ? L"https://accounts.google.com/o/oauth2/v2/auth" : b + L"/o/oauth2/v2/auth";
+    if (w == L"token")  return (b.empty() ? L"https://oauth2.googleapis.com" : b) + L"/token";
+    if (w == L"device") return (b.empty() ? L"https://oauth2.googleapis.com" : b) + L"/device/code";
+    if (w == L"revoke") return (b.empty() ? L"https://oauth2.googleapis.com" : b) + L"/revoke";
+    if (w == L"upload") return (b.empty() ? L"https://www.googleapis.com" : b) + L"/upload/drive/v3/files";
+    return (b.empty() ? L"https://www.googleapis.com" : b) + L"/drive/v3/files";
+}
+// ---- one HTTP(S) request (WinHTTP). sink: the body goes to that file instead of memory (downloads)
+struct ClResp { int code = 0; std::string body; std::wstring location, range; DWORD err = 0; int authRc = 0; };
+static HINTERNET g_clSes = nullptr;
+static int clHttp(const std::wstring& method, const std::wstring& url, const std::wstring& headers, const void* data, DWORD len, ClResp& r,
+                  HANDLE sink = INVALID_HANDLE_VALUE, uint64_t* sunk = nullptr) {
+    r = ClResp();
+    URL_COMPONENTS uc{}; uc.dwStructSize = sizeof(uc);
+    std::vector<wchar_t> host(512), path(16384);
+    uc.lpszHostName = host.data(); uc.dwHostNameLength = 511; uc.lpszUrlPath = path.data(); uc.dwUrlPathLength = 16383;
+    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) { r.err = GetLastError(); return 0; }
+    if (!g_clSes) {
+        g_clSes = WinHttpOpen(L"SnapKit/0.6 (Anis Ansari)", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (!g_clSes) { r.err = GetLastError(); return 0; }
+        // Windows 7: TLS 1.2 in WinHTTP needs update KB3140245; asking for it here is harmless where it is missing
+        DWORD prot = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+        WinHttpSetOption(g_clSes, WINHTTP_OPTION_SECURE_PROTOCOLS, &prot, sizeof(prot));
+        WinHttpSetTimeouts(g_clSes, 15000, 20000, 120000, 120000);
+    }
+    HINTERNET c = WinHttpConnect(g_clSes, host.data(), uc.nPort, 0);
+    if (!c) { r.err = GetLastError(); return 0; }
+    DWORD fl = uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0;
+    HINTERNET q = WinHttpOpenRequest(c, method.c_str(), path.data(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, fl);
+    if (q) {
+        DWORD noRedir = WINHTTP_DISABLE_REDIRECTS; if (method != L"GET") WinHttpSetOption(q, WINHTTP_OPTION_DISABLE_FEATURE, &noRedir, sizeof(noRedir));
+        if (WinHttpSendRequest(q, headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.c_str(), headers.empty() ? 0 : (DWORD)-1L,
+                               (LPVOID)data, len, len, 0) && WinHttpReceiveResponse(q, nullptr)) {
+            DWORD sc = 0, sz = sizeof(sc);
+            WinHttpQueryHeaders(q, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &sc, &sz, WINHTTP_NO_HEADER_INDEX);
+            r.code = (int)sc;
+            auto hdr = [&](DWORD what, const wchar_t* name) -> std::wstring {
+                wchar_t b[4096] = {0}; DWORD n = sizeof(b) - 2;
+                if (WinHttpQueryHeaders(q, what, name, b, &n, WINHTTP_NO_HEADER_INDEX)) return b;
+                return L"";
+            };
+            r.location = hdr(WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX);
+            r.range = hdr(WINHTTP_QUERY_CUSTOM, L"Range");
+            std::vector<char> b(1 << 16); DWORD n = 0;
+            bool toFile = sink != INVALID_HANDLE_VALUE && (r.code == 200 || r.code == 206);
+            while (WinHttpReadData(q, b.data(), (DWORD)b.size(), &n) && n) {
+                if (toFile) { if (!writeAll(sink, b.data(), n)) { r.err = GetLastError(); break; } if (sunk) *sunk += n; }
+                else if (r.body.size() < (8u << 20)) r.body.append(b.data(), n);
+            }
+            if (!toFile || !r.err) { DWORD le = GetLastError(); (void)le; }
+        } else r.err = GetLastError();
+        WinHttpCloseHandle(q);
+    } else r.err = GetLastError();
+    WinHttpCloseHandle(c);
+    return r.code;
+}
+static std::wstring clNetWhy(const ClResp& r) {
+    if (r.authRc) return fromUtf8(r.body);
+    if (r.code) { std::string e; jsonStr(r.body, 0, "message", e) || jsonStr(r.body, 0, "error_description", e) || jsonStr(r.body, 0, "error", e);
+                  return L"HTTP " + std::to_wstring(r.code) + (e.empty() ? L"" : L" (" + fromUtf8(e) + L")"); }
+    if (r.err == ERROR_WINHTTP_SECURE_FAILURE || r.err == 12175 /*SECURE_FAILURE*/ || r.err == 12157)
+        return L"secure connection (TLS) failed - on Windows 7 install update KB3140245 (TLS 1.2 for WinHTTP) and the 'Easy fix' from Microsoft";
+    return L"no connection to Google (WinHTTP error " + std::to_wstring(r.err) + L") - check the internet connection";
+}
+// ---- tokens
+static std::string g_clAccess;
+static int clTokenPost(const std::string& form, ClResp& r) {
+    return clHttp(L"POST", clEp(L"token"), L"Content-Type: application/x-www-form-urlencoded\r\n", form.data(), (DWORD)form.size(), r);
+}
+// 0 ok, 61 Google access removed / expired (connect again), 62 network
+static int clRefresh(const ClCfg& c, std::wstring& why) {
+    g_clAccess.clear();
+    if (c.get("refresh").empty()) { why = L"not connected to Google Drive ('snapkit cloud connect')"; return 61; }
+    std::string form = "client_id=" + urlEncA(c.get("client_id")) + "&client_secret=" + urlEncA(c.get("client_secret")) +
+                       "&refresh_token=" + urlEncA(c.get("refresh")) + "&grant_type=refresh_token";
+    ClResp r; int code = clTokenPost(form, r);
+    if (code == 200 && jsonStr(r.body, 0, "access_token", g_clAccess) && !g_clAccess.empty()) return 0;
+    std::string e; jsonStr(r.body, 0, "error", e);
+    if (code == 400 || code == 401) { why = L"Google refused the saved sign-in (" + fromUtf8(e.empty() ? "error" : e) +
+        L"). The access was removed, or the OAuth app is still in 'Testing' (Google expires its tokens after 7 days). Run 'snapkit cloud connect' again."; return 61; }
+    why = clNetWhy(r); return 62;
+}
+// API call with the access token; one refresh + retry on 401
+static int clApi(const ClCfg& c, const std::wstring& method, const std::wstring& url, const std::wstring& extraHdr, const void* data, DWORD len, ClResp& r,
+                 HANDLE sink = INVALID_HANDLE_VALUE, uint64_t* sunk = nullptr) {
+    for (int t = 0; t < 2; ++t) {
+        if (g_clAccess.empty()) { std::wstring w; if (int rc = clRefresh(c, w)) { r = ClResp(); r.body = toUtf8(w); r.authRc = rc; return 0; } }
+        std::wstring h = L"Authorization: Bearer " + fromUtf8(g_clAccess) + L"\r\n" + extraHdr;
+        int code = clHttp(method, url, h, data, len, r, sink, sunk);
+        if (code != 401) return code;
+        g_clAccess.clear();
+    }
+    return r.code;
+}
+// ---- metered connection (Windows 8+: INetworkCostManager; Windows 7 has no such idea -> never metered)
+static bool clMetered() {
+    if (lower(setting(L"cloudmetered", L"pause")) == L"allow") return false;
+    if (fileExists(pdDir() + L"\\test-metered")) return true;                 // CI hook
+    static const GUID CLSID_NLM = {0xDCB00C01, 0x570F, 0x4A9B, {0x8D, 0x69, 0x19, 0x9F, 0xDB, 0xA5, 0x72, 0x3B}};
+    static const GUID IID_NCM   = {0xDCB00008, 0x570F, 0x4A9B, {0x8D, 0x69, 0x19, 0x9F, 0xDB, 0xA5, 0x72, 0x3B}};
+    HRESULT hi = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    INetworkCostManager* m = nullptr; bool met = false;
+    if (SUCCEEDED(CoCreateInstance(CLSID_NLM, nullptr, CLSCTX_ALL, IID_NCM, (void**)&m)) && m) {
+        DWORD cost = 0;
+        if (SUCCEEDED(m->GetCost(&cost, nullptr)))
+            met = (cost & (NLM_CONNECTION_COST_FIXED | NLM_CONNECTION_COST_VARIABLE | NLM_CONNECTION_COST_OVERDATALIMIT | NLM_CONNECTION_COST_ROAMING)) != 0;
+        m->Release();
+    }
+    if (SUCCEEDED(hi)) CoUninitialize();
+    return met;
+}
+// 0 = go on, 63 = still on battery / metered after --max-wait
+static int clWaitGood() {
+    bool paused = false; DWORD t0 = GetTickCount();
+    while (true) {
+        bool bat = onBattery(), met = !bat && clMetered();
+        if (!bat && !met) break;
+        if (!paused) { pr(L"  Paused: %ls. SnapKit waits and continues by itself.\n", bat ? L"the PC is running on battery power" : L"the internet connection is metered (mobile data / limited)"); paused = true; }
+        if (g_opt.maxWait > 0 && (GetTickCount() - t0) / 1000 >= (DWORD)g_opt.maxWait) return 63;
+        Sleep(2000);
+    }
+    if (paused) pr(L"  Resumed.\n");
+    return 0;
+}
+// ---- Drive files of SnapKit (in the "SnapKit Backups" folder)
+struct ClFile { std::string id, name, snapId, parentId, pc, drive, label; uint64_t size = 0, created = 0, plain = 0; };
+static std::vector<std::string> jsonObjects(const std::string& s, const char* arrayKey) {
+    std::vector<std::string> out;
+    size_t p = s.find(std::string("\"") + arrayKey + "\""); if (p == std::string::npos) return out;
+    p = s.find('[', p); if (p == std::string::npos) return out;
+    for (size_t i = p + 1; i < s.size(); ++i) {
+        if (s[i] == ']') break;
+        if (s[i] != '{') continue;
+        size_t b = i; int depth = 0; bool inStr = false;
+        for (; i < s.size(); ++i) { char ch = s[i];
+            if (inStr) { if (ch == '\\') ++i; else if (ch == '"') inStr = false; continue; }
+            if (ch == '"') inStr = true; else if (ch == '{') ++depth; else if (ch == '}' && --depth == 0) break; }
+        out.push_back(s.substr(b, i - b + 1));
+    }
+    return out;
+}
+static std::string clQ(const std::string& folder) { return "'" + folder + "' in parents and trashed=false"; }
+static int clList(const ClCfg& c, std::vector<ClFile>& files, std::wstring& why) {
+    files.clear(); std::string page;
+    for (int guard = 0; guard < 100; ++guard) {
+        std::wstring url = clEp(L"files") + L"?q=" + fromUtf8(urlEncA(clQ(c.get("folder")))) + L"&pageSize=100&fields=" +
+                           fromUtf8(urlEncA("nextPageToken,files(id,name,size,appProperties)")) + (page.empty() ? L"" : L"&pageToken=" + fromUtf8(urlEncA(page)));
+        ClResp r; int code = clApi(c, L"GET", url, L"", nullptr, 0, r);
+        if (code != 200) { why = clNetWhy(r); return r.authRc == 61 ? 61 : 62; }
+        for (auto& o : jsonObjects(r.body, "files")) {
+            ClFile f; std::string t;
+            jsonStr(o, 0, "id", f.id); jsonStr(o, 0, "name", f.name);
+            if (jsonStr(o, 0, "size", t)) f.size = _strtoui64(t.c_str(), nullptr, 10);
+            size_t ap = o.find("\"appProperties\"");
+            if (ap == std::string::npos) continue;
+            std::string mark; if (!jsonStr(o, ap, "snapkit", mark) || mark != "1") continue;
+            jsonStr(o, ap, "snapId", f.snapId); jsonStr(o, ap, "parentId", f.parentId); jsonStr(o, ap, "pc", f.pc); jsonStr(o, ap, "drive", f.drive); jsonStr(o, ap, "label", f.label);
+            if (jsonStr(o, ap, "created", t)) f.created = _strtoui64(t.c_str(), nullptr, 10);
+            if (jsonStr(o, ap, "plain", t)) f.plain = _strtoui64(t.c_str(), nullptr, 10);
+            files.push_back(f);
+        }
+        page.clear(); jsonStr(r.body, 0, "nextPageToken", page);
+        if (page.empty()) break;
+    }
+    std::sort(files.begin(), files.end(), [](const ClFile& a, const ClFile& b) { return a.created != b.created ? a.created < b.created : a.id < b.id; });
+    return 0;
+}
+// the SnapKit folder: found by name (drive.file only shows SnapKit's own files) or made
+static int clEnsureFolder(ClCfg& c, std::wstring& why) {
+    if (!c.get("folder").empty()) {
+        ClResp r; int code = clApi(c, L"GET", clEp(L"files") + L"/" + fromUtf8(c.get("folder")) + L"?fields=id,trashed", L"", nullptr, 0, r);
+        if (code == 200 && r.body.find("\"trashed\": true") == std::string::npos && r.body.find("\"trashed\":true") == std::string::npos) return 0;
+        if (code != 404 && code != 200) { why = clNetWhy(r); return r.authRc == 61 ? 61 : 62; }
+    }
+    std::string q = std::string("name='") + CL_FOLDER + "' and mimeType='application/vnd.google-apps.folder' and trashed=false";
+    ClResp r; int code = clApi(c, L"GET", clEp(L"files") + L"?q=" + fromUtf8(urlEncA(q)) + L"&fields=files(id)", L"", nullptr, 0, r);
+    if (code != 200) { why = clNetWhy(r); return r.authRc == 61 ? 61 : 62; }
+    auto objs = jsonObjects(r.body, "files"); std::string id;
+    if (!objs.empty()) jsonStr(objs[0], 0, "id", id);
+    if (id.empty()) {
+        std::string body = std::string("{\"name\":\"") + CL_FOLDER + "\",\"mimeType\":\"application/vnd.google-apps.folder\",\"description\":\"SnapKit encrypted snapshots - Developed by Anis Ansari\"}";
+        code = clApi(c, L"POST", clEp(L"files") + L"?fields=id", L"Content-Type: application/json; charset=UTF-8\r\n", body.data(), (DWORD)body.size(), r);
+        if (code != 200 || !jsonStr(r.body, 0, "id", id) || id.empty()) { why = L"cannot make the folder: " + clNetWhy(r); return 62; }
+    }
+    c.v["folder"] = id;
+    clSaveKv(clCfgPath(), c);
+    return 0;
+}
+// ---- container: header + encrypted segments, made on demand (the same bytes again after an interruption)
+struct ClSrc {
+    HANDLE h = INVALID_HANDLE_VALUE; ClHeader H; uint8_t fk[32]; skc::Gcm g; std::vector<uint8_t> seg; int64_t segIdx = -1; uint64_t total = 0;
+    ~ClSrc() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); SecureZeroMemory(fk, 32); }
+};
+static uint64_t clTotal(const ClHeader& H) { return sizeof(ClHeader) + H.plainSize + 16 * H.segCount; }
+static void clAad(const ClHeader& H, uint64_t i, uint8_t aad[41]) {
+    memcpy(aad, H.mac, 32); for (int k = 0; k < 8; ++k) aad[32 + k] = (uint8_t)(i >> (8 * k)); aad[40] = (i + 1 == H.segCount) ? 1 : 0;
+}
+static void clNonce(const ClHeader& H, uint64_t i, uint8_t n[12]) { memcpy(n, H.noncePrefix, 4); for (int k = 0; k < 8; ++k) n[4 + k] = (uint8_t)(i >> (8 * k)); }
+static bool clMakeSeg(ClSrc& s, uint64_t i) {
+    if (s.segIdx == (int64_t)i) return true;
+    uint64_t off = i * (uint64_t)s.H.segSize; uint32_t n = (uint32_t)std::min<uint64_t>(s.H.segSize, s.H.plainSize - off);
+    s.seg.resize(n + 16);
+    if (!seekTo(s.h, off) || (n && !readAll(s.h, s.seg.data(), n))) return false;
+    uint8_t nonce[12], aad[41]; clNonce(s.H, i, nonce); clAad(s.H, i, aad);
+    if (!s.g.encrypt(nonce, aad, 41, s.seg.data(), n, s.seg.data() + n)) return false;
+    s.segIdx = (int64_t)i; return true;
+}
+static bool clRead(ClSrc& s, uint64_t off, uint8_t* out, size_t n) {
+    while (n) {
+        if (off < sizeof(ClHeader)) { size_t t = std::min<size_t>(n, sizeof(ClHeader) - (size_t)off); memcpy(out, (uint8_t*)&s.H + off, t); off += t; out += t; n -= t; continue; }
+        uint64_t k = off - sizeof(ClHeader), per = (uint64_t)s.H.segSize + 16, i = k / per, w = k % per;
+        if (!clMakeSeg(s, i)) return false;
+        if (w >= s.seg.size()) return false;
+        size_t t = std::min<size_t>(n, s.seg.size() - (size_t)w); memcpy(out, s.seg.data() + w, t); off += t; out += t; n -= t;
+    }
+    return true;
+}
+static bool clFileSha(HANDLE h, uint64_t size, uint8_t out[32]) {
+    skc::Sha256 sh; std::vector<uint8_t> b(1 << 20); uint64_t done = 0;
+    if (!seekTo(h, 0)) return false;
+    while (done < size) { DWORD t = (DWORD)std::min<uint64_t>(b.size(), size - done); if (!readAll(h, b.data(), t)) return false; sh.update(b.data(), t); done += t;
+        if (clWaitGood()) return false; }
+    sh.final(out); return true;
+}
+// key slots for a new header: cloud password slot (from cloud.dat) and master-key slot (restore password), as available now
+static uint32_t clFillSlots(const ClCfg& k, const uint8_t ck[32], ClHeader& H) {
+    uint32_t f = 0; std::vector<uint8_t> salt, w;
+    if (skc::hexDec(k.get("pw_salt"), salt) && salt.size() == 16 && skc::hexDec(k.get("ck_by_pw"), w) && w.size() == 60) {
+        memcpy(H.pwSalt, salt.data(), 16); H.pwIters = (uint32_t)strtoul(k.get("pw_iters").c_str(), nullptr, 10); memcpy(H.ckByPw, w.data(), 60); f |= CF_PW;
+    }
+    SkAuth a; uint8_t mk[32];
+    if (loadAuth(a) && (a.flags & AF_PASSWORD) && mkByRecovery(a, mk)) {
+        if (skc::wrapKey(mk, ck, "SKCK-MK", H.ckByMk)) { memcpy(H.mkId, a.mkId, 8); memcpy(H.mkSalt, a.salt, 16); H.mkIters = a.iters; memcpy(H.mkByPw, a.mkByPw, 60); f |= CF_MK; }
+        SecureZeroMemory(mk, 32);
+    }
+    return f;
+}
+static bool clPasswordOk(const ClCfg& k) {
+    if (!k.get("ck_by_pw").empty()) return true;
+    SkAuth a; uint8_t mk[32]; bool ok = loadAuth(a) && (a.flags & AF_PASSWORD) && mkByRecovery(a, mk); SecureZeroMemory(mk, 32); return ok;
+}
+static std::wstring clPcName() { wchar_t pc[64] = {0}; DWORD n = 64; GetComputerNameW(pc, &n); return pc; }
+static std::wstring clStatePath(const SkHeader& S) { return clDir() + L"\\up_" + fromUtf8(hexOf(S.snapId, 16)) + L".state"; }
+static std::wstring clFt(uint64_t ft) { return ft ? fmtTime(ft) : L"?"; }
+static uint64_t g_clStopAfter = 0;   // CI hook SK_CLOUD_STOP_AFTER=N: stop after N chunks as if the PC went off (state kept)
+
+// upload one snapshot file. 0 ok, 60 not connected, 61 Google access, 62 network / interrupted (continues next time),
+// 63 paused too long (battery / metered), 64 no password slot, 9 read error
+static int clUploadOne(ClCfg& c, ClCfg& k, const uint8_t ck[32], const std::wstring& path, const SkHeader& S, std::string& outId) {
+    ClSrc s; s.h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (s.h == INVALID_HANDLE_VALUE) { epr(L"ERROR: cannot open %ls\n", path.c_str()); return 9; }
+    LARGE_INTEGER fsz; GetFileSizeEx(s.h, &fsz); FILETIME mt; GetFileTime(s.h, nullptr, nullptr, &mt);
+    uint64_t mtime = (uint64_t)mt.dwHighDateTime << 32 | mt.dwLowDateTime;
+    std::wstring stp = clStatePath(S); ClCfg st; std::string session; uint64_t off = 0;
+    bool resumed = false;
+    std::vector<uint8_t> hb;
+    if (clLoadKv(stp, st) && st.get("path") == toUtf8(path) && _strtoui64(st.get("size").c_str(), nullptr, 10) == (uint64_t)fsz.QuadPart &&
+        _strtoui64(st.get("mtime").c_str(), nullptr, 10) == mtime && skc::hexDec(st.get("header"), hb) && hb.size() == sizeof(ClHeader) && !st.get("session").empty()) {
+        memcpy(&s.H, hb.data(), sizeof(ClHeader));
+        uint8_t id[8]; clCkId(ck, id);
+        if (memcmp(id, s.H.ckId, 8) == 0 && skc::unwrapKey(ck, s.H.fkByCk, "SKCF", s.fk)) { session = st.get("session"); resumed = true; }
+    }
+    if (!resumed) {
+        memset(&s.H, 0, sizeof(s.H)); memcpy(s.H.magic, CL_MAGIC, 8); s.H.version = 1; s.H.headerSize = sizeof(ClHeader); s.H.segSize = CL_SEG;
+        s.H.plainSize = (uint64_t)fsz.QuadPart; s.H.segCount = s.H.plainSize ? (s.H.plainSize + CL_SEG - 1) / CL_SEG : 1;
+        pr(L"  checking %ls (SHA-256)...\n", gb(s.H.plainSize).c_str());
+        if (!clFileSha(s.h, s.H.plainSize, s.H.plainSha)) { if (clWaitGood()) return 63; epr(L"ERROR: cannot read %ls\n", path.c_str()); return 9; }
+        clCkId(ck, s.H.ckId);
+        if (!skc::randomBytes(s.fk, 32) || !skc::randomBytes(s.H.noncePrefix, 4) || !skc::wrapKey(ck, s.fk, "SKCF", s.H.fkByCk)) { epr(L"ERROR: crypto\n"); return 9; }
+        s.H.flags = clFillSlots(k, ck, s.H);
+        if (!(s.H.flags & (CF_PW | CF_MK))) { epr(L"ERROR: no cloud password and no restore password - a cloud copy could never be opened on another PC. Set one first ('snapkit cloud password').\n"); return 64; }
+        s.H.uploadedFt = nowFt(); s.H.snapCreated = S.createdFileTime; memcpy(s.H.snapId, S.snapId, 16); memcpy(s.H.parentId, S.parentId, 16); s.H.volumeSerial = S.volumeSerial;
+        wcsncpy(s.H.fileName, nameOf(path).c_str(), 127); wcsncpy(s.H.pc, clPcName().c_str(), 63); wcsncpy(s.H.letter, S.sourceLetter, 7); wcsncpy(s.H.label, S.description, 127);
+        skc::hmacSha256(s.fk, 32, &s.H, offsetof(ClHeader, mac), s.H.mac);
+    }
+    if (!s.g.setKey(s.fk)) { epr(L"ERROR: crypto (AES-GCM)\n"); return 9; }
+    s.total = clTotal(s.H);
+    std::wstring why;
+    auto newSession = [&]() -> int {
+        std::string lbl = toUtf8(S.description); if (lbl.size() > 60) lbl.resize(60);
+        std::string meta = "{\"name\":\"" + jsonEsc(toUtf8(nameOf(path))) + ".skc\",\"parents\":[\"" + c.get("folder") + "\"],"
+            "\"description\":\"SnapKit encrypted snapshot (AES-256) - Developed by Anis Ansari\",\"appProperties\":{\"snapkit\":\"1\","
+            "\"snapId\":\"" + hexOf(S.snapId, 16) + "\"," + (isIncremental(S) ? "\"parentId\":\"" + hexOf(S.parentId, 16) + "\"," : std::string()) +
+            "\"pc\":\"" + jsonEsc(toUtf8(clPcName())) + "\",\"drive\":\"" + jsonEsc(toUtf8(S.sourceLetter)) + "\",\"created\":\"" + std::to_string(S.createdFileTime) + "\","
+            "\"plain\":\"" + std::to_string(s.H.plainSize) + "\",\"label\":\"" + jsonEsc(lbl) + "\"}}";
+        std::wstring h = L"Content-Type: application/json; charset=UTF-8\r\nX-Upload-Content-Type: application/octet-stream\r\nX-Upload-Content-Length: " + std::to_wstring(s.total) + L"\r\n";
+        ClResp r; int code = clApi(c, L"POST", clEp(L"upload") + L"?uploadType=resumable&fields=id,name,size", h, meta.data(), (DWORD)meta.size(), r);
+        if (code != 200 || r.location.empty()) { why = clNetWhy(r); return r.authRc == 61 ? 61 : 62; }
+        session = toUtf8(r.location); off = 0;
+        st.v.clear(); st.v["path"] = toUtf8(path); st.v["size"] = std::to_string(fsz.QuadPart); st.v["mtime"] = std::to_string(mtime);
+        st.v["session"] = session; st.v["header"] = hexOf((uint8_t*)&s.H, sizeof(ClHeader));
+        CreateDirectoryW(clDir().c_str(), nullptr); clSaveKv(stp, st);
+        return 0;
+    };
+    // ask Google how many bytes it has: -1 = session gone, -2 = network, -3 = already complete (id set)
+    auto queryOffset = [&]() -> int64_t {
+        std::wstring h = L"Content-Range: bytes */" + std::to_wstring(s.total) + L"\r\n";
+        ClResp r; int code = clHttp(L"PUT", fromUtf8(session), h, nullptr, 0, r);
+        if (code == 308) { if (r.range.empty()) return 0; size_t d = r.range.find(L'-'); return d == std::wstring::npos ? 0 : (int64_t)_wtoi64(r.range.c_str() + d + 1) + 1; }
+        if (code == 200 || code == 201) { jsonStr(r.body, 0, "id", outId); return -3; }
+        if (code == 404 || code == 410) return -1;
+        why = clNetWhy(r); return -2;
+    };
+    if (resumed) {
+        int64_t q = queryOffset();
+        if (q == -3) { DeleteFileW(stp.c_str()); return 0; }
+        if (q == -2) { epr(L"ERROR: %ls\n", why.c_str()); return 62; }
+        if (q == -1) { pr(L"  The earlier upload session expired (Google keeps it one week) - starting again.\n"); resumed = false; }
+        else { off = (uint64_t)q; pr(L"  Continuing the interrupted upload at %ls of %ls.\n", gb(off).c_str(), gb(s.total).c_str()); }
+    }
+    if (!resumed) {
+        if (int rc = newSession()) { epr(L"ERROR: cannot start the upload: %ls\n", why.c_str()); return rc; }
+        // the header (with its random keys) is fixed now: the same container bytes are made again after an interruption
+    }
+    uint32_t chunk = (uint32_t)_wtoi(setting(L"cloudchunkkb", L"8192").c_str());
+    { wchar_t e[32] = {0}; if (GetEnvironmentVariableW(L"SK_CLOUD_CHUNK_KB", e, 32)) chunk = (uint32_t)_wtoi(e); }
+    if (chunk < 256) chunk = 256; chunk = chunk / 256 * 256 * 1024;
+    std::vector<uint8_t> buf(chunk);
+    int fails = 0, lastPct = -1; uint64_t chunksSent = 0; bool restarted = false;
+    while (off < s.total) {
+        if (int w = clWaitGood()) return w;
+        uint32_t n = (uint32_t)std::min<uint64_t>(chunk, s.total - off);
+        if (!clRead(s, off, buf.data(), n)) { epr(L"ERROR: cannot read %ls (changed while uploading?)\n", path.c_str()); return 9; }
+        std::wstring h = L"Content-Range: bytes " + std::to_wstring(off) + L"-" + std::to_wstring(off + n - 1) + L"/" + std::to_wstring(s.total) + L"\r\n";
+        ClResp r; int code = clHttp(L"PUT", fromUtf8(session), h, buf.data(), n, r);
+        if (code == 308) {
+            uint64_t got = 0; if (!r.range.empty()) { size_t d = r.range.find(L'-'); if (d != std::wstring::npos) got = (uint64_t)_wtoi64(r.range.c_str() + d + 1) + 1; }
+            if (got < off + n) pr(L"  Google kept %ls of this part - sending the rest again.\n", gb(got > off ? got - off : 0).c_str());
+            off = got; fails = 0; ++chunksSent;
+        } else if (code == 200 || code == 201) {
+            jsonStr(r.body, 0, "id", outId); std::string sz; uint64_t have = s.total;
+            if (jsonStr(r.body, 0, "size", sz)) have = _strtoui64(sz.c_str(), nullptr, 10);
+            if (have != s.total) { epr(L"ERROR: Google Drive stored %llu bytes, expected %llu.\n", (unsigned long long)have, (unsigned long long)s.total); return 62; }
+            off = s.total; ++chunksSent;
+        } else if ((code == 404 || code == 410) && !restarted) {
+            pr(L"  Upload session lost - starting again.\n"); restarted = true;
+            if (int rc = newSession()) { epr(L"ERROR: %ls\n", why.c_str()); return rc; }
+            continue;
+        } else {
+            if (code == 401 || code == 403) { std::wstring w; g_clAccess.clear(); if (clRefresh(c, w) == 61) { epr(L"ERROR: %ls\n", w.c_str()); return 61; } }
+            if (++fails > 6) { epr(L"ERROR: upload stopped: %ls. It continues from here next time.\n", clNetWhy(r).c_str()); return 62; }
+            DWORD wait = std::min<DWORD>(30000, 1000u << (fails - 1));
+            pr(L"  Network problem (%ls) - trying again in %lu s.\n", clNetWhy(r).c_str(), wait / 1000);
+            Sleep(wait);
+            int64_t q = queryOffset();
+            if (q == -3) { off = s.total; break; }
+            if (q >= 0) off = (uint64_t)q;
+            continue;
+        }
+        int pct = (int)(off * 100 / s.total);
+        if (pct != lastPct && !g_opt.quiet) { pr(L"  uploading %d%%  (%ls of %ls)\n", pct, gb(off).c_str(), gb(s.total).c_str()); lastPct = pct; }
+        if (g_clStopAfter && chunksSent >= g_clStopAfter && off < s.total) { pr(L"  [test] stopped after %llu part(s), as if the PC was switched off.\n", (unsigned long long)chunksSent); return 62; }
+    }
+    DeleteFileW(stp.c_str());
+    return outId.empty() ? 62 : 0;
+}
+
+// open a downloaded container: CK from this PC, else the cloud password, else the restore password (master key slot)
+static int clOpenHeader(const ClHeader& H, const ClCfg& k, uint8_t fk[32], std::wstring& why) {
+    if (memcmp(H.magic, CL_MAGIC, 8) != 0 || H.version != 1 || H.headerSize != sizeof(ClHeader) || H.segSize == 0 || H.segSize > (64u << 20) || H.segCount > (1ull << 40)) { why = L"not a SnapKit cloud copy"; return 65; }
+    uint8_t ck[32]; bool have = false;
+    std::vector<uint8_t> b;
+    if (skc::hexDec(k.get("ck"), b) && b.size() == 32) { uint8_t id[8]; clCkId(b.data(), id); if (memcmp(id, H.ckId, 8) == 0) { memcpy(ck, b.data(), 32); have = true; } }
+    if (!have && (H.flags & CF_MK)) {                // same PC after a new cloud key: the recovery key opens the master key
+        SkAuth a; uint8_t mk[32];
+        if (loadAuth(a) && memcmp(a.mkId, H.mkId, 8) == 0 && mkByRecovery(a, mk)) { have = skc::unwrapKey(mk, H.ckByMk, "SKCK-MK", ck); SecureZeroMemory(mk, 32); }
+    }
+    if (!have) {
+        std::wstring pw;
+        if (!envPassword(L"SK_CLOUD_PASSWORD", pw) && !getPassword(pw, L"Cloud password (or restore password) of this copy: ")) {
+            why = L"this copy was made on another PC - give its cloud password or restore password (SK_CLOUD_PASSWORD, --password)"; return 20; }
+        std::string u = toUtf8(pw); uint8_t kek[32];
+        if ((H.flags & CF_PW) && H.pwIters && skc::pbkdf2(u.data(), u.size(), H.pwSalt, 16, H.pwIters, kek, 32) && skc::unwrapKey(kek, H.ckByPw, "SKCK-PW", ck)) have = true;
+        if (!have && (H.flags & CF_MK) && H.mkIters && kekFor(pw, H.mkSalt, H.mkIters, kek)) {
+            uint8_t mk[32]; if (skc::unwrapKey(kek, H.mkByPw, "SKMK-PW", mk)) { have = skc::unwrapKey(mk, H.ckByMk, "SKCK-MK", ck); SecureZeroMemory(mk, 32); }
+        }
+        SecureZeroMemory(kek, 32); SecureZeroMemory(&u[0], u.size());
+        if (!have) { why = L"wrong password for this cloud copy"; return 20; }
+    }
+    bool ok = skc::unwrapKey(ck, H.fkByCk, "SKCF", fk); SecureZeroMemory(ck, 32);
+    if (!ok) { why = L"the key block of the copy is damaged"; return 65; }
+    uint8_t mac[32]; skc::hmacSha256(fk, 32, &H, offsetof(ClHeader, mac), mac);
+    if (!skc::ctEqual(mac, H.mac, 32)) { why = L"the header of the copy was changed (authentication failed)"; return 65; }
+    return 0;
+}
+// decrypt container file -> plain file (checked: every GCM tag + SHA-256 + exact size)
+static int clDecrypt(const std::wstring& in, const std::wstring& out, const ClCfg& k, ClHeader& H, std::wstring& why) {
+    HANDLE hi = CreateFileW(in.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (hi == INVALID_HANDLE_VALUE) { why = L"cannot open the download"; return 9; }
+    LARGE_INTEGER sz; GetFileSizeEx(hi, &sz);
+    int rc = 0; uint8_t fk[32];
+    if (!readAll(hi, &H, sizeof(H))) { CloseHandle(hi); why = L"download too short"; return 65; }
+    if ((rc = clOpenHeader(H, k, fk, why))) { CloseHandle(hi); return rc; }
+    if ((uint64_t)sz.QuadPart != clTotal(H)) { CloseHandle(hi); why = L"the copy has the wrong size (cut or extended)"; return 65; }
+    HANDLE ho = CreateFileW(out.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    if (ho == INVALID_HANDLE_VALUE) { CloseHandle(hi); why = L"cannot write " + out; return 9; }
+    skc::Gcm g; g.setKey(fk); SecureZeroMemory(fk, 32);
+    skc::Sha256 sh; std::vector<uint8_t> b((size_t)H.segSize + 16);
+    for (uint64_t i = 0; i < H.segCount && !rc; ++i) {
+        uint32_t n = (uint32_t)std::min<uint64_t>(H.segSize, H.plainSize - i * (uint64_t)H.segSize);
+        uint8_t nonce[12], aad[41]; clNonce(H, i, nonce); clAad(H, i, aad);
+        if (!readAll(hi, b.data(), n + 16)) { rc = 65; why = L"read error"; break; }
+        if (!g.decrypt(nonce, aad, 41, b.data(), n, b.data() + n)) { rc = 65; why = L"part " + std::to_wstring(i + 1) + L" of the copy was changed or damaged (AES-GCM check failed)"; break; }
+        sh.update(b.data(), n);
+        if (!writeAll(ho, b.data(), n)) { rc = 9; why = L"write error (disk full?)"; break; }
+    }
+    uint8_t d[32];
+    if (!rc) { sh.final(d); if (!skc::ctEqual(d, H.plainSha, 32)) { rc = 65; why = L"SHA-256 of the snapshot does not match"; } }
+    FlushFileBuffers(ho); CloseHandle(ho); CloseHandle(hi);
+    if (rc) DeleteFileW(out.c_str());
+    return rc;
+}
+static bool clLocalHas(const std::string& snapIdHex, std::wstring* path = nullptr) {
+    for (auto& d : allStores()) for (auto& e : listImages(d)) if (hexOf(e.h.snapId, 16) == snapIdHex) { if (path) *path = e.path; return true; }
+    return false;
+}
+static int clPick(const std::vector<ClFile>& files, const std::wstring& sel) {
+    std::string s = toUtf8(sel);
+    if (!s.empty() && s.size() <= 4 && std::all_of(s.begin(), s.end(), ::isdigit)) { int n = atoi(s.c_str()); return n >= 1 && n <= (int)files.size() ? n - 1 : -1; }
+    for (size_t i = 0; i < files.size(); ++i) if (files[i].id == s || (s.size() >= 8 && files[i].snapId.compare(0, s.size(), s) == 0)) return (int)i;
+    return -1;
+}
+static void clAudit(const std::wstring& what, int rc, const std::wstring& detail) {
+    auditWrite(L"cloud-" + what, rc == 0 ? L"ok" : L"fail(" + std::to_wstring(rc) + L")", detail);
+}
+// prune: keep the newest N copies per drive of THIS PC (+ every parent a kept incremental needs). 0 ok
+static int clPrune(const ClCfg& c, int keepN, bool dry, bool print) {
+    std::vector<ClFile> f; std::wstring why;
+    if (int rc = clList(c, f, why)) { epr(L"ERROR: %ls\n", why.c_str()); return rc; }
+    std::string me = toUtf8(clPcName());
+    std::map<std::string, std::vector<size_t>> by;
+    for (size_t i = 0; i < f.size(); ++i) if (_stricmp(f[i].pc.c_str(), me.c_str()) == 0) by[f[i].drive].push_back(i);
+    std::set<size_t> keepSet;
+    for (auto& kv : by) {
+        auto& v = kv.second; size_t from = v.size() > (size_t)keepN ? v.size() - keepN : 0;
+        for (size_t j = from; j < v.size(); ++j) {
+            size_t x = v[j];
+            for (int guard = 0; guard < 1000; ++guard) {
+                keepSet.insert(x);
+                if (f[x].parentId.empty()) break;
+                size_t p = f.size(); for (size_t q = 0; q < f.size(); ++q) if (f[q].snapId == f[x].parentId) p = q;
+                if (p == f.size()) break; x = p;
+            }
+        }
+    }
+    int removed = 0, failed = 0;
+    for (auto& kv : by) for (size_t x : kv.second) {
+        if (keepSet.count(x)) continue;
+        if (dry) { pr(L"  would delete: %ls  %ls  %ls\n", fromUtf8(f[x].drive).c_str(), clFt(f[x].created).c_str(), fromUtf8(f[x].name).c_str()); ++removed; continue; }
+        ClResp r; int code = clApi(c, L"DELETE", clEp(L"files") + L"/" + fromUtf8(f[x].id), L"", nullptr, 0, r);
+        if (code == 204 || code == 200 || code == 404) { ++removed; pr(L"  deleted from Google Drive: %ls\n", fromUtf8(f[x].name).c_str()); clAudit(L"delete", 0, L"prune " + fromUtf8(f[x].name)); }
+        else { ++failed; epr(L"  could not delete %ls: %ls\n", fromUtf8(f[x].name).c_str(), clNetWhy(r).c_str()); }
+    }
+    if (print || removed || failed) pr(L"Cloud copies: keep the newest %d per drive of this PC: %d %ls%ls.\n", keepN, removed, dry ? L"would be deleted" : L"deleted", failed ? L" (some failed)" : L"");
+    return failed ? 62 : 0;
+}
+// loopback (127.0.0.1) sign-in: Google sends the browser back to this PC with ?code=...
+static int clLoopback(const std::string& clientId, std::string& code, std::string& redirect, std::string& verifier, std::wstring& why) {
+    WSADATA wd; if (WSAStartup(MAKEWORD(2, 2), &wd)) { why = L"Winsock"; return 62; }
+    SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in a{}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = 0;
+    int alen = sizeof(a);
+    if (ls == INVALID_SOCKET || bind(ls, (sockaddr*)&a, sizeof(a)) || listen(ls, 4) || getsockname(ls, (sockaddr*)&a, &alen)) { why = L"cannot listen on 127.0.0.1"; if (ls != INVALID_SOCKET) closesocket(ls); return 62; }
+    redirect = "http://127.0.0.1:" + std::to_string(ntohs(a.sin_port));
+    uint8_t rnd[32], st[16], h[32]; skc::randomBytes(rnd, 32); skc::randomBytes(st, 16);
+    verifier = b64url(rnd, 32); skc::sha256(verifier.data(), verifier.size(), h);
+    std::string state = hexOf(st, 16);
+    std::wstring url = clEp(L"auth") + L"?client_id=" + fromUtf8(urlEncA(clientId)) + L"&redirect_uri=" + fromUtf8(urlEncA(redirect)) +
+        L"&response_type=code&scope=" + urlEnc(CL_SCOPE) + L"&access_type=offline&prompt=consent&state=" + fromUtf8(state) +
+        L"&code_challenge=" + fromUtf8(b64url(h, 32)) + L"&code_challenge_method=S256";
+    pr(L"Sign in to Google in the browser that opens now. If no browser opens, open this address:\nAUTH-URL: %ls\n", url.c_str());
+    wchar_t nb[8] = {0};
+    if (!GetEnvironmentVariableW(L"SK_CLOUD_NOBROWSER", nb, 8)) {     // shell32 loaded at run time: the engine also runs in WinPE
+        typedef HINSTANCE (WINAPI *ShellExec)(HWND, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, INT);
+        if (HMODULE sh = LoadLibraryW(L"shell32.dll")) { if (auto f = (ShellExec)GetProcAddress(sh, "ShellExecuteW")) f(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL); }
+    }
+    int timeout = 300; { wchar_t t[16] = {0}; if (GetEnvironmentVariableW(L"SK_CLOUD_TIMEOUT", t, 16)) timeout = _wtoi(t); }
+    DWORD t0 = GetTickCount(); int rc = 62; why = L"no answer from the browser within " + std::to_wstring(timeout) + L" s";
+    while ((GetTickCount() - t0) / 1000 < (DWORD)timeout) {
+        fd_set fs; FD_ZERO(&fs); FD_SET(ls, &fs); timeval tv{1, 0};
+        if (select(0, &fs, nullptr, nullptr, &tv) <= 0) continue;
+        SOCKET cs = accept(ls, nullptr, nullptr); if (cs == INVALID_SOCKET) continue;
+        DWORD rto = 5000; setsockopt(cs, SOL_SOCKET, SO_RCVTIMEO, (const char*)&rto, sizeof(rto));
+        std::string req; char b[2048]; int n;
+        while (req.find("\r\n\r\n") == std::string::npos && req.size() < 16384 && (n = recv(cs, b, sizeof(b), 0)) > 0) req.append(b, n);
+        std::string line = req.substr(0, req.find("\r\n")), path;
+        size_t s1 = line.find(' '), s2 = line.rfind(' ');
+        if (s1 != std::string::npos && s2 > s1) path = line.substr(s1 + 1, s2 - s1 - 1);
+        auto param = [&](const char* key) -> std::string {
+            size_t q = path.find('?'); if (q == std::string::npos) return "";
+            std::string qs = "&" + path.substr(q + 1), k2 = std::string("&") + key + "=";
+            size_t p = qs.find(k2); if (p == std::string::npos) return "";
+            size_t e = qs.find('&', p + 1); return urlDecA(qs.substr(p + k2.size(), e == std::string::npos ? std::string::npos : e - p - k2.size()));
+        };
+        std::string gotCode = param("code"), gotState = param("state"), err = param("error"), msg;
+        bool done = false;
+        if (!gotCode.empty() && gotState == state) { code = gotCode; rc = 0; done = true;
+            msg = "<h2>SnapKit is connected to your Google Drive.</h2><p>You can close this tab.</p><p dir=\"rtl\">&#1578;&#1605; &#1575;&#1604;&#1575;&#1578;&#1589;&#1575;&#1604;. &#1610;&#1605;&#1603;&#1606;&#1603; &#1573;&#1594;&#1604;&#1575;&#1602; &#1607;&#1584;&#1607; &#1575;&#1604;&#1589;&#1601;&#1581;&#1577;.</p>"; }
+        else if (!err.empty() && gotState == state) { rc = 61; why = L"Google sign-in was refused (" + fromUtf8(err) + L")"; done = true; msg = "<h2>SnapKit was not connected.</h2>"; }
+        else if (!gotCode.empty()) { msg = "<h2>Wrong sign-in answer (state) - ignored.</h2>"; }
+        std::string body = "<html><head><meta charset=\"utf-8\"><title>SnapKit</title></head><body style=\"font-family:sans-serif\">" + (msg.empty() ? std::string("SnapKit") : msg) +
+                           "<p style=\"color:#666\">SnapKit - Developed by Anis Ansari</p></body></html>";
+        std::string resp = std::string(msg.empty() ? "HTTP/1.1 404 Not Found" : "HTTP/1.1 200 OK") + "\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: " +
+                           std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+        send(cs, resp.data(), (int)resp.size(), 0); shutdown(cs, SD_SEND); closesocket(cs);
+        if (done) break;
+    }
+    closesocket(ls); WSACleanup();
+    return rc;
+}
+static int clDevice(const std::string& clientId, const std::string& secret, std::string& tokenJson, std::wstring& why) {
+    std::string form = "client_id=" + urlEncA(clientId) + "&scope=" + urlEncA(toUtf8(CL_SCOPE));
+    ClResp r; int code = clHttp(L"POST", clEp(L"device"), L"Content-Type: application/x-www-form-urlencoded\r\n", form.data(), (DWORD)form.size(), r);
+    std::string dc, uc, vu; long long interval = 5, expires = 1800;
+    if (code != 200 || !jsonStr(r.body, 0, "device_code", dc) || !jsonStr(r.body, 0, "user_code", uc)) { why = L"device sign-in could not start: " + clNetWhy(r) +
+        L" (the OAuth client must be of type 'TVs and Limited Input devices' for --device)"; return code == 0 ? 62 : 61; }
+    if (!jsonStr(r.body, 0, "verification_url", vu)) jsonStr(r.body, 0, "verification_uri", vu);
+    jsonNum(r.body, 0, "interval", interval); jsonNum(r.body, 0, "expires_in", expires);
+    if (interval < 1) interval = 1;
+    pr(L"On any phone or PC open  %ls  and enter the code:  %ls\nDEVICE-CODE: %ls\nWaiting for you to allow access...\n", fromUtf8(vu).c_str(), fromUtf8(uc).c_str(), fromUtf8(uc).c_str());
+    DWORD t0 = GetTickCount();
+    while ((GetTickCount() - t0) / 1000 < (DWORD)expires) {
+        Sleep((DWORD)interval * 1000);
+        std::string f2 = "client_id=" + urlEncA(clientId) + "&client_secret=" + urlEncA(secret) + "&device_code=" + urlEncA(dc) +
+                         "&grant_type=" + urlEncA("urn:ietf:params:oauth:grant-type:device_code");
+        ClResp t; int tc = clTokenPost(f2, t);
+        if (tc == 200) { tokenJson = t.body; return 0; }
+        std::string e; jsonStr(t.body, 0, "error", e);
+        if (e == "authorization_pending") continue;
+        if (e == "slow_down") { interval += 5; continue; }
+        why = e == "access_denied" ? L"access was not allowed on the Google page" : L"device sign-in failed: " + clNetWhy(t);
+        return tc == 0 ? 62 : 61;
+    }
+    why = L"the code expired before access was allowed"; return 61;
+}
+static std::wstring clMask(const std::string& id) { return fromUtf8(id.size() > 12 ? id.substr(0, 12) + "..." : id); }
+static int cmdCloud(const std::vector<std::wstring>& a, const std::wstring& storeOpt, int keepArg, bool yes) {
+    std::wstring sub = a.empty() ? L"status" : lower(a[0]);
+    { wchar_t e[32] = {0}; if (GetEnvironmentVariableW(L"SK_CLOUD_STOP_AFTER", e, 32)) g_clStopAfter = _wcstoui64(e, nullptr, 10); }
+    ClCfg c, k; bool connected = clLoadKv(clCfgPath(), c) && !c.get("refresh").empty();
+    clLoadKv(clKeyPath(), k);
+    std::wstring why;
+    if (sub == L"api") { saveSetting(L"cloudapi", a.size() >= 2 ? a[1] : L""); pr(L"Cloud API = %ls\n", clBase().empty() ? L"Google (default)" : clBase().c_str()); return 0; }
+    if (sub == L"keep") {
+        if (a.size() < 2 || _wtoi(a[1].c_str()) < 1) { pr(L"Cloud copies kept per drive: %ls\n", setting(L"cloudkeep", L"3").c_str()); return a.size() < 2 ? 0 : 1; }
+        saveSetting(L"cloudkeep", std::to_wstring(_wtoi(a[1].c_str()))); pr(L"Cloud copies kept per drive: %d\n", _wtoi(a[1].c_str())); return 0;
+    }
+    if (sub == L"auto") {
+        if (a.size() < 2 || (lower(a[1]) != L"on" && lower(a[1]) != L"off")) { epr(L"usage: snapkit cloud auto on|off\n"); return 1; }
+        if (lower(a[1]) == L"on" && !connected) { epr(L"ERROR: connect Google Drive first ('snapkit cloud connect').\n"); return 60; }
+        saveSetting(L"cloudauto", lower(a[1])); pr(L"Upload after the daily snapshot: %ls\n", lower(a[1]).c_str()); return 0;
+    }
+    if (sub == L"metered") {
+        if (a.size() < 2 || (lower(a[1]) != L"allow" && lower(a[1]) != L"pause")) { epr(L"usage: snapkit cloud metered allow|pause\n"); return 1; }
+        saveSetting(L"cloudmetered", lower(a[1])); pr(L"On a metered connection: %ls\n", lower(a[1]).c_str()); return 0;
+    }
+    if (sub == L"password") {
+        uint8_t ck[32]; if (!clLoadKey(k, ck, true)) { epr(L"ERROR: cannot make the cloud key.\n"); return 1; }
+        if (a.size() >= 2 && lower(a[1]) == L"clear") { k.v.erase("pw_salt"); k.v.erase("pw_iters"); k.v.erase("ck_by_pw"); clSaveKv(clKeyPath(), k); SecureZeroMemory(ck, 32);
+            pr(L"Cloud password removed (copies made before keep it).\n"); clAudit(L"password", 0, L"clear"); return 0; }
+        std::wstring pw;
+        if (!envPassword(L"SK_CLOUD_PASSWORD", pw)) {
+            std::wstring b2; if (!stdinIsConsole() || !readHidden(L"New cloud password: ", pw) || !readHidden(L"Repeat it: ", b2) || pw != b2) { epr(L"ERROR: give the cloud password in SK_CLOUD_PASSWORD (or type it twice).\n"); return 1; }
+        }
+        if (pw.size() < 8) { epr(L"ERROR: the cloud password needs at least 8 characters.\n"); return 1; }
+        uint8_t salt[16], kek[32], w[60]; std::string u = toUtf8(pw);
+        skc::randomBytes(salt, 16);
+        if (!skc::pbkdf2(u.data(), u.size(), salt, 16, PBKDF2_ITERS, kek, 32) || !skc::wrapKey(kek, ck, "SKCK-PW", w)) { epr(L"ERROR: crypto\n"); return 1; }
+        k.v["pw_salt"] = hexOf(salt, 16); k.v["pw_iters"] = std::to_string(PBKDF2_ITERS); k.v["ck_by_pw"] = hexOf(w, 60);
+        SecureZeroMemory(kek, 32); SecureZeroMemory(ck, 32); SecureZeroMemory(&u[0], u.size());
+        if (!clSaveKv(clKeyPath(), k)) { epr(L"ERROR: cannot save the cloud key.\n"); return 1; }
+        pr(L"Cloud password set. Keep it safe: on a new PC it opens the cloud copies (made from now on).\n"); clAudit(L"password", 0, L"set");
+        return 0;
+    }
+    if (sub == L"connect") {
+        std::wstring cid, sec;
+        if (!envPassword(L"SK_CLOUD_CLIENT_ID", cid)) cid = fromUtf8(c.get("client_id"));
+        if (!envPassword(L"SK_CLOUD_SECRET", sec)) sec = fromUtf8(c.get("client_secret"));
+        for (size_t i = 1; i + 1 < a.size(); ++i) { if (a[i] == L"--client-id") cid = a[i + 1]; if (a[i] == L"--client-secret") sec = a[i + 1]; }
+        bool device = std::find(a.begin(), a.end(), L"--device") != a.end();
+        if (cid.empty()) { epr(L"ERROR: give the OAuth client id of YOUR Google Cloud project (--client-id or SK_CLOUD_CLIENT_ID; see the README 'Google Drive copy').\n"); return 1; }
+        if (cid.find(L".apps.googleusercontent.com") == std::wstring::npos && clBase().empty()) { epr(L"ERROR: that does not look like a Google OAuth client id (it ends with .apps.googleusercontent.com).\n"); return 1; }
+        uint8_t ck[32]; if (!clLoadKey(k, ck, true)) { epr(L"ERROR: cannot make the cloud key.\n"); return 1; }
+        SecureZeroMemory(ck, 32);
+        { std::wstring pw; if (envPassword(L"SK_CLOUD_PASSWORD", pw) && k.get("ck_by_pw").empty()) { std::vector<std::wstring> pa = {L"password"}; if (int rc = cmdCloud(pa, storeOpt, keepArg, yes)) return rc; clLoadKv(clKeyPath(), k); } }
+        std::string tokenJson; int rc;
+        if (device) rc = clDevice(toUtf8(cid), toUtf8(sec), tokenJson, why);
+        else {
+            std::string code, redirect, verifier;
+            rc = clLoopback(toUtf8(cid), code, redirect, verifier, why);
+            if (!rc) {
+                std::string form = "code=" + urlEncA(code) + "&client_id=" + urlEncA(toUtf8(cid)) + "&client_secret=" + urlEncA(toUtf8(sec)) +
+                                   "&redirect_uri=" + urlEncA(redirect) + "&grant_type=authorization_code&code_verifier=" + urlEncA(verifier);
+                ClResp r; int tc = clTokenPost(form, r);
+                if (tc == 200) tokenJson = r.body; else { rc = tc ? 61 : 62; why = L"Google refused the sign-in code: " + clNetWhy(r); }
+            }
+        }
+        std::string refresh, access;
+        if (!rc) { jsonStr(tokenJson, 0, "refresh_token", refresh); jsonStr(tokenJson, 0, "access_token", access);
+                   if (refresh.empty()) { rc = 61; why = L"Google gave no refresh token - remove SnapKit at myaccount.google.com/permissions and connect again"; } }
+        if (rc) { epr(L"ERROR: %ls\n", why.c_str()); clAudit(L"connect", rc, why); return rc; }
+        c.v["client_id"] = toUtf8(cid); c.v["client_secret"] = toUtf8(sec); c.v["refresh"] = refresh; g_clAccess = access;
+        if (!clSaveKv(clCfgPath(), c)) { epr(L"ERROR: cannot save the Google sign-in.\n"); return 1; }
+        if ((rc = clEnsureFolder(c, why))) { epr(L"ERROR: connected, but %ls\n", why.c_str()); clAudit(L"connect", rc, why); return rc; }
+        pr(L"Connected to Google Drive (folder \"%ls\"; SnapKit can see only its own files there). Sign-in stored encrypted (Windows DPAPI).\n", CL_FOLDERW);
+        if (!clPasswordOk(k)) pr(L"NOTE: set a cloud password ('snapkit cloud password') or a restore password - otherwise a cloud copy can be opened only on this PC.\n");
+        clAudit(L"connect", 0, device ? L"device code" : L"browser (127.0.0.1)");
+        return 0;
+    }
+    if (sub == L"status") {
+        int nPending = 0; WIN32_FIND_DATAW fd; HANDLE fh = FindFirstFileW((clDir() + L"\\up_*.state").c_str(), &fd);
+        if (fh != INVALID_HANDLE_VALUE) { do ++nPending; while (FindNextFileW(fh, &fd)); FindClose(fh); }
+        bool pwSlot = !k.get("ck_by_pw").empty(), rp = clPasswordOk(k) && !pwSlot;
+        if (g_opt.tsv) { pr(L"%ls\t%ls\t%ls\t%ls\t%ls\t%d\n", connected ? L"connected" : L"not connected", setting(L"cloudkeep", L"3").c_str(), setting(L"cloudauto", L"off").c_str(),
+                            pwSlot ? L"cloudpw" : rp ? L"restorepw" : L"nopw", fromUtf8(c.get("client_id")).c_str(), nPending); return connected ? 0 : 1; }
+        pr(L"Google Drive copy: %ls\n", connected ? L"CONNECTED" : L"not connected");
+        if (!c.get("client_id").empty()) pr(L"OAuth client: %ls (your own Google Cloud project)\n", clMask(c.get("client_id")).c_str());
+        if (connected) pr(L"Folder: %ls (id %ls)\n", CL_FOLDERW, fromUtf8(c.get("folder")).c_str());
+        pr(L"Keep per drive: %ls   After daily snapshot: %ls   Metered connection: %ls\n", setting(L"cloudkeep", L"3").c_str(), setting(L"cloudauto", L"off").c_str(), setting(L"cloudmetered", L"pause").c_str());
+        pr(L"Opens on a new PC with: %ls\n", pwSlot ? L"the cloud password" : rp ? L"the restore password" : L"NOTHING YET - set a cloud password ('snapkit cloud password')");
+        if (nPending) pr(L"Interrupted uploads waiting to continue: %d\n", nPending);
+        if (!setting(L"cloudlast", L"").empty()) pr(L"Last upload: %ls\n", setting(L"cloudlast", L"").c_str());
+        return connected ? 0 : 1;
+    }
+    if (sub == L"disconnect") {
+        if (!c.get("refresh").empty()) {
+            std::string form = "token=" + urlEncA(c.get("refresh")); ClResp r;
+            int code = clHttp(L"POST", clEp(L"revoke"), L"Content-Type: application/x-www-form-urlencoded\r\n", form.data(), (DWORD)form.size(), r);
+            pr(code == 200 ? L"Google access revoked.\n" : L"Could not reach Google to revoke the access (%ls) - remove SnapKit at myaccount.google.com/permissions.\n", clNetWhy(r).c_str());
+        }
+        DeleteFileW(clCfgPath().c_str()); saveSetting(L"cloudauto", L"off");
+        WIN32_FIND_DATAW fd; HANDLE fh = FindFirstFileW((clDir() + L"\\up_*.state").c_str(), &fd);
+        if (fh != INVALID_HANDLE_VALUE) { do DeleteFileW((clDir() + L"\\" + fd.cFileName).c_str()); while (FindNextFileW(fh, &fd)); FindClose(fh); }
+        pr(L"Disconnected. The copies stay in your Google Drive (folder \"%ls\"); the cloud key stays on this PC so they still open here.\n", CL_FOLDERW);
+        clAudit(L"disconnect", 0, L"");
+        return 0;
+    }
+    // ---- the rest needs a connection
+    if (!connected) { epr(L"ERROR: not connected to Google Drive ('snapkit cloud connect').\n"); return 60; }
+    if (sub == L"list") {
+        std::vector<ClFile> f;
+        if (int rc = clList(c, f, why)) { epr(L"ERROR: %ls\n", why.c_str()); return rc; }
+        if (!g_opt.tsv) pr(L"SnapKit copies in Google Drive (folder \"%ls\"):\n  #  Created           PC              Drive Type  Size       Local Label\n", CL_FOLDERW);
+        for (size_t i = 0; i < f.size(); ++i) {
+            bool local = clLocalHas(f[i].snapId);
+            if (g_opt.tsv) pr(L"%zu\t%ls\t%ls\t%ls\t%ls\t%llu\t%ls\t%ls\t%ls\t%ls\n", i + 1, fromUtf8(f[i].id).c_str(), clFt(f[i].created).c_str(), fromUtf8(f[i].pc).c_str(),
+                              fromUtf8(f[i].drive).c_str(), (unsigned long long)f[i].size, f[i].parentId.empty() ? L"full" : L"inc", local ? L"local" : L"cloud-only",
+                              fromUtf8(f[i].snapId).c_str(), fromUtf8(f[i].label).c_str());
+            else pr(L"%3zu  %-17ls %-15ls %-5ls %-5ls %-10ls %-5ls %ls\n", i + 1, clFt(f[i].created).c_str(), fromUtf8(f[i].pc).c_str(), fromUtf8(f[i].drive).c_str(),
+                    f[i].parentId.empty() ? L"full" : L"inc", gb(f[i].size).c_str(), local ? L"yes" : L"no", fromUtf8(f[i].label).c_str());
+        }
+        if (!g_opt.tsv) pr(L"%zu copy(ies). Download one with 'snapkit cloud download <#>'.\n", f.size());
+        return 0;
+    }
+    if (sub == L"prune") {
+        bool dry = g_opt.dryRun; int n = keepArg > 0 ? keepArg : _wtoi(setting(L"cloudkeep", L"3").c_str()); if (n < 1) n = 3;
+        int rc = clPrune(c, n, dry, true); return rc;
+    }
+    if (sub == L"delete") {
+        if (a.size() < 2) { epr(L"usage: snapkit cloud delete <#|id>\n"); return 1; }
+        std::vector<ClFile> f; if (int rc = clList(c, f, why)) { epr(L"ERROR: %ls\n", why.c_str()); return rc; }
+        int i = clPick(f, a[1]); if (i < 0) { epr(L"ERROR: no cloud copy %ls (see 'snapkit cloud list').\n", a[1].c_str()); return 6; }
+        for (auto& x : f) if (x.parentId == f[i].snapId) { epr(L"ERROR: a newer incremental copy in the cloud is based on this one - delete that one first.\n"); return 25; }
+        ClResp r; int code = clApi(c, L"DELETE", clEp(L"files") + L"/" + fromUtf8(f[i].id), L"", nullptr, 0, r);
+        int rc = (code == 204 || code == 200) ? 0 : 62;
+        pr(rc ? L"Delete failed: %ls\n" : L"Deleted from Google Drive.%ls\n", rc ? clNetWhy(r).c_str() : L"");
+        clAudit(L"delete", rc, fromUtf8(f[i].name)); return rc;
+    }
+    if (sub == L"upload") {
+        if (a.size() < 2) { epr(L"usage: snapkit cloud upload <#|file|latest> [--max-wait s] [--background]\n"); return 1; }
+        uint8_t ck[32]; if (!clLoadKey(k, ck, true)) { epr(L"ERROR: cannot read the cloud key.\n"); return 1; }
+        if (!clPasswordOk(k)) { epr(L"ERROR: no cloud password and no restore password - a cloud copy could never be opened on another PC. Set one first ('snapkit cloud password').\n"); clAudit(L"upload", 64, a[1]); return 64; }
+        setBackgroundPriority();
+        HANDLE mx = CreateMutexW(adminSa(), TRUE, L"Global\\SnapKitCloudUpload");
+        if (mx && GetLastError() == ERROR_ALREADY_EXISTS) { pr(L"Another cloud upload is running - it will do this work.\n"); CloseHandle(mx); return 0; }
+        // which local snapshots: one, or "latest" = the newest snapshot of every drive
+        std::vector<ImgEntry> all = listImages(allStores());
+        if (!storeOpt.empty()) { auto v = listImages(readStores(storeOpt)); all.insert(all.end(), v.begin(), v.end()); }
+        std::vector<std::wstring> targets;
+        if (lower(a[1]) == L"latest" || lower(a[1]) == L"new") {
+            std::map<uint64_t, ImgEntry> newest;
+            auto wanted = [&](const SkHeader& h) { if (g_opt.forDrive.empty()) return true;
+                for (auto& d : splitDrives(g_opt.forDrive)) if (_wcsnicmp(d.c_str(), h.sourceLetter, 1) == 0) return true; return false; };
+            for (auto& e : all) if (e.h.complete && wanted(e.h) && (!newest.count(e.h.volumeSerial) || newest[e.h.volumeSerial].h.createdFileTime < e.h.createdFileTime)) newest[e.h.volumeSerial] = e;
+            for (auto& kv : newest) targets.push_back(kv.second.path);
+            if (targets.empty()) { pr(L"No snapshots to upload.\n"); if (mx) CloseHandle(mx); return 0; }
+        } else targets.push_back(pickImage(readStores(storeOpt), a[1]));
+        int rc = clEnsureFolder(c, why);
+        std::vector<ClFile> cloud;
+        if (!rc) rc = clList(c, cloud, why);
+        if (rc) { epr(L"ERROR: %ls\n", why.c_str()); clAudit(L"upload", rc, why); if (mx) CloseHandle(mx); return rc; }
+        std::set<std::string> inCloud; for (auto& f : cloud) inCloud.insert(f.snapId);
+        int worst = 0, done = 0, skipped = 0;
+        for (auto& t : targets) {
+            SkHeader H; if (!imageHeader(t, H)) { epr(L"ERROR: %ls is not a snapshot.\n", t.c_str()); worst = 9; continue; }
+            // chain: the parents an incremental needs go first (when not in the cloud yet)
+            std::vector<std::pair<std::wstring, SkHeader>> chain = {{t, H}};
+            for (int guard = 0; guard < 1000 && isIncremental(chain.back().second); ++guard) {
+                std::string pid = hexOf(chain.back().second.parentId, 16); bool found = false;
+                if (inCloud.count(pid)) break;
+                for (auto& e : all) if (hexOf(e.h.snapId, 16) == pid) { chain.push_back({e.path, e.h}); found = true; break; }
+                if (!found) { epr(L"ERROR: the parent snapshot of %ls is missing - cannot upload a usable copy.\n", nameOf(t).c_str()); worst = 66; chain.clear(); break; }
+            }
+            for (size_t i = chain.size(); i-- > 0;) {
+                auto& p = chain[i]; std::string sid = hexOf(p.second.snapId, 16);
+                if (inCloud.count(sid)) { pr(L"Already in Google Drive: %ls\n", nameOf(p.first).c_str()); ++skipped; continue; }
+                pr(L"Uploading %ls  (%ls %ls%ls) encrypted to Google Drive...\n", nameOf(p.first).c_str(), p.second.sourceLetter, fmtTime(p.second.createdFileTime).c_str(),
+                   i + 1 < chain.size() || isIncremental(p.second) ? (i ? L", parent of the next" : L", incremental") : L"");
+                std::string id; int r1 = clUploadOne(c, k, ck, p.first, p.second, id);
+                clAudit(L"upload", r1, nameOf(p.first) + (id.empty() ? L"" : L" -> " + fromUtf8(id)));
+                if (r1) {
+                    worst = r1;
+                    if (r1 == 62 || r1 == 63) pr(r1 == 63 ? L"Upload paused (battery / metered). It continues from here next time.\n" : L"Upload interrupted. It continues from here next time ('snapkit cloud upload %ls').\n", a[1].c_str());
+                    if (r1 == 61) notifyUser(L"Google Drive copy failed: the Google sign-in expired or was removed - connect again in SnapKit.", false);
+                    break;
+                }
+                inCloud.insert(sid); ++done;
+                pr(L"Uploaded: %ls (Google Drive id %ls)\n", nameOf(p.first).c_str(), fromUtf8(id).c_str());
+                saveSetting(L"cloudlast", fmtTime(nowFt()) + L"  " + nameOf(p.first));
+            }
+            if (worst == 61 || worst == 62 || worst == 63) break;
+        }
+        SecureZeroMemory(ck, 32);
+        if (!worst && done) { int n = keepArg > 0 ? keepArg : _wtoi(setting(L"cloudkeep", L"3").c_str()); if (n < 1) n = 3; clPrune(c, n, false, false); }
+        pr(L"Cloud upload: %d uploaded, %d already there%ls.\n", done, skipped, worst ? L", NOT complete" : L"");
+        if (mx) { ReleaseMutex(mx); CloseHandle(mx); }
+        return worst;
+    }
+    if (sub == L"download") {
+        if (a.size() < 2) { epr(L"usage: snapkit cloud download <#|id> [--store <X:|folder>]\n"); return 1; }
+        std::vector<ClFile> f; if (int rc = clList(c, f, why)) { epr(L"ERROR: %ls\n", why.c_str()); return rc; }
+        int i = clPick(f, a[1]); if (i < 0) { epr(L"ERROR: no cloud copy %ls (see 'snapkit cloud list').\n", a[1].c_str()); return 6; }
+        std::vector<size_t> chain = {(size_t)i};
+        for (int guard = 0; guard < 1000 && !f[chain.back()].parentId.empty(); ++guard) {
+            std::string pid = f[chain.back()].parentId; if (clLocalHas(pid)) break;
+            size_t p = f.size(); for (size_t q = 0; q < f.size(); ++q) if (f[q].snapId == pid) p = q;
+            if (p == f.size()) { epr(L"ERROR: the parent of this incremental copy is neither in the cloud nor on this PC.\n"); return 66; }
+            chain.push_back(p);
+        }
+        std::wstring finalPath; int rc = 0;
+        for (size_t j = chain.size(); j-- > 0 && !rc;) {
+            const ClFile& x = f[chain[j]];
+            std::wstring have;
+            if (clLocalHas(x.snapId, &have)) { pr(L"Already in the local store: %ls\n", have.c_str()); if (j == 0) finalPath = have; continue; }
+            std::wstring dir = resolveStoreDir(storeOpt, fromUtf8(x.drive));
+            std::wstring part = dir + L"\\" + fromUtf8(x.id) + L".skc.part";
+            HANDLE h = CreateFileW(part.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, 0, nullptr);
+            if (h == INVALID_HANDLE_VALUE) { epr(L"ERROR: cannot write in %ls\n", dir.c_str()); rc = 9; break; }
+            LARGE_INTEGER psz; GetFileSizeEx(h, &psz); uint64_t got = (uint64_t)psz.QuadPart;
+            if (got > x.size) { SetFilePointer(h, 0, nullptr, FILE_BEGIN); SetEndOfFile(h); got = 0; }
+            if (got) pr(L"  Continuing the interrupted download at %ls.\n", gb(got).c_str());
+            pr(L"Downloading %ls (%ls)...\n", fromUtf8(x.name).c_str(), gb(x.size).c_str());
+            int fails = 0;
+            while (got < x.size) {
+                LARGE_INTEGER e; e.QuadPart = (LONGLONG)got; SetFilePointerEx(h, e, nullptr, FILE_BEGIN); SetEndOfFile(h);
+                ClResp r; uint64_t sunk = 0;
+                int code = clApi(c, L"GET", clEp(L"files") + L"/" + fromUtf8(x.id) + L"?alt=media", L"Range: bytes=" + std::to_wstring(got) + L"-\r\n", nullptr, 0, r, h, &sunk);
+                if (code == 200 && got) { got = 0; continue; }   // server ignored Range: start again from 0
+                if (code == 200 || code == 206) { got += sunk; if (sunk == 0 && ++fails > 6) { rc = 62; break; } continue; }
+                if (++fails > 6) { epr(L"ERROR: download stopped: %ls. It continues from here next time.\n", clNetWhy(r).c_str()); rc = 62; break; }
+                got += sunk; Sleep(std::min<DWORD>(30000, 1000u << (fails - 1)));
+            }
+            CloseHandle(h);
+            if (rc) break;
+            ClHeader CH; std::wstring tmp = dir + L"\\" + fromUtf8(x.id) + L".cloudtmp";
+            rc = clDecrypt(part, tmp, k, CH, why);
+            if (rc) { epr(L"ERROR: %ls\n", why.c_str()); if (rc == 65) DeleteFileW(part.c_str()); break; }
+            std::wstring name = CH.fileName; if (name.empty() || name.find(L'\\') != std::wstring::npos || name.find(L'/') != std::wstring::npos) name = fromUtf8(x.id) + L".ski";
+            std::wstring dst = dir + L"\\" + name;
+            if (fileExists(dst)) { dst = dir + L"\\" + name.substr(0, name.rfind(L'.')) + L"-cloud.ski"; }
+            if (!MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) { epr(L"ERROR: cannot place %ls\n", dst.c_str()); DeleteFileW(tmp.c_str()); rc = 9; break; }
+            DeleteFileW(part.c_str());
+            pr(L"  decrypted and checked (AES-256-GCM + SHA-256): %ls\n", dst.c_str());
+            clAudit(L"download", 0, fromUtf8(x.name) + L" -> " + dst);
+            if (j == 0) finalPath = dst;
+        }
+        if (rc) { clAudit(L"download", rc, a[1] + L" " + why); return rc; }
+        pr(L"Verifying %ls\n", finalPath.c_str());
+        bool ok = processImage(finalPath, INVALID_HANDLE_VALUE, nullptr);
+        if (!ok) { epr(L"FAILED: the downloaded snapshot does not verify.\n"); return g_lastErr ? g_lastErr : 8; }
+        pr(L"OK - the snapshot is back in the local store. Restore it like any other ('snapkit list', then 'snapkit restore <#>').\n");
+        return 0;
+    }
+    epr(L"usage: snapkit cloud connect [--client-id ID] [--client-secret S] [--device] | status | password [clear] | upload <#|file|latest> [--max-wait s]\n"
+        L"       | list [--tsv] | download <#|id> [--store X:] | prune [--keep N] [--dry-run] | delete <#|id> | keep N | auto on|off | metered allow|pause | disconnect\n");
+    return 1;
+}
+// after a scheduled (daily) snapshot: start the upload in its own low-priority process when "cloud auto" is on
+static void cloudAfterSnapshot(const std::vector<std::wstring>& drives) {
+    if (lower(setting(L"cloudauto", L"off")) != L"on" || !fileExists(clCfgPath())) return;
+    wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring fd; for (auto& d : drives) { if (!fd.empty()) fd += L","; fd += d; }
+    std::wstring line = L"\"" + std::wstring(exe) + L"\" cloud upload latest --quiet" + (fd.empty() ? L"" : L" --for \"" + fd + L"\"");
+    STARTUPINFOW si{}; si.cb = sizeof(si); PROCESS_INFORMATION pi{};
+    if (CreateProcessW(nullptr, &line[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW | DETACHED_PROCESS | IDLE_PRIORITY_CLASS, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(pi.hProcess); CloseHandle(pi.hThread); pr(L"Google Drive copy: upload started in the background.\n");
+    }
+}
+#else
+static int cmdCloud(const std::vector<std::wstring>&, const std::wstring&, int, bool) { return 1; }
+static void cloudAfterSnapshot(const std::vector<std::wstring>&) {}
+#endif
 // built-in crypto self test (CI): SHA-256, PBKDF2 (CNG vs own), AES-GCM (NIST vectors + tamper), ECDSA, base32
 static int cmdSelftest() {
     int fails = 0;
@@ -6693,6 +7609,8 @@ L"                  (restored Windows on DIFFERENT hardware: disk drivers on at 
 L"  snapkit datashift <#|E:|folder> [--user old=new ...] [--to X:] [--no-appdata] [--replace-appdata] [--report f] [--dryrun] [--yes]\n"
 L"                  | --list-apps [--tsv] | --winget [--dryrun] [--yes]   (user files + app data to a new Windows; programs do not move)\n"
 L"  snapkit report <file.pdf> [--lang en|ar]   (one-page health report: disks, snapshots, restores, audit, protection)\n"
+L"  snapkit cloud connect [--client-id ID] [--device] | status | password | upload <#|latest> [--max-wait s] | list | download <#> [--store X:]\n"
+L"                  | prune [--keep N] [--dry-run] | delete <#> | keep N | auto on|off | metered allow|pause | disconnect   (encrypted copy to YOUR Google Drive)\n"
 L"  snapkit telegram set --chat <id> [--pin P] (token: SK_TG_TOKEN) | test | on | off | status | clear   (alerts + /status /snapshot)\n"
 L"  snapkit shield on|off|status|threshold N|pause on|off|drives ..|protect-store|resume [pid]   (ransomware shield)\n"
 L"  snapkit watch on|off|status|gap <min>|drives <C: D:|auto>|store <store|default>   (pre-install / Windows Update snapshot)\n"
@@ -6778,6 +7696,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--drivers" && i + 1 < argc) g_opt.drivers = argv[++i];
         else if (a == L"--clear-mounts") g_opt.clearMounts = true;
         else if (a == L"--undo") g_opt.undo = true;
+        else if (a == L"--max-wait" && i + 1 < argc) g_opt.maxWait = _wtoi(argv[++i]);
         else if (a == L"--yes") yes = true;
         else if (a == L"--default") isDefault = true;
         else if (a == L"--usb") usb = true;
@@ -6802,6 +7721,7 @@ static int dispatch(const std::wstring& cmd, std::vector<std::wstring>& poss, co
         int worst = 0, fails = 0;
         for (auto& v : poss) { int rc = cmdCreate(v, store, keep, desc); if (rc) { ++fails; worst = rc; } }
         if (poss.size() > 1) pr(L"\n%zu drive(s): %zu ok, %d failed.\n", poss.size(), poss.size() - fails, fails);
+        if (SKF_CLOUD && worst == 0 && (g_opt.scheduled || lower(g_opt.tag) == L"scheduled")) cloudAfterSnapshot(poss);
         return worst;
     }
     if (cmd == L"list")    return cmdList(store);
@@ -6849,6 +7769,7 @@ static int dispatch(const std::wstring& cmd, std::vector<std::wstring>& poss, co
     if (SKF_SHIELD && cmd == L"shield") return cmdShield(poss);
     if (SKF_TELEGRAM && cmd == L"telegram") return cmdTelegram(poss);
     if (SKF_REPORT && cmd == L"report") return cmdReport(poss);
+    if (SKF_CLOUD && cmd == L"cloud") return cmdCloud(poss, store, keep, yes);
     if (SKF_CLONE && cmd == L"clone") { if (poss.size() < 2) { usage(); return 1; } return cmdClone(_wtoi(pos.c_str()), _wtoi(arg(1).c_str()), yes); }
     if (SKF_DATASHIFT && cmd == L"datashift") { if (pos.empty()) { usage(); return 1; } return cmdDatashift(pos, store, yes); }
     if (SKF_HWFIX && cmd == L"hwfix") { if (pos.empty()) { usage(); return 1; } return cmdHwfix(pos, yes); }

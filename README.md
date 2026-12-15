@@ -1,6 +1,44 @@
 # SnapKit 0.5b
 Developed by Anis Ansari - anis.ansari1991@gmail.com
 
+## New in 0.6: encrypted copy to your OWN Google Drive (optional)
+
+SnapKit can keep an encrypted copy (AES-256-GCM, Windows CNG) of your snapshots in your own Google Drive. Nothing is paid and
+no SnapKit server is used: you make a free Google OAuth client yourself, once.
+
+**Make the free Google OAuth client (about 5 minutes):**
+1. Open https://console.cloud.google.com/ with your Google account, create a project (any name, e.g. "SnapKit Backup").
+2. APIs & Services -> Library -> search "Google Drive API" -> Enable.
+3. Google Auth Platform (OAuth consent screen) -> Get started: app name "SnapKit", your email, audience **External**, finish.
+4. Data access -> Add scope `https://www.googleapis.com/auth/drive.file` (SnapKit sees ONLY the files it made itself).
+5. Audience -> **Publish app** (status "In production"). Important: in "Testing" status Google expires the sign-in after
+   7 days. `drive.file` is a non-sensitive scope, so no Google review is needed; Google may still show "unverified app"
+   on the consent page - choose Advanced -> continue (it is your own app).
+6. Clients -> Create client -> type **Desktop app** -> copy the client id (`...apps.googleusercontent.com`) and the secret.
+   (For `--device` sign-in on a PC without a browser, make a client of type **TVs and Limited Input devices** instead.)
+
+**Use it:**
+```
+snapkit cloud connect --client-id <id> --client-secret <secret>   (browser opens; or add --device for a code)
+snapkit cloud password            (cloud password, 8+ characters: opens the copies on a NEW PC - keep it safe)
+snapkit cloud upload latest       (newest snapshot of every drive; or a snapshot number from 'snapkit list')
+snapkit cloud list | download <#> [--store X:] | prune [--keep N] | delete <#> | status | disconnect
+snapkit cloud keep 3              (copies kept per drive)      snapkit cloud auto on   (upload after the daily snapshot)
+snapkit cloud metered allow|pause (default: pause on mobile data / metered Wi-Fi)
+```
+GUI: Protection -> "Google Drive copy..." (English / Arabic).
+
+- Uploads run at low priority, pause on battery power and on a metered connection, and continue after an interruption
+  (power cut, no internet) from the byte Google already has. Incremental snapshots take their parents along.
+- Download puts the snapshot back into the local store (decrypted, checked with AES-GCM + SHA-256, then verified);
+  restore it like any other snapshot.
+- On a new PC: connect the same Google account, then `cloud download` asks for the cloud password (or the restore
+  password, if one was set when the copy was made).
+- Visible in Google Drive (not encrypted): file name, PC name, drive letter, date, snapshot label. The data is encrypted.
+- The Google sign-in (refresh token), client id/secret and the cloud key are stored encrypted with Windows DPAPI.
+- Windows 7: WinHTTP needs update **KB3140245** (+ Microsoft's "Easy fix" registry setting) for TLS 1.2, otherwise
+  Google refuses the connection (same as Telegram alerts).
+
 ## New in 0.5b (space, speed and stores)
 Built one feature at a time; each one has its own CI tests (`tests/t05b_<feature>.ps1`) and was green before the next.
 - **zstd compression** (`--level fast|balanced|max` = zstd 1 / 7 / 12, `snapkit config level`). zstd 1.5.7 is the only

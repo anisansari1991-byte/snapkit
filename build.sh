@@ -20,7 +20,7 @@ for t in x86_64:64 i686:32; do
   (cd src && $a-w64-mingw32-windres snapkit.rc -O coff -o ../sk_res$b.o && $a-w64-mingw32-windres gui.rc -O coff -o ../gui_res$b.o)
   # engine (CLI): VSS + volume bitmap + zstd (LZNT1 read-only) + AES-GCM/ECDSA/PBKDF2 (CNG) + NTFS reader
   $a-w64-mingw32-g++ $CXXFLAGS $KEYDEF -DXXH_NAMESPACE=ZSTD_ src/snapkit.cpp src/sk_crypto.cpp src/sk_ntfs.cpp src/sk_smart.cpp src/sk_pdf.cpp sk_res$b.o libzstd$b.a -o "$OUT/snapkit$b.exe" \
-     -lole32 -loleaut32 -luuid -lbcrypt -lcrypt32 -lmpr -lwtsapi32 -lwinhttp
+     -lole32 -loleaut32 -luuid -lbcrypt -lcrypt32 -lmpr -lwtsapi32 -lwinhttp -lws2_32
   # GUI (Win32): SnapKit.exe = 64-bit, SnapKit-x86.exe = 32-bit (not "SnapKit32": Windows names ignore case and snapkit32.exe is the engine)
   g=SnapKit; [ "$b" = 32 ] && g=SnapKit-x86
   $a-w64-mingw32-g++ $CXXFLAGS -mwindows src/gui.cpp gui_res$b.o -o "$OUT/$g.exe" -lcomctl32 -lshell32 -lole32 -luuid
