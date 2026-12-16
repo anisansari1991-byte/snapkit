@@ -120,7 +120,7 @@ param([string]$mode, [string]$out, [string]$paths)
 $p = $paths -split '\|'
 $r = [ordered]@{ user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
                  admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) }
-function T($name, [scriptblock]$b) { try { & $b; $r[$name] = 'ALLOWED' } catch { $r[$name] = 'DENIED ' + $_.Exception.GetType().Name } }
+function T($name, [scriptblock]$b) { try { & $b; $r[$name] = 'ALLOWED' } catch { $e = $_.Exception; while ($e.InnerException) { $e = $e.InnerException }; $r[$name] = 'DENIED ' + $e.GetType().Name + ': ' + $e.Message } }
 if ($mode -eq 'probe') {
   $pd = $p[0]; $st = $p[1]; $ski = $p[2]
   T 'pd_list' { Get-ChildItem -LiteralPath $pd -Force -ErrorAction Stop | Out-Null }
@@ -134,7 +134,7 @@ if ($mode -eq 'probe') {
   T 'store_read_ski' { $f = [IO.File]::OpenRead($ski); $f.Close() }
   T 'store_create' { [IO.File]::WriteAllText("$st\x-user.txt", 'x') }
   T 'store_delete_ski' { [IO.File]::Delete($ski) }
-  T 'own_temp_ok' { [IO.File]::WriteAllText("$env:TEMP\sksec1-ok.txt", 'x') }
+  T 'own_temp_ok' { [IO.File]::WriteAllText((Join-Path (Split-Path $out) "ok-$PID.txt"), 'x') }   # sanity: it CAN write where it is allowed (C:\Users\Public\sksec1)
 }
 if ($mode -eq 'squat') {
   $pd = $p[0]; $tgt = $p[1]
@@ -179,7 +179,7 @@ function RunAsStd($mode, $paths) {
     $j.PSObject.Properties | ForEach-Object { Log "    [$u $mode] $($_.Name) = $($_.Value)" }
     return $j
 }
-function Denied($v) { return ([string]$v) -like 'DENIED*' }
+function Denied($v) { return ([string]$v) -match '^DENIED (UnauthorizedAccessException|SecurityException)' }   # access denied, not some other error
 $ski = (Get-ChildItem $store -Filter '*.ski' -File | Select-Object -First 1).FullName
 if (-not (Test-Path "$pd\settings.ini")) { Run $sk @('config','level','balanced') | Out-Null }
 $j = RunAsStd 'probe' "$pd|$store|$ski"
