@@ -109,9 +109,10 @@ Remove-Item -LiteralPath $planted -Force
 if ($setBak) { [IO.File]::WriteAllBytes("$pd\settings.ini", $setBak) } else { Remove-Item "$pd\settings.ini" -Force -ErrorAction SilentlyContinue }
 
 # ---- D. a real standard (non-admin) Windows user
-$u = 'sksec1std'; $pw = 'Sk!' + [guid]::NewGuid().ToString('N').Substring(0, 14) + 'a9'
+$u = 'sksec1std'; $pw = 'Sk!' + [guid]::NewGuid().ToString('N').Substring(0, 8) + 'a9'   # 13 chars: net user asks Y/N for passwords over 14 and fails without a console
 net user $u /delete 2>&1 | Out-Null
-net user $u $pw /add 2>&1 | Out-Null; $uc = $LASTEXITCODE        # (password kept out of the log)
+$nu = net user $u $pw /add 2>&1; $uc = $LASTEXITCODE        # (password kept out of the log)
+Log "    net user $u /add -> exit $uc $(($nu | Out-String).Trim())"
 $isAdm = ((net localgroup Administrators 2>&1) -join ' ') -match "\b$u\b"
 Result 'sec1: standard test user created (not an administrator)' ($uc -eq 0 -and -not $isAdm)
 @'
