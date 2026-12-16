@@ -32,6 +32,7 @@
 #include <cwctype>
 #include "setup_res.h"
 #include "sk_crypto.h"
+#include "sk_build.h"   // sec fix 4 (H4): the banner says "TEST BUILD" in a TEST build; release builds show nothing extra
 
 using std::wstring;
 
@@ -622,7 +623,8 @@ static void injectPcKey(const wstring& work, const wstring& wim, const wstring& 
 // Partition, boot entry, settings, licence and snapshots are not touched. Each old file is first renamed to <name>.old
 // (Windows allows renaming a running program), the new one put in place; on any failure every file is put back.
 // Exit codes: 0 updated, 11 SnapKit not installed in that folder, 12 a file could not be replaced (everything rolled back).
-static const wchar_t* SETUP_VER = L"0.7";
+static const wchar_t* SETUP_VER = L"0.7";                       // registry DisplayVersion / version.txt: always plain
+static const wchar_t* SETUP_VER_SHOW = L"0.7" SK_BUILD_TAG_W;   // sec fix 4: what the banner shows
 static int doUpdate(wstring dir) {
     bool isDefault = dir.empty();
     if (isDefault) {
@@ -716,10 +718,10 @@ int wmain(int argc, wchar_t** argv) {
         if (!g_logf) { fwprintf(stdout, L"Cannot write the log file %ls\n", logPath.c_str()); return 10; }
     }
     wprintf(L"==============================================\n"
-            L"   SnapKit Setup 0.7  -  snapshot & restore\n"
+            L"   SnapKit Setup %ls  -  snapshot & restore\n"
             L"   Developed by Anis Ansari\n"
             L"   Contact: anis.ansari1991@gmail.com\n"
-            L"==============================================\n\n");
+            L"==============================================\n\n", SETUP_VER_SHOW);
     if (help) {
         wprintf(L"Usage:\n"
                 L"  SnapKitSetup.exe                         interactive setup (asks questions)\n"

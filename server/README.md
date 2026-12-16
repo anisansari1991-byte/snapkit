@@ -77,8 +77,11 @@ Open `https://snapkit-activation.<subdomain>.workers.dev/v1/health` - it must sh
 
 ```
 SK_LICENSE_PUBKEY=<master public> SK_ONLINE_PUBKEY=<server public> SK_UPDATE_PUBKEY=<update public> \
-SK_ONLINE_URL=https://snapkit-activation.<subdomain>.workers.dev  SK_RESET_PUBKEY=<reset public> ./build.sh
+SK_ONLINE_URL=https://snapkit-activation.<subdomain>.workers.dev  SK_RESET_PUBKEY=<reset public> ./build.sh release
 ```
+Or put the five `NAME=value` lines in a file OUTSIDE the repo and run `SK_RELEASE_KEYS_FILE=/path/to/file ./build.sh release`.
+A release build stops (nothing compiled) if any of the four public keys is missing, is a TEST key, is used twice or is not
+128 hex characters (sec fix 4 / audit H4). A plain `./build.sh` is a TEST build and says "TEST BUILD" - never ship it.
 (For a test PC the address can also be set later with `snapkit online server <url>`.)
 
 ## Publishing an update

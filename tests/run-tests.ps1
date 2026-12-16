@@ -15,7 +15,7 @@ $T05B_AFTER_SETUP = @('setup')
 $T05B_END = @('uninstall')
 # 0.6 features, same one-by-one rule (tests/t06_<name>.ps1, run at the very end)
 $T06 = @('deploy','clone','hwfix','datashift','cloud','console','bootgui')
-$TSEC = @('sec1_acl','sec2_setup','sec3_boot','vss_abort')   # security fixes after the 2026-12-15 audit: tests/t<name>.ps1, tsec1_acl.ps1 = sec fix 1: C1 + C2 permissions, tsec2_setup.ps1 = sec fix 2: H1 setup work folder, tsec3_boot.ps1 = sec fix 3: H3 boot screen gate, tvss_abort.ps1 = vss fix: a failed VSS snapshot set is always aborted
+$TSEC = @('sec1_acl','sec2_setup','sec3_boot','sec4_keys','vss_abort')   # security fixes after the 2026-12-15 audit: tests/t<name>.ps1, tsec1_acl.ps1 = sec fix 1: C1 + C2 permissions, tsec2_setup.ps1 = sec fix 2: H1 setup work folder, tsec3_boot.ps1 = sec fix 3: H3 boot screen gate, tsec4_keys.ps1 = sec fix 4: H4 release key check (TEST marker; release build with dummy keys from out-release), tvss_abort.ps1 = vss fix: a failed VSS snapshot set is always aborted
 $T07 = @('license','online')   # 0.7 features: tests/t07_<name>.ps1, run last - F1 licence + trial, F2 online activation + update
 $T06_NEED_SETUP = @('deploy')   # 0.6 tests that reuse the restore image built by section 7 (the others build their own disks)
 # CI test selection (saves Actions minutes; tests/ci-select.sh sets these from the commit message / changed files):

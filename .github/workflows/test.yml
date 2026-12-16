@@ -58,6 +58,12 @@ jobs:
           exit 1
       - name: Build engine, GUI, skreset, setup (x86 + x64)
         run: ./build.sh
+      - name: Release key build checks (sec fix 4, Linux only)
+        # runs only when sec4_keys is selected (or the whole suite): a release build without real keys fails, a release
+        # build with DUMMY non-test public keys succeeds into out-release/ (handed to the Windows job), TEST build shows TEST
+        if: steps.select.outputs.full == '1' || contains(format(',{0},', steps.select.outputs.only), ',sec4_keys,')
+        timeout-minutes: 20
+        run: bash tests/build/release-key-check.sh
       - name: PDF writer unit test (Linux, poppler pdftotext)
         timeout-minutes: 10
         run: sudo apt-get install -y poppler-utils fonts-dejavu-core && sh tests/unit/pdf_test.sh
@@ -66,6 +72,13 @@ jobs:
         with:
           name: snapkit-ci-build
           path: out/*.exe
+          retention-days: 1
+      - name: Hand the dummy-key RELEASE binaries to the test job (sec fix 4, throw-away, 1 day)
+        if: steps.select.outputs.full == '1' || contains(format(',{0},', steps.select.outputs.only), ',sec4_keys,')
+        uses: actions/upload-artifact@v4
+        with:
+          name: snapkit-ci-release-dummy
+          path: out-release/*.exe
           retention-days: 1
   test:
     needs: build
@@ -80,6 +93,11 @@ jobs:
         with:
           name: snapkit-ci-build
           path: out
+      - uses: actions/download-artifact@v4
+        if: needs.build.outputs.full == '1' || contains(format(',{0},', needs.build.outputs.only), ',sec4_keys,')
+        with:
+          name: snapkit-ci-release-dummy
+          path: out-release
       - name: Run SnapKit tests
         shell: pwsh
         run: ./tests/run-tests.ps1

@@ -6,3 +6,5 @@ out/
 keys-private/
 libzstd*.a
 zstd_obj*/
+src/setup_build.rc
+out-release/

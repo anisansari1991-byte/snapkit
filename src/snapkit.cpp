@@ -97,6 +97,9 @@ static const wchar_t* STORE_LABEL = L"SNAPSTORE";
 static const wchar_t* STORE_DIR   = L"snapkit";
 static const wchar_t* STORE_MARK  = L"snapkit.store";   // marker file: any volume with <root>\snapkit\snapkit.store is a store
 static const wchar_t* SK_VER      = L"0.7";
+// sec fix 4 (H4): the version as SHOWN (about, --version, usage, licenses, license status): "0.7 TEST BUILD" in a TEST build
+// (TEST keys, test switches on - never ship), plain "0.7" in a release build. SK_VER itself stays plain (update + LAN compare it).
+static const wchar_t* SK_VER_SHOW = L"0.7" SK_BUILD_TAG_W;
 static const wchar_t* SK_CREDIT   = L"Developed by Anis Ansari  -  anis.ansari1991@gmail.com";
 static const wchar_t* ZSTD_NOTE   = L"Compression: zstd 1.5.7 (BSD licence) - Copyright (c) Meta Platforms, Inc. and affiliates. See 'snapkit licenses'.";
 
@@ -4413,7 +4416,7 @@ static int cmdPrune(const std::wstring& storeOpt) {
     return rc;
 }
 static int cmdLicenses() {
-    pr(L"SnapKit %ls\n%ls\n\nSnapKit is written from scratch by Anis Ansari, except:\n\n%ls\n\n", SK_VER, SK_CREDIT, ZSTD_NOTE);
+    pr(L"SnapKit %ls\n%ls\n\nSnapKit is written from scratch by Anis Ansari, except:\n\n%ls\n\n", SK_VER_SHOW, SK_CREDIT, ZSTD_NOTE);
     pr(L"%ls\n", fromUtf8(ZSTD_LICENSE_TEXT).c_str());
     return 0;
 }
@@ -9714,7 +9717,7 @@ static int cmdLicense(const std::vector<std::wstring>& a) {
            s.haveKey ? licDayText(s.ki.key.expiry).c_str() : L"", licRequestCode().c_str(), m.boardSrc.c_str(), s.haveKey && s.ki.diskChanged ? 1 : 0, ost.c_str(), oconf.c_str());
         return 0;
     }
-    pr(L"SnapKit %ls - %ls\n", SK_VER, SK_CREDIT);
+    pr(L"SnapKit %ls - %ls\n", SK_VER_SHOW, SK_CREDIT);
     switch (s.state) {
     case LS_LICENSED: pr(L"Status: ACTIVATED - %hs edition, serial %u, distributor %u, valid until %ls.\n", skl::editionName(s.ki.key.edition), s.ki.key.serial, s.ki.pack.dist, licDayText(s.ki.key.expiry).c_str()); break;
     case LS_TRIAL:
@@ -10342,7 +10345,7 @@ L"  snapkit boot-unlock request | apply <code> | gate   (technician unlock of th
 L"  snapkit store-encrypt on|off       snapkit stores | volumes | disks | info <#> | restore-at-boot | selftest | licenses | about\n\n"
 L"Without --store, snapshots are listed from every store on the PC (hidden SNAPSTORE, marked drives, NAS stores).\n"
 L"A restore password (if set) is needed for restore and delete: --password, SK_PASSWORD, or typed.\n"
-L"Run as Administrator. Restore of the Windows drive is done from the boot menu or the Rescue USB.\n", SK_VER, SK_CREDIT);
+L"Run as Administrator. Restore of the Windows drive is done from the boot menu or the Rescue USB.\n", SK_VER_SHOW, SK_CREDIT);
 }
 
 static std::vector<std::wstring> splitDrives(const std::wstring& a) {   // "C: D:" or "C:,D:"
@@ -10519,7 +10522,11 @@ static int dispatch(const std::wstring& cmd, std::vector<std::wstring>& poss, co
     if (SKF_HWFIX && cmd == L"hwfix") { if (pos.empty()) { usage(); return 1; } return cmdHwfix(pos, yes); }
     if (SKF_RESTDEL && cmd == L"restore-deleted") return cmdRestoreDeleted(store, poss, yes);
     if (SKF_HEALTH && (cmd == L"health" || cmd == L"check")) return cmdHealth();
-    if (cmd == L"about" || cmd == L"--version") { pr(L"SnapKit %ls\n%ls\n%ls\n", SK_VER, SK_CREDIT, ZSTD_NOTE); return 0; }
+    if (cmd == L"about" || cmd == L"--version") { pr(L"SnapKit %ls\n%ls\n%ls\n", SK_VER_SHOW, SK_CREDIT, ZSTD_NOTE);
+#if SK_BUILD_IS_TEST
+        pr(L"TEST BUILD: uses the TEST keys from tests/keys and honours test-only switches - never ship this build.\n");   // sec fix 4
+#endif
+        return 0; }
     usage();
     return 1;
 }

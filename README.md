@@ -162,7 +162,7 @@ Built one feature at a time; each one has its own CI tests (`tests/t05b_<feature
   checksum, base32). Anis signs it with the vendor-only tool `tools/skreset` (private key never in git), the customer runs
   `snapkit reset-apply <code> [--new <pw>]`. Codes are single-use and bound to that request.
   **Choice: ECDSA P-256 via Windows CNG** (present on Windows 7, no own big-number code to get wrong) instead of Ed25519.
-  The public key is the build-time constant `SK_RESET_PUBKEY_HEX` (`src/sk_pubkey.h`, or `SK_RESET_PUBKEY=... ./build.sh`).
+  The public key is the build-time constant `SK_RESET_PUBKEY_HEX` (`src/sk_pubkey.h`; release: `SK_RESET_PUBKEY=... ./build.sh release`).
   The repository only contains a TEST key pair (`tests/keys`) for CI.
 - **AES-256-GCM encrypted snapshots** (`create --encrypt`, `store-init X: --encrypt`, `store-encrypt on|off`): random data
   key per snapshot -> wrapped by a master key -> wrapped by the restore-password key AND by a per-PC recovery key
@@ -175,6 +175,12 @@ Built one feature at a time; each one has its own CI tests (`tests/t05b_<feature
   rotation or `delete` (and are read-only on disk).
 - `create --novss`: snapshot a data drive by locking it instead of VSS (WinPE, 32-bit engine on 64-bit Windows).
 - CI compiles everything from source (`build.sh`, mingw-w64, x86 + x64) and tests those throw-away builds.
+- **Release vs TEST builds (sec fix 4, audit H4)**: `./build.sh` is a TEST build (TEST keys from `tests/keys`, test-only
+  switches on, "TEST BUILD" in about / --version / GUI title + About / boot screen / setup banner). `./build.sh release`
+  needs all four REAL public keys (`SK_RESET_PUBKEY`, `SK_LICENSE_PUBKEY`, `SK_ONLINE_PUBKEY`, `SK_UPDATE_PUBKEY`; optional
+  `SK_ONLINE_URL=https://...`) from the environment or a keys file outside the repo (`SK_RELEASE_KEYS_FILE`), and stops
+  before compiling if one is missing, is a TEST key, is reused or is malformed. The compiler (`src/sk_build.h`) refuses the
+  same cases, and every release exe is scanned for TEST keys afterwards. Only public keys ever go to the build.
   Files in `bin/` are the old signed 0.4 release and are not used by the tests.
 
 ## Earlier notes (0.2 - 0.4)

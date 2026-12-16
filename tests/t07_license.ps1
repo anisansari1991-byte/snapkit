@@ -74,7 +74,7 @@ foreach ($e in $shipped) {
     foreach ($m in 'SKLIC-P256-PRIVATE', 'SKRESET-P256-PRIVATE') { if ($txt.Contains($m)) { $leaks += "$(Split-Path $e -Leaf) has $m" } }
 }
 Result 'licence: no private key / key-making secret in any shipped exe (engine, GUI, boot screen, setup)' ($secret.Count -eq 2 -and $leaks.Count -eq 0) ($leaks -join '; ')
-$mpub = (Get-Content (Join-Path $root 'src\sk_lic_pub.h') | Select-String 'define SK_LIC_MASTER_PUBKEY_HEX "([0-9a-f]{128})"').Matches[0].Groups[1].Value
+$mpub = (Get-Content (Join-Path $root 'src\sk_build.h') | Select-String 'define SK_TEST_LIC_PUBKEY_HEX +"([0-9a-f]{128})"').Matches[0].Groups[1].Value
 Result 'licence: engine carries only the master PUBLIC key' ($mpub -and [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($sk)).Contains($mpub))
 
 # ---- 2. credit packs + keys (vendor tool)

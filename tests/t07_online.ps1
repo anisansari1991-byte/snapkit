@@ -56,10 +56,10 @@ foreach ($e in 'snapkit32.exe', 'snapkit64.exe', 'SnapKit.exe', 'SnapKit-x86.exe
     foreach ($d in $secret) { $raw = [byte[]]::new(32); for ($i = 0; $i -lt 32; $i++) { $raw[$i] = [Convert]::ToByte($d.Substring(2 * $i, 2), 16) }
         if ($txt.IndexOf($d, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or $txt.Contains([Text.Encoding]::GetEncoding(28591).GetString($raw))) { $leaks += "$e contains a private key" } }
 }
-$hdr = Get-Content (Join-Path $root 'src\sk_lic_pub.h') -Raw
-$mpub = [regex]::Match($hdr, 'define SK_LIC_MASTER_PUBKEY_HEX "([0-9a-f]{128})"').Groups[1].Value
-$opub = [regex]::Match($hdr, 'define SK_ONLINE_PUBKEY_HEX "([0-9a-f]{128})"').Groups[1].Value
-$upub = [regex]::Match($hdr, 'define SK_UPDATE_PUBKEY_HEX "([0-9a-f]{128})"').Groups[1].Value
+$hdr = Get-Content (Join-Path $root 'src\sk_build.h') -Raw   # sec fix 4: the TEST public keys live in sk_build.h (test builds only)
+$mpub = [regex]::Match($hdr, 'define SK_TEST_LIC_PUBKEY_HEX +"([0-9a-f]{128})"').Groups[1].Value
+$opub = [regex]::Match($hdr, 'define SK_TEST_ONLINE_PUBKEY_HEX +"([0-9a-f]{128})"').Groups[1].Value
+$upub = [regex]::Match($hdr, 'define SK_TEST_UPDATE_PUBKEY_HEX +"([0-9a-f]{128})"').Groups[1].Value
 $engTxt = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($sk))
 Result 'online: no server / update PRIVATE key in any shipped exe; engine carries both PUBLIC keys' ($secret.Count -eq 2 -and $leaks.Count -eq 0 -and $opub -and $upub -and $engTxt.Contains($opub) -and $engTxt.Contains($upub)) ($leaks -join '; ')
 

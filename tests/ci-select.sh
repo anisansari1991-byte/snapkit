@@ -5,6 +5,8 @@
 #   [test:a,b] tag                              -> those tests (t05b_a / t05c_a / t06_a ... names)
 #   "0.5b|0.5c|0.6 feature N[ fix|test fix]: "  -> that feature's test file
 #   "sec fix N: " (security fixes)              -> tests/tsecN_*.ps1
+#                                                  sec fix 4 (H4 release key check) -> tsec4_keys: also the Linux build-script
+#                                                  check tests/build/release-key-check.sh + dummy-key release build (workflow)
 #   "vss fix" (VSS snapshot-set fixes)          -> tests/tvss_*.ps1 + t06_clone (+ build + smoke)
 #   changed tests/t05b_X.ps1 / t05c_X / t06_X / tsecN_X -> that test
 #   nothing matched                             -> build + Windows smoke check only

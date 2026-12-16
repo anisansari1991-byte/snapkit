@@ -1,15 +1,20 @@
 // SnapKit licensing build constants. Developed by Anis Ansari (anis.ansari1991@gmail.com).
 //
-// MASTER public key (ECDSA P-256, X|Y hex). Release builds pass the REAL one:  SK_LICENSE_PUBKEY=<128 hex> ./build.sh
-// The default below is the TEST master key whose private half is tests/keys/test-license-master-private.txt (CI only).
-// A TEST build also honours the test-only switches (fake clock, fake motherboard/disk, test bypass); a release build ignores them.
+// MASTER public key (ECDSA P-256, X|Y hex).
+// sec fix 4 (H4): TEST builds (-DSK_CI_TEST_KEYS, ./build.sh) use the TEST master key whose private half is
+// tests/keys/test-license-master-private.txt and honour the test-only switches (fake clock, fake motherboard/disk, test
+// bypass). RELEASE builds (-DSK_RELEASE, ./build.sh release) MUST pass the real key (SK_LICENSE_PUBKEY=<128 hex>);
+// without it, or with a TEST key, the build stops here. Release builds ignore every test-only switch.
 #pragma once
+#include "sk_build.h"
 #ifndef SK_LIC_MASTER_PUBKEY_HEX
-#define SK_LIC_MASTER_PUBKEY_HEX "1e495c36b5880ef14b6b8808c0de0bcbf2321f91c6e907c56609fba31be651b1364b7246d9406260d170b24da2497b2ce1942c36807ac24c08ffbbfb7937f464"
-#define SK_LIC_MASTER_IS_TEST 1
-#else
-#define SK_LIC_MASTER_IS_TEST 0
+#  if SK_BUILD_IS_TEST
+#    define SK_LIC_MASTER_PUBKEY_HEX SK_TEST_LIC_PUBKEY_HEX
+#  else
+#    error "SnapKit release: the real licence master public key is missing (SK_LICENSE_PUBKEY=<128 hex> ./build.sh release)"
+#  endif
 #endif
+#define SK_LIC_MASTER_IS_TEST SK_BUILD_IS_TEST
 
 // ---- trial (decided by Anis 2026-12-15 14:22): 15 full days, no snapshot cap, then EVERYTHING stops until a key is activated.
 // Change here (or -DSK_TRIAL_DAYS=.. / -DSK_TRIAL_MAX_SNAPS=..) - nothing else needs to change.
@@ -26,15 +31,28 @@
 // ---- 0.7 F2: online activation + auto update (Anis 2026-12-15)
 // SERVER key: signs the activation server's answers (its private half is a Cloudflare secret, SERVER_PRIVKEY).
 // UPDATE key: signs update manifests OFFLINE on Anis's PC (sklicense manifest); the server only stores them.
-// Release builds pass the REAL public keys and the server address:
-//   SK_ONLINE_PUBKEY=<128 hex> SK_UPDATE_PUBKEY=<128 hex> SK_ONLINE_URL=https://snapkit-activation.<account>.workers.dev ./build.sh
-// Defaults below = TEST keys (tests/keys/test-online-server-private.txt, test-update-private.txt) and no server address
-// (then SnapKit uses offline activation only, unless the setting onlineapi=<url> is set - the tests use a local mock).
+// sec fix 4 (H4): RELEASE builds MUST pass both REAL public keys (the server address stays optional):
+//   SK_ONLINE_PUBKEY=<128 hex> SK_UPDATE_PUBKEY=<128 hex> [SK_ONLINE_URL=https://snapkit-activation.<account>.workers.dev] ./build.sh release
+// TEST builds default to the TEST keys (tests/keys/test-online-server-private.txt, test-update-private.txt) and no server
+// address (then SnapKit uses offline activation only, unless the setting onlineapi=<url> is set - the tests use a local mock).
 #ifndef SK_ONLINE_PUBKEY_HEX
-#define SK_ONLINE_PUBKEY_HEX "c9bab2adb98e9b60ba2dc7cc797e79025162d4587ce7c21f37f8d5610e3fdfce90313a50a477dac1ce50cd71e9cfa8a232421839dca5d619ac5faf039dcd155c"
+#  if SK_BUILD_IS_TEST
+#    define SK_ONLINE_PUBKEY_HEX SK_TEST_ONLINE_PUBKEY_HEX
+#  else
+#    error "SnapKit release: the real online activation server public key is missing (SK_ONLINE_PUBKEY=<128 hex> ./build.sh release)"
+#  endif
 #endif
 #ifndef SK_UPDATE_PUBKEY_HEX
-#define SK_UPDATE_PUBKEY_HEX "0a3459afed6751296e48a759b8328b3a7d81600583530ff205cc1dc3510e368e32bf7a293087a59f024ecc6e986fd503578fc52ad59f00f0ee9acd47ef98ccde"
+#  if SK_BUILD_IS_TEST
+#    define SK_UPDATE_PUBKEY_HEX SK_TEST_UPDATE_PUBKEY_HEX
+#  else
+#    error "SnapKit release: the real update manifest public key is missing (SK_UPDATE_PUBKEY=<128 hex> ./build.sh release)"
+#  endif
+#endif
+#if !SK_BUILD_IS_TEST
+SK_RELEASE_KEY_CHECK(SK_LIC_MASTER_PUBKEY_HEX, "licence master");
+SK_RELEASE_KEY_CHECK(SK_ONLINE_PUBKEY_HEX, "online activation server");
+SK_RELEASE_KEY_CHECK(SK_UPDATE_PUBKEY_HEX, "update manifest");
 #endif
 #ifndef SK_ONLINE_URL_STR
 #define SK_ONLINE_URL_STR ""

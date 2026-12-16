@@ -27,3 +27,27 @@ by `tests/t07_online.ps1`); `test-update-private.txt` signs test update manifest
 halves are the defaults `SK_ONLINE_PUBKEY_HEX` / `SK_UPDATE_PUBKEY_HEX` in `src/sk_lic_pub.h`. The Cloudflare server
 refuses these test public keys (`configured: false`). The REAL server and update keys are made by Anis with
 `sklicense genkey` on his own PC (server/README.md) and never enter git or the workspace.
+
+# Release builds never use these keys (sec fix 4, audit H4, 2026-12-16)
+
+`./build.sh` (= `./build.sh test`) compiles with `-DSK_CI_TEST_KEYS`: the TEST public keys above (kept in `src/sk_build.h`),
+the test-only switches, and a visible "TEST BUILD" marker. `./build.sh release` compiles with `-DSK_RELEASE` and stops
+before compiling unless all four REAL public keys are supplied, none is a TEST key, all four are different and each is
+128 hex characters. The headers refuse the same cases (`#error` / `static_assert`), a source file built with neither or
+both defines does not compile, and `tools/sk_keyscan.py` fails the release build (and deletes its exes) if a TEST key or
+the TEST marker is found in any release exe.
+
+How Anis supplies the real PUBLIC keys at release time (the key pairs are not generated yet):
+1. On his own offline PC: `skreset genkey reset.key`, `sklicense genkey master.key`, `sklicense genkey server.key`,
+   `sklicense genkey update.key` (private files stay on that PC / offline backup - never in git, the workspace or Drive).
+2. Print each PUBLIC half (`skreset pub reset.key`, `sklicense pub <file>`) into a file OUTSIDE the repo, e.g.
+   `~/snapkit-release-keys.env`:
+   ```
+   SK_RESET_PUBKEY=<128 hex>
+   SK_LICENSE_PUBKEY=<128 hex>
+   SK_ONLINE_PUBKEY=<128 hex>
+   SK_UPDATE_PUBKEY=<128 hex>
+   SK_ONLINE_URL=https://snapkit-activation.<account>.workers.dev   (optional)
+   ```
+3. `SK_RELEASE_KEYS_FILE=~/snapkit-release-keys.env ./build.sh release` (or the same names as environment variables).
+   The build refuses a keys file inside the repo or one that contains a private key.

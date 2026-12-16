@@ -24,6 +24,7 @@
 #include <vector>
 #include <functional>
 #include <algorithm>
+#include "sk_build.h"   // sec fix 4 (H4): TEST builds show "TEST BUILD" in the title and About; release builds show nothing extra
 
 static const wchar_t* APP_CLASS = L"SnapKitMain";
 static const wchar_t* DLG_CLASS = L"SnapKitDialog";
@@ -682,6 +683,9 @@ static std::wstring licStatusText(const LicInfo& li) {
 }
 static std::wstring titleText() {
     std::wstring t = T(S_TITLE);
+#if SK_BUILD_IS_TEST
+    t += L"  -" SK_BUILD_TAG_W;   // sec fix 4: "SnapKit 0.7 - ... -  TEST BUILD"
+#endif
     if (g_lic.state == L"trial") t += L"  -  " + F(S_LIC_T_TRIAL, g_lic.daysLeft);
     else if (g_lic.state == L"licensed") t += std::wstring(L"  -  ") + T(S_LIC_T_ACT);
     else if (g_lic.state == L"duplicate" || g_lic.state == L"blocked" || g_lic.state == L"changed") t += std::wstring(L"  -  ") + T(S_LIC_T_STOP);
@@ -1821,7 +1825,13 @@ static void actConsole() {
     };
     runModal(g_main, ui.d, st);
 }
-static void actAbout() { msg(g_main, T(S_ABOUT_TEXT), MB_ICONINFORMATION); }
+static void actAbout() {
+    std::wstring t = T(S_ABOUT_TEXT);
+#if SK_BUILD_IS_TEST
+    t += L"\n\nTEST BUILD - test keys, never ship";   // sec fix 4 (H4)
+#endif
+    msg(g_main, t.c_str(), MB_ICONINFORMATION);
+}
 
 // browse files inside a snapshot + extract
 static void actBrowse() {

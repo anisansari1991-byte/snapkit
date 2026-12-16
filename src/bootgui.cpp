@@ -38,8 +38,9 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include "sk_build.h"   // sec fix 4 (H4): "0.7 TEST BUILD" in a TEST build, plain "0.7" in a release build
 
-static const wchar_t* SK_BOOT_VER = L"0.7";
+static const wchar_t* SK_BOOT_VER = L"0.7" SK_BUILD_TAG_W;
 static const wchar_t* CREDIT_EN = L"Developed by Anis Ansari  \u00b7  anis.ansari1991@gmail.com";
 static const wchar_t* CREDIT_AR = L"تطوير أنيس أنصاري  \u00b7  Developed by Anis Ansari  \u00b7  anis.ansari1991@gmail.com";
 
