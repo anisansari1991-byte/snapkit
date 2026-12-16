@@ -7,7 +7,7 @@
 #    trust-cert.cmd + SnapKit.cer files are deleted;
 #  - uninstall.cmd removes it as well;
 #  - only OUR certificate goes: a decoy with the SAME name but another key (in Root + TrustedPublisher), our certificate in
-#    the Disallowed store, and every other certificate stay exactly where they were;
+#    LocalMachine\My (not a trust store), and every other certificate stay exactly where they were (Disallowed: logged only);
 #  - "snapkit cert-clean --dryrun" only lists.
 # Update signature checks (signed manifest, SHA-256) are covered by t07_online, selected together with this file.
 Log "---- sec fix 7: H5 code-signing certificate no longer trusted"
@@ -21,7 +21,7 @@ $bases = [ordered]@{
     'CurrentUser'  = 'HKCU:\Software\Microsoft\SystemCertificates'
     'OtherUser'    = "Registry::HKEY_USERS\$fakeSid\Software\Microsoft\SystemCertificates" }
 $trustStores = 'Root', 'TrustedPublisher'
-$allStores = 'Root', 'AuthRoot', 'TrustedPublisher', 'CA', 'TrustedPeople', 'Disallowed'
+$allStores = 'Root', 'AuthRoot', 'TrustedPublisher', 'CA', 'TrustedPeople', 'Disallowed', 'My'
 Result 'sec7: cert/SnapKit.cer is the certificate the engine knows (SHA-1)' ((Get-FileHash $cer -Algorithm SHA1).Hash -eq $thumb)
 
 # ---- static: nothing shipped adds a certificate any more
@@ -42,7 +42,7 @@ function Where7($t) {
     if (Test-Path "Cert:\LocalMachine\TrustedPublisher\$t") { $w += 'api:LocalMachine\TrustedPublisher' }
     return $w
 }
-function TrustedAnywhere($t) { @(Where7 $t | Where-Object { $_ -notmatch 'Disallowed' }) }
+function TrustedAnywhere($t) { @(Where7 $t | Where-Object { $_ -notmatch 'Disallowed|\\My$' }) }
 $native = @{ 'LocalMachine' = 'HKLM\SOFTWARE\Microsoft\SystemCertificates'; 'CurrentUser' = 'HKCU\Software\Microsoft\SystemCertificates'
              'OtherUser' = "HKU\$fakeSid\Software\Microsoft\SystemCertificates" }
 function PutBlob($b, $s, $t, [byte[]]$blob) {
@@ -74,10 +74,20 @@ $decoy = $dc.Thumbprint.ToUpper()
 foreach ($s in $trustStores) { Run 'certutil.exe' @('-f', '-addstore', $s, "$d7\decoy.cer") | Out-Null }
 $dblob = (Get-ItemProperty -LiteralPath "$($bases['LocalMachine'])\Root\Certificates\$decoy" -ErrorAction SilentlyContinue).Blob
 if ($dblob) { foreach ($b in 'CurrentUser', 'OtherUser') { foreach ($s in $trustStores) { PutBlob $b $s $decoy $dblob } } }
-Run 'certutil.exe' @('-f', '-addstore', 'Disallowed', $cer) | Out-Null           # our certificate marked UNTRUSTED: must stay
+# our certificate in the Personal (My) store - not a trust store, cert-clean must leave it. (Run 49770398952: an entry in
+# Disallowed vanished during setup although cert-clean never opens Disallowed - Windows manages that store itself, so it
+# is only logged here, not tested.)
+Run 'certutil.exe' @('-f', '-addstore', 'My', $cer) | Out-Null
+Run 'certutil.exe' @('-f', '-addstore', 'Disallowed', $cer) | Out-Null
 $decoyAt = @(Where7 $decoy)
-Result 'sec7: decoy with the same name (other key) in Root + TrustedPublisher of all three profiles; ours in Disallowed' ($decoyAt.Count -ge 6 -and (Test-Path -LiteralPath "$($bases['LocalMachine'])\Disallowed\Certificates\$thumb")) ($decoyAt -join ',')
-function DecoysIntact { (@(Where7 $decoy) -join ',') -eq ($decoyAt -join ',') -and (Test-Path -LiteralPath "$($bases['LocalMachine'])\Disallowed\Certificates\$thumb") }
+$myKey = "$($bases['LocalMachine'])\My\Certificates\$thumb"
+Result 'sec7: decoy with the same name (other key) in Root + TrustedPublisher of all three profiles; ours in LocalMachine\My' ($decoyAt.Count -ge 6 -and (Test-Path -LiteralPath $myKey)) ($decoyAt -join ',')
+function DecoysIntact {
+    $now = @(Where7 $decoy) -join ','; $my = Test-Path -LiteralPath $myKey
+    $dis = Test-Path -LiteralPath "$($bases['LocalMachine'])\Disallowed\Certificates\$thumb"
+    Log "    decoy now: $now | ours in LocalMachine\My: $my | ours in Disallowed (info only): $dis"
+    return ($now -eq ($decoyAt -join ',')) -and $my
+}
 
 # ---- A. fresh silent install
 foreach ($f in 'store', 'sys', 'usb', 'deploy', 'sec2', 'sec7') { DiskPart @("select vdisk file=`"$vdir\$f.vhdx`"", "detach vdisk") | Out-Null }
@@ -120,7 +130,7 @@ $w = @(TrustedAnywhere $thumb)
 Result 'sec7: SnapKitSetup /update succeeds' ($u.code -eq 0 -and $u.out -match 'SnapKit is updated') "exit=$($u.code)"
 Result 'sec7: upgrade removes the old certificate everywhere (LocalMachine, CurrentUser, other user)' ($w.Count -eq 0 -and ([regex]::Matches($u.out, 'removed from')).Count -eq 6) ($w -join ',')
 Result 'sec7: upgrade deletes the old trust-cert.cmd and SnapKit.cer' (-not (Test-Path "$ip\trust-cert.cmd") -and -not (Test-Path "$ip\SnapKit.cer") -and $u.out -match 'removed trust-cert\.cmd')
-Result 'sec7: upgrade leaves the same-name decoy, Disallowed and every other certificate alone' ((DecoysIntact) -and (OthersKept $otherBefore))
+Result 'sec7: upgrade leaves the same-name decoy, LocalMachine\My copy and every other certificate alone' ((DecoysIntact) -and (OthersKept $otherBefore))
 $again = Run "$ip\snapkit64.exe" @('cert-clean')
 Result 'sec7: cert-clean again: nothing left to remove (0)' ($again.code -eq 0 -and $again.out -match 'nothing to remove')
 
@@ -130,11 +140,11 @@ $otherBefore = AllOtherCerts
 $un = Run 'cmd.exe' @('/c', "$ip\uninstall.cmd")
 $w = @(TrustedAnywhere $thumb)
 Result 'sec7: uninstall removes the old certificate everywhere' ($n -ge 6 -and $w.Count -eq 0 -and -not (Test-Path "$ip\snapkit64.exe")) ($w -join ',')
-Result 'sec7: uninstall leaves the decoy, Disallowed and every other certificate alone' ((DecoysIntact) -and (OthersKept $otherBefore))
+Result 'sec7: uninstall leaves the decoy, LocalMachine\My copy and every other certificate alone' ((DecoysIntact) -and (OthersKept $otherBefore))
 
 # ---- clean up (decoys, Disallowed entry, hive, disk)
 foreach ($s in $trustStores) { Run 'certutil.exe' @('-delstore', $s, $decoy) | Out-Null }
-Run 'certutil.exe' @('-delstore', 'Disallowed', $thumb) | Out-Null
+foreach ($s in 'My', 'Disallowed') { Run 'certutil.exe' @('-delstore', $s, $thumb) | Out-Null }
 foreach ($b in 'CurrentUser', 'OtherUser') { foreach ($s in $trustStores) { Remove-Item -LiteralPath "$($bases[$b])\$s\Certificates\$decoy" -Recurse -Force -ErrorAction SilentlyContinue } }
 [gc]::Collect(); Start-Sleep 1
 reg unload "HKU\$fakeSid" 2>&1 | Out-Null
