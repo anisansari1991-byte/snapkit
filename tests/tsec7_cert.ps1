@@ -73,15 +73,21 @@ $decoy = $dc.Thumbprint.ToUpper()
 [IO.File]::WriteAllBytes("$d7\decoy.cer", $dc.Export([Security.Cryptography.X509Certificates.X509ContentType]::Cert))
 foreach ($s in $trustStores) { Run 'certutil.exe' @('-f', '-addstore', $s, "$d7\decoy.cer") | Out-Null }
 $dblob = (Get-ItemProperty -LiteralPath "$($bases['LocalMachine'])\Root\Certificates\$decoy" -ErrorAction SilentlyContinue).Blob
-if ($dblob) { foreach ($b in 'CurrentUser', 'OtherUser') { foreach ($s in $trustStores) { PutBlob $b $s $decoy $dblob } } }
-# our certificate in the Personal (My) store - not a trust store, cert-clean must leave it. (Run 49770398952: an entry in
-# Disallowed vanished during setup although cert-clean never opens Disallowed - Windows manages that store itself, so it
-# is only logged here, not tested.)
+# not CurrentUser\Root: run 49772171908 showed Windows itself drops a CurrentUser root that was written straight into the
+# registry (not in its ProtectedRoots list) during the test, before SnapKit ran - so that copy cannot be a stable control
+if ($dblob) { PutBlob 'CurrentUser' 'TrustedPublisher' $decoy $dblob; foreach ($s in $trustStores) { PutBlob 'OtherUser' $s $decoy $dblob } }
+# our certificate in the Personal (My) store - not a trust store, cert-clean must leave it; the copy in Disallowed is
+# only logged (Windows updates that store itself)
 Run 'certutil.exe' @('-f', '-addstore', 'My', $cer) | Out-Null
 Run 'certutil.exe' @('-f', '-addstore', 'Disallowed', $cer) | Out-Null
 $decoyAt = @(Where7 $decoy)
 $myKey = "$($bases['LocalMachine'])\My\Certificates\$thumb"
-Result 'sec7: decoy with the same name (other key) in Root + TrustedPublisher of all three profiles; ours in LocalMachine\My' ($decoyAt.Count -ge 6 -and (Test-Path -LiteralPath $myKey)) ($decoyAt -join ',')
+Result 'sec7: decoy with the same name (other key) in Root + TrustedPublisher (LocalMachine, other user) + CurrentUser\TrustedPublisher; ours in LocalMachine\My' ($decoyAt.Count -ge 5 -and (Test-Path -LiteralPath $myKey)) ($decoyAt -join ',')
+function Baseline {   # state right before each step (Windows may change certificate stores on its own between steps)
+    $script:decoyAt = @(Where7 $decoy); $script:otherBefore = AllOtherCerts
+    $script:ourCopies = @(Where7 $thumb | Where-Object { $_ -notmatch '^api:|Disallowed|\\My$' }).Count
+    Log "    baseline: decoy at $($script:decoyAt -join ',') | our registry copies in trust stores: $script:ourCopies"
+}
 function DecoysIntact {
     $now = @(Where7 $decoy) -join ','; $my = Test-Path -LiteralPath $myKey
     $dis = Test-Path -LiteralPath "$($bases['LocalMachine'])\Disallowed\Certificates\$thumb"
@@ -104,7 +110,7 @@ New-Item -ItemType Directory -Force "$d7\wimsrc\Windows\System32" | Out-Null
 Run 'dism.exe' @('/Capture-Image', "/ImageFile:$d7\boot.wim", "/CaptureDir:$d7\wimsrc", '/Name:sk7') $null 600 | Out-Null
 'sdi' | Set-Content "$d7\boot.sdi"
 Copy-Item (Join-Path $bin 'SnapKitSetup.exe') "$d7\SnapKitSetup.exe" -Force
-$otherBefore = AllOtherCerts
+Baseline
 "[SnapKit]`r`nProtect=$G`r`nStore=hidden`r`nStoreGB=auto`r`nDailyTime=none`r`n" | Set-Content "$d7\sec7.ini" -Encoding ascii
 $t0 = Get-Date
 $r = Run "$d7\SnapKitSetup.exe" @('/silent', '/config', "$d7\sec7.ini", '/log', "$logs\sec7-setup.log") $null 1800
@@ -118,17 +124,18 @@ Result 'sec7: decoys and other certificates untouched by setup' ((DecoysIntact) 
 # ---- B. dry run lists, changes nothing
 $n = PlantOld
 Result 'sec7: old state planted (LocalMachine + CurrentUser + other user, Root + TrustedPublisher)' ($n -ge 6) ((TrustedAnywhere $thumb) -join ',')
+Baseline
 $dr = Run "$ip\snapkit64.exe" @('cert-clean', '--dryrun')
-Result 'sec7: cert-clean --dryrun finds all 6 copies and changes nothing' ($dr.code -eq 0 -and ([regex]::Matches($dr.out, 'found in')).Count -eq 6 -and $dr.out -match 'CurrentUser' -and $dr.out -match [regex]::Escape($fakeSid) -and @(TrustedAnywhere $thumb).Count -eq $n) "found=$(([regex]::Matches($dr.out, 'found in')).Count)"
+Result 'sec7: cert-clean --dryrun finds every copy and changes nothing' ($dr.code -eq 0 -and $ourCopies -ge 5 -and ([regex]::Matches($dr.out, 'found in')).Count -eq $ourCopies -and $dr.out -match 'CurrentUser' -and $dr.out -match [regex]::Escape($fakeSid) -and @(TrustedAnywhere $thumb).Count -eq $n) "found=$(([regex]::Matches($dr.out, 'found in')).Count)"
 
 # ---- C. upgrade from a PC with the old certificate trusted + old files
 Copy-Item $cer "$ip\SnapKit.cer" -Force
 "@echo off`r`ncertutil -addstore -f Root `"%~dp0SnapKit.cer`"`r`n" | Set-Content "$ip\trust-cert.cmd" -Encoding ascii
-$otherBefore = AllOtherCerts
+Baseline
 $u = Run (Join-Path $bin 'SnapKitSetup.exe') @('/update') $null 600
 $w = @(TrustedAnywhere $thumb)
 Result 'sec7: SnapKitSetup /update succeeds' ($u.code -eq 0 -and $u.out -match 'SnapKit is updated') "exit=$($u.code)"
-Result 'sec7: upgrade removes the old certificate everywhere (LocalMachine, CurrentUser, other user)' ($w.Count -eq 0 -and ([regex]::Matches($u.out, 'removed from')).Count -eq 6) ($w -join ',')
+Result 'sec7: upgrade removes the old certificate everywhere (LocalMachine, CurrentUser, other user)' ($w.Count -eq 0 -and $ourCopies -ge 5 -and ([regex]::Matches($u.out, 'removed from')).Count -eq $ourCopies) "copies=$ourCopies $($w -join ',')"
 Result 'sec7: upgrade deletes the old trust-cert.cmd and SnapKit.cer' (-not (Test-Path "$ip\trust-cert.cmd") -and -not (Test-Path "$ip\SnapKit.cer") -and $u.out -match 'removed trust-cert\.cmd')
 Result 'sec7: upgrade leaves the same-name decoy, LocalMachine\My copy and every other certificate alone' ((DecoysIntact) -and (OthersKept $otherBefore))
 $again = Run "$ip\snapkit64.exe" @('cert-clean')
@@ -136,7 +143,7 @@ Result 'sec7: cert-clean again: nothing left to remove (0)' ($again.code -eq 0 -
 
 # ---- D. uninstall removes it
 $n = PlantOld
-$otherBefore = AllOtherCerts
+Baseline
 $un = Run 'cmd.exe' @('/c', "$ip\uninstall.cmd")
 $w = @(TrustedAnywhere $thumb)
 Result 'sec7: uninstall removes the old certificate everywhere' ($n -ge 6 -and $w.Count -eq 0 -and -not (Test-Path "$ip\snapkit64.exe")) ($w -join ',')
