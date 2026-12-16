@@ -608,6 +608,94 @@ static std::wstring fsOf(const std::wstring& path) {
 static uint64_t freeBytesOf(const std::wstring& dir) { ULARGE_INTEGER fr{}; return GetDiskFreeSpaceExW(dir.c_str(), &fr, nullptr, nullptr) ? fr.QuadPart : 0ull; }
 static uint64_t totalBytesOf(const std::wstring& dir) { ULARGE_INTEGER fr{}, tot{}; return GetDiskFreeSpaceExW(dir.c_str(), &fr, &tot, nullptr) ? tot.QuadPart : 0ull; }
 
+// ---------------------------------------------------------------- sec fix 6 (audit 2026-12-15 H6): .ski parser bounds
+// Every .ski header / record field that a reader uses as a size, count, offset or loop bound is checked here, in one
+// place, before it is used: chunk size (power of two, 64 KiB .. 64 MiB), sector + cluster size (power of two, cluster
+// <= chunk), total chunks (= ceil(volume / chunk), below 2^28 so the chunk map fits a DWORD and a 32-bit size_t),
+// stored chunks (<= total, and each needs a record header inside the file), chunk map (raw size = total * 16 without
+// overflow, offset + stored size inside the file, stored size <= zstd bound), terminated text fields, known flag bits,
+// PBKDF2 iterations (a huge count would hang the engine) and every record (index < total, raw size = exactly the
+// chunk's size, stored size <= chunk + 4 KiB, known flags, encrypted >= 16 bytes, zero chunk stores nothing).
+// Order (openImg): magic/version -> sec fix 5 PC seal check of the fixed 4096-byte header (a changed sealed header
+// stays exit 47) -> these checks -> only then anything variable-length (password key, record table, chunk map,
+// records). A file that fails is refused with exit 49 ("damaged or crafted"), never a crash; wmain also catches
+// std::bad_alloc. listImages() keeps such a file in the list (so 'snapkit delete' can still remove it) but shows it
+// as incomplete with terminated text, so nothing else (parent lookup, restore menus, GUI, LAN, Telegram) picks it.
+#include <new>
+#include <stdexcept>
+static const int      SK_RC_MALFORMED   = 49;
+static const uint32_t SKB_CHUNK_MIN     = 64u << 10, SKB_CHUNK_MAX = 64u << 20;
+static const uint64_t SKB_MAX_CHUNKS    = (1ull << 28) - 1;          // < 2^32 / 16
+static const uint32_t SKB_PBKDF2_MIN    = 1000, SKB_PBKDF2_MAX = 10000000;
+static const uint32_t SKB_STORED_EXTRA  = 4096 + 16;                 // = MAX_STORED_EXTRA (F_chain.cpp)
+static bool skPow2(uint64_t v) { return v && !(v & (v - 1)); }
+static bool skWzOk(const wchar_t* s, size_t n) { for (size_t i = 0; i < n; ++i) if (!s[i]) return true; return false; }
+static uint64_t skFileSize(HANDLE h) { LARGE_INTEGER s; return GetFileSizeEx(h, &s) ? (uint64_t)s.QuadPart : 0; }
+// structural check of a .ski header against the real file size; false = refused (why says which field)
+static bool skHdrCheck(const SkHeader& H, uint64_t fileSize, std::wstring& why) {
+    auto bad = [&](const wchar_t* w) { why = std::wstring(L"bad header field: ") + w; return false; };
+    if (memcmp(H.magic, SK_MAGIC, 8) != 0 || !knownVersion(H.version)) return bad(L"magic / version");
+    if (H.headerSize != sizeof(SkHeader) || fileSize < sizeof(SkHeader)) return bad(L"header size (file too short?)");
+    if (!skPow2(H.chunkSize) || H.chunkSize < SKB_CHUNK_MIN || H.chunkSize > SKB_CHUNK_MAX) return bad(L"chunk size");
+    if (!skPow2(H.bytesPerSector) || H.bytesPerSector < 512 || H.bytesPerSector > 65536) return bad(L"sector size");
+    if (!skPow2(H.bytesPerCluster) || H.bytesPerCluster < H.bytesPerSector || H.bytesPerCluster > H.chunkSize) return bad(L"cluster size");
+    if (H.volumeBytes == 0) return bad(L"volume size");
+    uint64_t want = H.volumeBytes / H.chunkSize + ((H.volumeBytes % H.chunkSize) ? 1 : 0);
+    if (H.totalChunks != want || H.totalChunks > SKB_MAX_CHUNKS) return bad(L"chunk count");
+    if (H.storedChunks > H.totalChunks || H.storedChunks > (fileSize - sizeof(SkHeader)) / sizeof(SkRecord)) return bad(L"stored chunk count");
+    if (!skWzOk(H.sourceLetter, 8) || !skWzOk(H.sourceLabel, 64) || !skWzOk(H.description, 128)) return bad(L"text not terminated");
+    if (H.attrFlags & ~(uint32_t)(HF_LOCKED | HF_ENCRYPTED)) return bad(L"attribute flags");
+    if (H.attrFlags & HF_ENCRYPTED) {
+        if (H.encAlg != 1) return bad(L"encryption algorithm");
+        if (H.pwIters && (H.pwIters < SKB_PBKDF2_MIN || H.pwIters > SKB_PBKDF2_MAX)) return bad(L"password key iterations");
+    }
+    if (H.version == SK_VERSION3) {
+        if (H.compAlg > CA_ZSTD) return bad(L"compression");
+        if (H.mapFlags & ~(uint32_t)(MF_PRESENT | MF_ZSTD | MF_ENC)) return bad(L"map flags");
+        if (H.mapFlags & MF_PRESENT) {
+            if (H.mapRaw != H.totalChunks * sizeof(MapEnt)) return bad(L"chunk map size");            // no overflow: total < 2^28
+            if (H.mapOffset < sizeof(SkHeader) || H.mapOffset > fileSize || H.mapStored > fileSize - H.mapOffset) return bad(L"chunk map offset (past the end of the file)");
+            uint64_t lim = (H.mapFlags & MF_ZSTD) ? (uint64_t)ZSTD_compressBound((size_t)H.mapRaw) : H.mapRaw;
+            if (H.mapStored > lim + 16 || ((H.mapFlags & MF_ENC) && H.mapStored < 16)) return bad(L"chunk map stored size");
+        }
+        if (H.usedChunks > H.totalChunks || H.excludedChunks > H.totalChunks) return bad(L"used chunk count");
+    }
+    return true;
+}
+// the size a record of chunk idx must decode to (idx < totalChunks of a checked header)
+static uint32_t skExpRaw(const SkHeader& H, uint64_t idx) {
+    uint64_t at = idx * (uint64_t)H.chunkSize;
+    return (uint32_t)std::min<uint64_t>(H.chunkSize, H.volumeBytes > at ? H.volumeBytes - at : 0);
+}
+// one record header (checked header H); nullptr = ok
+static const wchar_t* skRecCheck(const SkHeader& H, const SkRecord& r) {
+    if (r.index >= H.totalChunks) return L"record index past the end of the volume";
+    if (r.flags & ~(uint32_t)(F_COMPRESSED | F_ZERO | F_ENC | F_ZSTD)) return L"record has unknown flags";
+    if ((r.flags & F_COMPRESSED) && (r.flags & F_ZSTD)) return L"record claims two compressions";
+    if (r.rawSize != skExpRaw(H, r.index)) return L"record raw size does not fit its chunk";
+    if (r.storedSize > H.chunkSize + SKB_STORED_EXTRA) return L"record stored size too large";
+    if ((r.flags & F_ZERO) && r.storedSize) return L"empty chunk record with data";
+    if (!(r.flags & F_ZERO) && (r.flags & F_ENC) && r.storedSize < 16) return L"encrypted record shorter than its tag";
+    if (!(r.flags & (F_ZERO | F_ENC | F_ZSTD | F_COMPRESSED)) && r.storedSize != r.rawSize) return L"plain record size mismatch";
+    return nullptr;
+}
+// header of a .ski file read + checked; 0 = ok, 2 = cannot open/read, SK_RC_MALFORMED = refused
+static int skReadHdr(const std::wstring& path, SkHeader& H, std::wstring& why) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) { why = L"cannot open " + path; return 2; }
+    bool rd = readAll(h, &H, sizeof(H)); uint64_t fs = skFileSize(h); CloseHandle(h);
+    if (!rd) { memset(&H, 0, sizeof(H)); why = L"not a SnapKit snapshot (file too short): " + path; return SK_RC_MALFORMED; }
+    if (!skHdrCheck(H, fs, why)) { why = L"snapshot file is damaged or crafted (" + why + L"): " + path; return SK_RC_MALFORMED; }
+    return 0;
+}
+// listImages(): text fields always terminated (they are printed with %ls by list, GUI, LAN, Telegram, health report);
+// a header that fails the check is listed as incomplete, so it is never used, only deletable
+static void skListFix(HANDLE h, SkHeader& H) {
+    std::wstring why;
+    bool ok = skHdrCheck(H, skFileSize(h), why);
+    H.sourceLetter[7] = 0; H.sourceLabel[63] = 0; H.description[127] = 0;
+    if (!ok) H.complete = 0;
+}
 // ---------------------------------------------------------------- NTFS geometry + bitmap
 static NTFS_VOLUME_DATA_BUFFER ntfsData(HANDLE h) {
     NTFS_VOLUME_DATA_BUFFER d; DWORD br = 0;
@@ -675,6 +763,7 @@ static std::vector<ImgEntry> listImages(const std::wstring& dir) {
         HANDLE h = CreateFileW(e.path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
         if (h == INVALID_HANDLE_VALUE) continue;
         bool ok = readAll(h, &e.h, sizeof(e.h)) && memcmp(e.h.magic, SK_MAGIC, 8) == 0;
+        if (ok) skListFix(h, e.h);   // sec fix 6 (H6): text terminated, a damaged header is listed as incomplete
         CloseHandle(h);
         if (ok) out.push_back(e);
     } while (FindNextFileW(f, &fd));
@@ -2166,9 +2255,17 @@ static bool sealLoadTable(HANDLE h, const SkHeader& H, uint64_t fileSize, std::v
     if (s.tabCount != H.storedChunks || s.tabCount > H.totalChunks || s.tabOffset < sizeof(SkHeader) || s.tabOffset > fileSize ||
         s.tabCount > (s.tabOffset - sizeof(SkHeader)) / sizeof(SkRecord) ||
         s.tabCount > (fileSize - s.tabOffset) / sizeof(SealEnt)) { err = L"the record table of the seal does not fit the file"; return false; }
+    if (s.tabCount > (uint64_t)SIZE_MAX / sizeof(SealEnt) / 2) { err = L"the record table of the seal is too large"; return false; }   // sec fix 6: 32-bit size_t
     t.resize((size_t)s.tabCount);
-    if (!t.empty() && (!seekTo(h, s.tabOffset) || !readAll(h, t.data(), (DWORD)(t.size() * sizeof(SealEnt))))) { err = L"cannot read the record table"; return false; }
-    uint8_t d[32]; skc::sha256(t.data(), t.size() * sizeof(SealEnt), d);
+    // sec fix 6 (H6): read + hash in pieces (a table above 4 GB would overflow one DWORD ReadFile)
+    skc::Sha256 th; uint8_t* tp = (uint8_t*)t.data(); size_t tleft = t.size() * sizeof(SealEnt);
+    if (tleft && !seekTo(h, s.tabOffset)) { err = L"cannot read the record table"; return false; }
+    while (tleft) {
+        DWORD n = (DWORD)std::min<size_t>(tleft, 4u << 20);
+        if (!readAll(h, tp, n)) { err = L"cannot read the record table"; return false; }
+        th.update(tp, n); tp += n; tleft -= n;
+    }
+    uint8_t d[32]; th.final(d);
     if (!skc::ctEqual(d, s.tabHash, 32)) { err = L"the record table does not match the seal"; return false; }
     uint64_t limit = (H.mapFlags & MF_PRESENT) ? H.mapOffset : s.tabOffset;
     if ((H.mapFlags & MF_PRESENT) && (H.mapOffset > s.tabOffset || H.mapStored > s.tabOffset - H.mapOffset)) { err = L"the chunk map does not fit the seal"; return false; }
@@ -2212,6 +2309,7 @@ static const uint32_t MAX_STORED_EXTRA = 4096 + 16;
 static const uint64_t MAP_NONCE_INDEX = 0xFFFFFFFFFFFFFFFFull;      // never a chunk index
 // payload = the stored bytes of one record (decrypted in place); raw gets rawSize bytes. nullptr = ok, else the error
 static const wchar_t* decodeChunk(const SkHeader& H, skc::Gcm* gcm, const SkRecord& r, uint8_t* payload, uint8_t* raw) {
+    if (r.rawSize > H.chunkSize || r.storedSize > H.chunkSize + MAX_STORED_EXTRA) return L"record size out of bounds";   // sec fix 6: raw / payload buffers are chunk-sized
     if (r.flags & F_ZERO) { memset(raw, 0, r.rawSize); return nullptr; }
     uint32_t len = r.storedSize;
     if (r.flags & F_ENC) {
@@ -2258,11 +2356,19 @@ static bool openImg(const std::wstring& path, Img& im, std::wstring& err, bool u
     im.path = path;
     im.h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
     if (im.h == INVALID_HANDLE_VALUE) { err = L"cannot open the snapshot file " + path; return false; }
-    if (!readAll(im.h, &im.H, sizeof(im.H)) || memcmp(im.H.magic, SK_MAGIC, 8) || !knownVersion(im.H.version)) { err = L"not a SnapKit image: " + path; return false; }
+    if (!readAll(im.h, &im.H, sizeof(im.H)) || memcmp(im.H.magic, SK_MAGIC, 8) || !knownVersion(im.H.version)) { err = L"not a SnapKit image: " + path; g_lastErr = SK_RC_MALFORMED; return false; }
     if (!im.H.complete) { err = L"image is incomplete: " + path; return false; }
     // sec fix 5 (H2): the seal is checked before any other header field is trusted
     im.seal = sealCheckPc(im.H);
     if (im.seal == SS_BAD) return sealRefuse(im, err, L"the seal of this PC does not match");
+    // sec fix 6 (H6): every size / count / offset field is checked before anything variable-length is read or allocated
+    // (password key, record table, chunk map, records); the seal check above used only the fixed 4096-byte header
+    {   std::wstring why;
+        if (!skHdrCheck(im.H, skFileSize(im.h), why)) {
+            err = L"snapshot " + nameOf(path) + L" is damaged or crafted (" + why + L") - it is not used.";
+            g_lastErr = SK_RC_MALFORMED; return false;
+        }
+    }
     im.enc = (im.H.attrFlags & HF_ENCRYPTED) != 0;
     if (im.enc && unlock) {
         uint8_t dk[32];
@@ -2302,11 +2408,11 @@ static bool openImg(const std::wstring& path, Img& im, std::wstring& err, bool u
         im.recs.reserve((size_t)im.H.storedChunks);
         for (uint64_t i = 0; i < im.H.storedChunks; ++i) {
             SkRecord r;
-            if (!seekTo(im.h, off) || !readAll(im.h, &r, sizeof(r))) { err = L"truncated image: " + path; return false; }
-            if (r.index >= im.H.totalChunks || r.rawSize > im.H.chunkSize || r.storedSize > im.H.chunkSize + MAX_STORED_EXTRA) { err = L"corrupt record in " + path; return false; }
+            if (!seekTo(im.h, off) || !readAll(im.h, &r, sizeof(r))) { err = L"truncated image: " + path; g_lastErr = SK_RC_MALFORMED; return false; }
+            if (const wchar_t* e = skRecCheck(im.H, r)) { err = L"snapshot " + nameOf(path) + L" is damaged or crafted (" + e + L")"; g_lastErr = SK_RC_MALFORMED; return false; }   // sec fix 6
             im.recs.push_back({r.index, off});
             off += sizeof(r) + r.storedSize;
-            if (off > (uint64_t)fsz.QuadPart) { err = L"truncated image: " + path; return false; }
+            if (off > (uint64_t)fsz.QuadPart) { err = L"truncated image: " + path; g_lastErr = SK_RC_MALFORMED; return false; }
         }
         im.recEnd = off;
     }
@@ -2314,6 +2420,13 @@ static bool openImg(const std::wstring& path, Img& im, std::wstring& err, bool u
 }
 static bool loadMap(Img& im, std::vector<MapEnt>& map, std::wstring& err) {
     if (!(im.H.mapFlags & MF_PRESENT) || im.H.mapRaw != im.H.totalChunks * sizeof(MapEnt)) { err = L"snapshot has no chunk map"; return false; }
+    {   // sec fix 6 (H6): map inside the file, and its sizes fit one ReadFile (DWORD) and this build's size_t
+        LARGE_INTEGER fsz; GetFileSizeEx(im.h, &fsz);
+        if (im.H.mapOffset > (uint64_t)fsz.QuadPart || im.H.mapStored > (uint64_t)fsz.QuadPart - im.H.mapOffset ||
+            im.H.mapStored > 0xFFFFFFF0ull || im.H.mapRaw > 0xFFFFFFF0ull || im.H.mapStored > (uint64_t)SIZE_MAX / 2 || im.H.mapRaw > (uint64_t)SIZE_MAX / 2) {
+            err = L"snapshot " + nameOf(im.path) + L" is damaged or crafted (chunk map past the end of the file or too large)"; g_lastErr = SK_RC_MALFORMED; return false;
+        }
+    }
     if (sealPresent(im.H)) {             // sec fix 5: map must lie inside the file, before the record table
         LARGE_INTEGER fsz; GetFileSizeEx(im.h, &fsz); SkSeal sl = sealGet(im.H);
         if (im.H.mapOffset > sl.tabOffset || im.H.mapStored > sl.tabOffset - im.H.mapOffset || sl.tabOffset > (uint64_t)fsz.QuadPart)
@@ -2342,9 +2455,11 @@ static bool loadMap(Img& im, std::vector<MapEnt>& map, std::wstring& err) {
     }
     return true;
 }
+static const wchar_t* g_recBad = nullptr;    // sec fix 6: why readRec refused the last record (nullptr = read error)
 static bool readRec(Img& im, uint64_t off, SkRecord& r, std::vector<uint8_t>& payload) {
+    g_recBad = nullptr;
     if (!seekTo(im.h, off) || !readAll(im.h, &r, sizeof(r))) return false;
-    if (r.storedSize > im.H.chunkSize + MAX_STORED_EXTRA) return false;
+    if ((g_recBad = skRecCheck(im.H, r))) { g_lastErr = SK_RC_MALFORMED; return false; }   // sec fix 6 (H6): sizes before any read / decode
     if (payload.size() < r.storedSize) payload.resize(im.H.chunkSize + MAX_STORED_EXTRA);
     return (r.flags & F_ZERO) || r.storedSize == 0 || readAll(im.h, payload.data(), r.storedSize);
 }
@@ -2412,7 +2527,7 @@ static bool buildChain(const std::wstring& path, Chain& c, std::wstring& err, in
 static const wchar_t* chainChunk(Chain& c, size_t i, std::vector<uint8_t>& payload, uint8_t* raw, uint32_t& rawSize) {
     Img& im = *c.imgs[(size_t)c.src[i]];
     SkRecord r;
-    if (!readRec(im, c.off[i], r, payload)) return L"cannot read the record";
+    if (!readRec(im, c.off[i], r, payload)) return g_recBad ? g_recBad : L"cannot read the record";
     if (const wchar_t* e = recVerify(im, c.rk[i], r, payload.data())) return e;   // sec fix 5
     if (r.index != i) return L"record index mismatch";
     if (const wchar_t* e = decodeChunk(im.H, im.gcm.get(), r, payload.data(), raw)) return e;
@@ -3411,9 +3526,9 @@ static int cmdRestore(const std::wstring& storeOpt, const std::wstring& sel, con
     if (int rc = requirePassword(L"restore")) return rc;
     std::wstring img = pickImage(readStores(storeOpt), sel);
     SkHeader H;
-    {   HANDLE hi = CreateFileW(img.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (hi == INVALID_HANDLE_VALUE || !readAll(hi, &H, sizeof(H))) die(L"open image");
-        CloseHandle(hi); }
+    {   std::wstring why; int hr = skReadHdr(img, H, why);     // sec fix 6 (H6): checked before any field is printed or used
+        if (hr == 2) die(L"open image");
+        if (hr) { epr(L"ERROR: %ls\nNothing was written.\n", why.c_str()); g_lastErr = hr; return hr; } }
 
     std::wstring target;
     if (targetOpt.empty() || _wcsicmp(targetOpt.c_str(), L"auto") == 0) {
@@ -3528,10 +3643,12 @@ static int cmdVerify(const std::wstring& storeOpt, const std::wstring& sel) {
     pr(ok ? L"OK\n" : L"FAILED\n");
     return ok ? 0 : (g_lastErr ? g_lastErr : 8);
 }
-static bool imageHeader(const std::wstring& img, SkHeader& H) {
+// sane (optional): set to whether the header passed the sec fix 6 bounds check; text fields are always terminated
+static bool imageHeader(const std::wstring& img, SkHeader& H, bool* sane = nullptr) {
     HANDLE hi = CreateFileW(img.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     if (hi == INVALID_HANDLE_VALUE) return false;
     bool ok = readAll(hi, &H, sizeof(H)) && memcmp(H.magic, SK_MAGIC, 8) == 0;
+    if (ok) { std::wstring why; bool s = skHdrCheck(H, skFileSize(hi), why); if (sane) *sane = s; H.sourceLetter[7] = 0; H.sourceLabel[63] = 0; H.description[127] = 0; }
     CloseHandle(hi);
     return ok;
 }
@@ -3548,6 +3665,9 @@ static int mergeIntoChild(const std::wstring& parentPath, const std::wstring& ch
     // sec fix 5: opened LENIENT (old / other-PC images still merge; a changed image refuses). The result is sealed for this PC
     // only when both were trusted; otherwise it is written without a seal (it was not provable before either).
     if (!openImg(parentPath, P, err, true, true, AM_LENIENT) || !openImg(childPath, C, err, true, true, AM_LENIENT)) { epr(L"ERROR: cannot merge: %ls\n", err.c_str()); return 25; }
+    if (P.H.chunkSize != C.H.chunkSize || P.H.totalChunks != C.H.totalChunks || P.H.volumeBytes != C.H.volumeBytes) {   // sec fix 6
+        epr(L"ERROR: cannot merge: %ls and %ls are not of the same drive size.\n", nameOf(parentPath).c_str(), nameOf(childPath).c_str()); return 25;
+    }
     const bool reseal = C.trusted() && P.trusted();
     std::vector<SealEnt> tab;
     std::vector<MapEnt> cmap;
@@ -3649,10 +3769,12 @@ static int mergeIntoChild(const std::wstring& parentPath, const std::wstring& ch
     return 0;
 }
 static int deleteSnapshot(const std::wstring& path, bool verbose) {
-    SkHeader H;
-    if (!imageHeader(path, H)) { epr(L"ERROR: cannot read %ls\n", path.c_str()); return 2; }
+    SkHeader H; bool sane = false;
+    if (!imageHeader(path, H, &sane)) { epr(L"ERROR: cannot read %ls\n", path.c_str()); return 2; }
     if (H.attrFlags & HF_LOCKED) { epr(L"ERROR: %ls is locked.\n", path.c_str()); return 21; }
-    if (H.version == SK_VERSION3) {
+    // sec fix 6: a damaged / crafted file holds no usable data, so nothing is merged out of it - it is just removed
+    if (!sane && verbose) pr(L"note: %ls is damaged or crafted - deleted without merging.\n", nameOf(path).c_str());
+    if (sane && H.version == SK_VERSION3) {
         std::vector<std::wstring> kids, dirs{dirOf(path)};          // its own folder first (it may be a plain folder, not a marked store)
         std::set<std::string> seen;                                  // the same file reachable by two paths is merged once
         auto fileKey = [](const std::wstring& f) {
@@ -3996,9 +4118,9 @@ static int cmdStores() {
 static int cmdInfo(const std::wstring& storeOpt, const std::wstring& sel) {
     std::wstring img = pickImage(readStores(storeOpt), sel);
     SkHeader H;
-    HANDLE hi = CreateFileW(img.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (hi == INVALID_HANDLE_VALUE || !readAll(hi, &H, sizeof(H)) || memcmp(H.magic, SK_MAGIC, 8)) die(L"open image");
-    CloseHandle(hi);
+    {   std::wstring why; int hr = skReadHdr(img, H, why);     // sec fix 6 (H6): text fields + sizes checked before printing
+        if (hr == 2) die(L"open image");
+        if (hr) { epr(L"ERROR: %ls\n", why.c_str()); return hr; } }
     // machine readable, for rescue.cmd:  for /f "tokens=1,* delims==" %a in ('snapkit info 3') do set SK_%a=%b
     pr(L"FILE=%ls\nLETTER=%ls\nSIZE_MB=%llu\nLABEL=%ls\nDATE=%ls\n", img.c_str(), H.sourceLetter,
             (unsigned long long)((H.volumeBytes + 1048575) / 1048576), H.sourceLabel, fmtTime(H.createdFileTime).c_str());
@@ -8476,6 +8598,11 @@ static int clUploadOne(ClCfg& c, ClCfg& k, const uint8_t ck[32], const std::wstr
 // open a downloaded container: CK from this PC, else the cloud password, else the restore password (master key slot)
 static int clOpenHeader(const ClHeader& H, const ClCfg& k, uint8_t fk[32], std::wstring& why) {
     if (memcmp(H.magic, CL_MAGIC, 8) != 0 || H.version != 1 || H.headerSize != sizeof(ClHeader) || H.segSize == 0 || H.segSize > (64u << 20) || H.segCount > (1ull << 40)) { why = L"not a SnapKit cloud copy"; return 65; }
+    // sec fix 6 (H6): segment count must match the size (else a segment length underflows before the MAC is checked), and
+    // a crafted PBKDF2 iteration count must not hang the engine
+    if (H.segCount != (H.plainSize ? (H.plainSize - 1) / H.segSize + 1 : 1) || H.plainSize > (1ull << 50)) { why = L"the copy is damaged or crafted (segment count does not match its size)"; return 65; }
+    if (((H.flags & CF_PW) && H.pwIters && (H.pwIters < SKB_PBKDF2_MIN || H.pwIters > SKB_PBKDF2_MAX)) ||
+        ((H.flags & CF_MK) && H.mkIters && (H.mkIters < SKB_PBKDF2_MIN || H.mkIters > SKB_PBKDF2_MAX))) { why = L"the copy is damaged or crafted (password key iterations)"; return 65; }
     uint8_t ck[32]; bool have = false;
     std::vector<uint8_t> b;
     if (skc::hexDec(k.get("ck"), b) && b.size() == 32) { uint8_t id[8]; clCkId(b.data(), id); if (memcmp(id, H.ckId, 8) == 0) { memcpy(ck, b.data(), 32); have = true; } }
@@ -8810,7 +8937,8 @@ static int cmdCloud(const std::vector<std::wstring>& a, const std::wstring& stor
         std::set<std::string> inCloud; for (auto& f : cloud) inCloud.insert(f.snapId);
         int worst = 0, done = 0, skipped = 0;
         for (auto& t : targets) {
-            SkHeader H; if (!imageHeader(t, H)) { epr(L"ERROR: %ls is not a snapshot.\n", t.c_str()); worst = 9; continue; }
+            SkHeader H; bool sane = false; if (!imageHeader(t, H, &sane)) { epr(L"ERROR: %ls is not a snapshot.\n", t.c_str()); worst = 9; continue; }
+            if (!sane) { epr(L"ERROR: %ls is damaged or crafted - not uploaded.\n", t.c_str()); worst = SK_RC_MALFORMED; continue; }   // sec fix 6
             // chain: the parents an incremental needs go first (when not in the cloud yet)
             std::vector<std::pair<std::wstring, SkHeader>> chain = {{t, H}};
             for (int guard = 0; guard < 1000 && isIncremental(chain.back().second); ++guard) {
@@ -10789,7 +10917,16 @@ static std::vector<std::wstring> splitDrives(const std::wstring& a) {   // "C: D
 
 static int dispatch(const std::wstring& cmd, std::vector<std::wstring>& poss, const std::wstring& pos, const std::wstring& store, const std::wstring& target,
                     const std::wstring& desc, const std::wstring& passArg, int keep, bool yes, bool isDefault, bool usb, bool fixedOk, bool havePass, uint64_t need);
+// sec fix 6 (H6): a crafted snapshot that still asks for too much memory ends with exit 49 and a message, never an abort
+static int skMain(int argc, wchar_t** argv);
 int wmain(int argc, wchar_t** argv) {
+    try { return skMain(argc, argv); }
+    catch (const std::bad_alloc&) { epr(L"ERROR: out of memory - a snapshot file is damaged or crafted (its sizes are too large). SnapKit stopped safely.\n"); }
+    catch (const std::length_error&) { epr(L"ERROR: a snapshot file is damaged or crafted (impossible size). SnapKit stopped safely.\n"); }
+    catch (const std::exception&) { epr(L"ERROR: unexpected internal error - SnapKit stopped safely.\n"); }
+    return SK_RC_MALFORMED;
+}
+static int skMain(int argc, wchar_t** argv) {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);   // no "insert a disk" popups for empty card readers
     {   // sec fix 2 (H1): DLLs only from System32 (Windows 7 needs KB2533623; without it nothing changes), and programs started
         // by name (schtasks, cmd scripts) are never looked up in the current folder, which may be a folder a normal user can write

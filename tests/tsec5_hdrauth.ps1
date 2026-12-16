@@ -196,9 +196,11 @@ $env:SK_TEST_PE = '1'; $env:SK_TEST_PE_KEY = $keyf5
 $pb5 = Tsv5 'sec5base'; $po = Tsv5 'sec5old2'; $nPE = if ($pb5) { $pb5[0] } else { '0' }; $nO2 = if ($po) { $po[0] } else { '0' }
 $v = Run $sk @('verify', $nPE); $vt = Run $sk @('verify', $t5)
 Result 'sec5: restore system (PC key from the image): sealed snapshot verifies, a changed one is refused (47)' ($pb5 -and $pb5[14] -eq 'ok' -and $v.code -eq 0 -and $v.out -match 'Seal: ok' -and $vt.code -eq 47)
-# (another PC's restore system ignores S: - not registered to it - so the store is named explicitly)
-$env:SK_TEST_PE_KEY = $other5; $vo = Run $sk @('verify', $(if ($pb5) { StorePath5 $pb5[8] } else { 'x' }), '--store', 'S:'); $env:SK_TEST_PE_KEY = $keyf5
-Result 'sec5: restore system of ANOTHER PC (other key): plain snapshot refused (46)' ($vo.code -eq 46)
+# (another PC's restore system ignores S: - not registered to it - so the store is named explicitly). A THIRD PC key: the
+# "other PC" above legitimately trusted + sealed this snapshot in step 8, so for it exit 0 was correct (run 49762021435)
+$third5 = "$s5\third-pc.key"; $k3 = [byte[]]::new(40); [Text.Encoding]::ASCII.GetBytes('SKPCKEY1').CopyTo($k3, 0); $r3 = [byte[]]::new(32); [Security.Cryptography.RandomNumberGenerator]::Fill($r3); $r3.CopyTo($k3, 8); [IO.File]::WriteAllBytes($third5, $k3)
+$env:SK_TEST_PE_KEY = $third5; $vo = Run $sk @('verify', $(if ($pb5) { StorePath5 $pb5[8] } else { 'x' }), '--store', 'S:'); $env:SK_TEST_PE_KEY = $keyf5
+Result 'sec5: restore system of a THIRD PC (never trusted it): plain snapshot refused (46)' ($vo.code -eq 46)
 'sec5 pe changed' | Set-Content 'T:\files\sec5.txt'; $hx = HashTree 'T:\'
 $g = Gui5 @('--auto', "restore:$nO2") 'unsealed-stop'
 Result 'sec5: boot screen: unsealed snapshot -> "not sealed" screen, nothing restored without the click (46)' ($po -and $po[14] -eq 'old' -and $g.code -eq 46 -and $g.log -match 'SCREEN trust' -and (Compare-Object $hx (HashTree 'T:\')).Count -eq 0)

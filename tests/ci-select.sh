@@ -10,6 +10,9 @@
 #                                                  sec fix 5 (H2 sealed snapshot header + index) -> tsec5_hdrauth
 #                                                  (old-format test files t05b_zstd / t05c_delta changed with it in an
 #                                                  earlier commit of the same push, so they are not selected)
+#                                                  sec fix 6 (H6 parser bounds, crafted .ski files) -> tsec6_bounds; the same
+#                                                  head commit also changes tsec5_hdrauth.ps1 (third PC key), so the
+#                                                  changed-test rule below adds sec5_hdrauth -> build + smoke + sec6 + sec5
 #   "vss fix" (VSS snapshot-set fixes)          -> tests/tvss_*.ps1 + t06_clone (+ build + smoke)
 #   changed tests/t05b_X.ps1 / t05c_X / t06_X / tsecN_X -> that test
 #   nothing matched                             -> build + Windows smoke check only
