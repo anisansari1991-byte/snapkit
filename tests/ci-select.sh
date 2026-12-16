@@ -5,6 +5,7 @@
 #   [test:a,b] tag                              -> those tests (t05b_a / t05c_a / t06_a ... names)
 #   "0.5b|0.5c|0.6 feature N[ fix|test fix]: "  -> that feature's test file
 #   "sec fix N: " (security fixes)              -> tests/tsecN_*.ps1
+#   "vss fix" (VSS snapshot-set fixes)          -> tests/tvss_*.ps1 + t06_clone (+ build + smoke)
 #   changed tests/t05b_X.ps1 / t05c_X / t06_X / tsecN_X -> that test
 #   nothing matched                             -> build + Windows smoke check only
 # workflow_dispatch: input full=true -> whole suite; input only=a,b -> those tests.
@@ -37,10 +38,14 @@ else
   for n in $(echo "$MSGS" | grep -oiE '(^|[^a-z])sec fix [0-9]+' | grep -oE '[0-9]+$'); do
     for t in "${TSEC[@]}"; do case "$t" in sec${n}_*) add "$t";; esac; done
   done
+  if echo "$MSGS" | grep -qiE '(^|[^a-z])vss fix'; then
+    for t in "${TSEC[@]}"; do case "$t" in vss_*) add "$t";; esac; done
+    add clone   # disk clone builds its VSS set with the same guarded code
+  fi
   # test files changed by the head commit only (not the whole push range)
   if git cat-file -e "$AFTER~1^{commit}" 2>/dev/null; then
     add $(git diff --name-only "$AFTER~1" "$AFTER" | sed -nE 's#^tests/t0(5b|5c|6|7)_([A-Za-z0-9-]+)\.ps1$#\2#p')
-    add $(git diff --name-only "$AFTER~1" "$AFTER" | sed -nE 's#^tests/t(sec[0-9]+_[A-Za-z0-9-]+)\.ps1$#\1#p')
+    add $(git diff --name-only "$AFTER~1" "$AFTER" | sed -nE 's#^tests/t((sec[0-9]+|vss)_[A-Za-z0-9-]+)\.ps1$#\1#p')
   fi
 fi
 names=$(echo $names | tr ' ' ',')

@@ -271,17 +271,18 @@ static Options g_opt;
 static int g_lastErr = 0;          // set to 20 when a snapshot could not be unlocked
 
 // ---------------------------------------------------------------- small utils
+static void skVssEmergency();   // vss fix: die()/dieHr() abort + delete a live VSS set before the exit
 static void die(const wchar_t* what, DWORD err = GetLastError()) {
     wchar_t* msg = nullptr;
     FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
                    nullptr, err, 0, (LPWSTR)&msg, 0, nullptr);
     epr(L"ERROR: %ls (code %lu) %ls\n", what, err, msg ? msg : L"");
     if (msg) LocalFree(msg);
-    ExitProcess(2);
+    skVssEmergency(); ExitProcess(2);
 }
 static void dieHr(const wchar_t* what, HRESULT hr) {
     epr(L"ERROR: %ls (HRESULT 0x%08lX)\n", what, (unsigned long)hr);
-    ExitProcess(3);
+    skVssEmergency(); ExitProcess(3);
 }
 static void* bigAlloc(size_t n) {
     void* p = VirtualAlloc(nullptr, n, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -656,69 +657,6 @@ static std::vector<uint8_t> tryVolumeBitmap(HANDLE h, uint64_t totalClusters) {
     return bits;
 }
 
-// ---------------------------------------------------------------- VSS
-struct Shadow {
-    IVssBackupComponents* bc = nullptr;
-    std::wstring device;
-};
-static void vssWait(IVssAsync* a, const wchar_t* step) {
-    if (!a) return;
-    HRESULT hr = a->Wait();
-    HRESULT st = S_OK;
-    if (SUCCEEDED(hr)) a->QueryStatus(&st, nullptr);
-    a->Release();
-    if (FAILED(hr)) dieHr(step, hr);
-    if (FAILED(st)) dieHr(step, st);
-}
-// vssapi.dll is loaded at runtime so the same exe also starts inside WinPE (restore needs no VSS).
-typedef HRESULT (STDAPICALLTYPE *PFN_CreateVBC)(IVssBackupComponents**);
-typedef void (APIENTRY *PFN_FreeProps)(VSS_SNAPSHOT_PROP*);
-static PFN_FreeProps pFreeProps;
-static Shadow vssCreate(const std::wstring& letter) {
-    Shadow s;
-    HMODULE hv = LoadLibraryW(L"vssapi.dll");
-    PFN_CreateVBC pCreate = hv ? (PFN_CreateVBC)GetProcAddress(hv, "CreateVssBackupComponentsInternal") : nullptr;
-    pFreeProps = hv ? (PFN_FreeProps)GetProcAddress(hv, "VssFreeSnapshotPropertiesInternal") : nullptr;
-    if (!pCreate) { epr(L"ERROR: VSS is not available on this system.\n"); ExitProcess(3); }
-    static bool comReady = false;
-    HRESULT hr = S_OK;
-    if (!comReady) {
-    hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    if (FAILED(hr)) dieHr(L"CoInitializeEx", hr);
-    comReady = true;
-    CoInitializeSecurity(nullptr, -1, nullptr, nullptr, RPC_C_AUTHN_LEVEL_PKT_PRIVACY,
-                         RPC_C_IMP_LEVEL_IDENTIFY, nullptr, EOAC_DYNAMIC_CLOAKING, nullptr);
-    }
-    hr = pCreate(&s.bc);
-    if (FAILED(hr)) dieHr(L"CreateVssBackupComponents (run as Administrator, use the build matching Windows bitness)", hr);
-    if (FAILED(hr = s.bc->InitializeForBackup())) dieHr(L"InitializeForBackup", hr);
-    if (FAILED(hr = s.bc->SetBackupState(false, false, VSS_BT_COPY, false))) dieHr(L"SetBackupState", hr);
-    IVssAsync* a = nullptr;
-    if (FAILED(hr = s.bc->GatherWriterMetadata(&a))) dieHr(L"GatherWriterMetadata", hr);
-    vssWait(a, L"GatherWriterMetadata");
-    VSS_ID setId, snapId;
-    if (FAILED(hr = s.bc->StartSnapshotSet(&setId))) dieHr(L"StartSnapshotSet", hr);
-    std::wstring root = letter + L"\\";
-    if (FAILED(hr = s.bc->AddToSnapshotSet((VSS_PWSZ)root.c_str(), GUID_NULL, &snapId))) dieHr(L"AddToSnapshotSet", hr);
-    if (FAILED(hr = s.bc->PrepareForBackup(&a))) dieHr(L"PrepareForBackup", hr);
-    vssWait(a, L"PrepareForBackup");
-    pr(L"Creating VSS snapshot of %ls ...\n", letter.c_str());
-    if (FAILED(hr = s.bc->DoSnapshotSet(&a))) dieHr(L"DoSnapshotSet", hr);
-    vssWait(a, L"DoSnapshotSet");
-    VSS_SNAPSHOT_PROP p;
-    if (FAILED(hr = s.bc->GetSnapshotProperties(snapId, &p))) dieHr(L"GetSnapshotProperties", hr);
-    s.device = p.m_pwszSnapshotDeviceObject;
-    if (pFreeProps) pFreeProps(&p);
-    else { CoTaskMemFree(p.m_pwszSnapshotDeviceObject); }
-    return s;
-}
-static void vssFinish(Shadow& s) {
-    if (!s.bc) return;
-    IVssAsync* a = nullptr;
-    if (SUCCEEDED(s.bc->BackupComplete(&a))) vssWait(a, L"BackupComplete");
-    s.bc->Release();                     // non-persistent snapshot is deleted here
-    s.bc = nullptr;
-}
 
 // ---------------------------------------------------------------- image list
 struct ImgEntry { std::wstring path; SkHeader h; };
@@ -1839,6 +1777,230 @@ static int cmdStoreRegister(const std::wstring& where) {
     pr(L"Store %ls registered: the restore system of this PC uses it.\n", dir.c_str());
     return 0;
 }
+// ---------------------------------------------------------------- VSS
+// vss fix (2026-12-16): a snapshot set that fails is ALWAYS aborted.
+// Before: a failure after StartSnapshotSet left the set "in progress" (no AbortBackup, IVssBackupComponents kept until
+// the process ended), so later snapshots on the PC - ours and other VSS tools' - failed with
+// VSS_E_SNAPSHOT_SET_IN_PROGRESS (0x80042316). Microsoft Learn, IVssBackupComponents::AbortBackup: "This method must be
+// called if a backup operation terminates after the creation of a shadow copy set with StartSnapshotSet and before
+// DoSnapshotSet returns."
+// Now:
+//  - VssSetGuard (RAII) owns the IVssBackupComponents while a set is built. Every exit before commit() - error, early
+//    return, simulated test failure - calls AbortBackup, deletes snapshots already made (DeleteSnapshots on the set,
+//    force) and releases the object. IVssAsync objects are released by AsyncRef; a failed Wait cancels the operation.
+//  - A committed set (snapshot made, being read) stays in a live list. die()/dieHr() and Ctrl+C / console close call
+//    skVssEmergency(), which aborts + deletes + releases every live set before the process exits (ExitProcess runs no
+//    destructors). vssFinish() (success: BackupComplete) and vssDiscard() (failure: abort + delete) take it off the list.
+//  - 0x80042316 at Start/Add/Prepare/Do (another program's set still running): wait 10 s and retry once.
+//  - vssCreate() no longer exits the process on a VSS error: it returns false (cmdCreate -> code 3), so "create C: D:"
+//    goes on with the next drive.
+// Test hook (CI only; read only by an elevated administrator / SYSTEM process, not inside WinPE, like the other SK_* test
+// hooks): SK_TEST_VSS_FAIL=<step>[:<n>]  step = start | add | prepare | do | after | inprogress | image
+//   start/add/prepare/do = fail right after that VSS call succeeded (the set is really started on the VSS service),
+//   after = after the snapshot exists, inprogress = report 0x80042316 after StartSnapshotSet (exercises the retry),
+//   image = die() in cmdCreate right after the shadow device is opened (exercises skVssEmergency).
+//   :n = only the n-th snapshot set this process builds (1 = first), otherwise every set.
+static void appendLog(const std::wstring& file, const std::wstring& line);
+static std::wstring nowText();
+static const HRESULT SK_VSS_E_SET_IN_PROGRESS = (HRESULT)0x80042316L;
+struct Shadow {
+    IVssBackupComponents* bc = nullptr;
+    std::wstring device;
+    VSS_ID setId = GUID_NULL;
+    int state = 0;                    // 0 = nothing, 1 = set started (in progress), 2 = snapshots made
+};
+typedef HRESULT (STDAPICALLTYPE *PFN_CreateVBC)(IVssBackupComponents**);
+typedef void (APIENTRY *PFN_FreeProps)(VSS_SNAPSHOT_PROP*);
+static PFN_FreeProps pFreeProps;
+
+// ---- live list (sets this process holds), used by skVssEmergency on any exit path
+struct VssLive { IVssBackupComponents* bc; VSS_ID set; int state; };
+static SRWLOCK g_vssLock = SRWLOCK_INIT;
+static std::vector<VssLive> g_vssLive;
+static void vssDiscardRaw(IVssBackupComponents* bc, const VSS_ID& set, int state) {
+    if (!bc) return;
+    if (state >= 1) bc->AbortBackup();                    // ignored by VSS when nothing is under way
+    if (state >= 2 && set != GUID_NULL) {                 // snapshots already made: delete them now (non-persistent anyway)
+        LONG del = 0; VSS_ID bad = GUID_NULL;
+        bc->DeleteSnapshots(set, VSS_OBJECT_SNAPSHOT_SET, TRUE, &del, &bad);
+    }
+    bc->Release();
+}
+static void vssLiveSet(IVssBackupComponents* bc, const VSS_ID& set, int state) {
+    AcquireSRWLockExclusive(&g_vssLock);
+    bool found = false;
+    for (auto& l : g_vssLive) if (l.bc == bc) { l.set = set; l.state = state; found = true; }
+    if (!found) g_vssLive.push_back({bc, set, state});
+    ReleaseSRWLockExclusive(&g_vssLock);
+}
+static bool vssLiveTake(IVssBackupComponents* bc) {       // true = it was on the list (now removed)
+    AcquireSRWLockExclusive(&g_vssLock);
+    bool had = false;
+    for (size_t i = 0; i < g_vssLive.size(); ++i) if (g_vssLive[i].bc == bc) { g_vssLive.erase(g_vssLive.begin() + i); had = true; break; }
+    ReleaseSRWLockExclusive(&g_vssLock);
+    return had;
+}
+static void skVssEmergency() {
+    std::vector<VssLive> v;
+    AcquireSRWLockExclusive(&g_vssLock); v.swap(g_vssLive); ReleaseSRWLockExclusive(&g_vssLock);
+    for (auto& l : v) {
+        vssDiscardRaw(l.bc, l.set, l.state);
+        fwprintf(stderr, L"(VSS snapshot set %ls on exit)\n", l.state >= 2 ? L"aborted and deleted" : L"aborted");
+    }
+}
+static BOOL WINAPI vssCtrlHandler(DWORD) { skVssEmergency(); return FALSE; }   // FALSE: the normal Ctrl+C / close exit follows
+
+// ---- test hook (see the header)
+static int g_vssSetNo = 0;                                // snapshot sets built (attempts) by this process
+static bool vssTestFail(const wchar_t* step) {
+    static int init = 0; static std::wstring what; static int nth = 0;
+    if (!init) {
+        init = 1;
+        wchar_t b[64] = {0};
+        if (GetEnvironmentVariableW(L"SK_TEST_VSS_FAIL", b, 64) && b[0] && secIsAdmin() && !secInPE()) {
+            what = b; size_t k = what.find(L':');
+            if (k != std::wstring::npos) { nth = _wtoi(what.c_str() + k + 1); what.resize(k); }
+            for (auto& c : what) c = towlower(c);
+        }
+    }
+    if (what.empty() || what != step) return false;
+    if (nth > 0 && g_vssSetNo != nth) return false;
+    epr(L"(test) SK_TEST_VSS_FAIL: simulated VSS failure at '%ls' (set %d)\n", step, g_vssSetNo);
+    return true;
+}
+
+struct AsyncRef {                                         // releases an IVssAsync on every path
+    IVssAsync* a = nullptr;
+    ~AsyncRef() { if (a) a->Release(); }
+    HRESULT wait() {
+        if (!a) return S_OK;
+        HRESULT w = a->Wait(), st = S_OK;
+        if (FAILED(w)) a->Cancel(); else a->QueryStatus(&st, nullptr);
+        a->Release(); a = nullptr;
+        return FAILED(w) ? w : st;
+    }
+};
+class VssSetGuard {                                       // RAII: no exit before commit() leaves a set in progress
+public:
+    IVssBackupComponents* bc = nullptr;
+    VSS_ID set = GUID_NULL;
+    int state = 0;
+    ~VssSetGuard() { discard(); }
+    void started(const VSS_ID& s) { set = s; state = 1; vssLiveSet(bc, set, state); }
+    void made() { state = 2; vssLiveSet(bc, set, state); }
+    void discard() {
+        if (!bc) return;
+        vssLiveTake(bc);
+        vssDiscardRaw(bc, set, state);
+        bc = nullptr; state = 0;
+    }
+    void commit(Shadow& s) {                              // the caller owns it now (stays on the live list until finish/discard)
+        s.bc = bc; s.setId = set; s.state = state;
+        if (bc) vssLiveSet(bc, set, state);
+        bc = nullptr;
+    }
+};
+
+static bool vssCom() {
+    static bool comReady = false;
+    if (comReady) return true;
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) { epr(L"ERROR: CoInitializeEx (HRESULT 0x%08lX)\n", (unsigned long)hr); return false; }
+    comReady = true;
+    CoInitializeSecurity(nullptr, -1, nullptr, nullptr, RPC_C_AUTHN_LEVEL_PKT_PRIVACY,
+                         RPC_C_IMP_LEVEL_IDENTIFY, nullptr, EOAC_DYNAMIC_CLOAKING, nullptr);
+    static bool ctrl = false;
+    if (!ctrl) { SetConsoleCtrlHandler(vssCtrlHandler, TRUE); ctrl = true; }
+    return true;
+}
+// one VSS snapshot set for one or more drive letters; devices[i] = shadow device of letters[i].
+// Returns S_OK, or the failing HRESULT with step = the VSS call that failed. Nothing is left behind on failure.
+static HRESULT vssBuildSet(const std::vector<std::wstring>& letters, Shadow& out, std::vector<std::wstring>& devices, const wchar_t*& step) {
+    step = L"CreateVssBackupComponents";
+    HMODULE hv = LoadLibraryW(L"vssapi.dll");
+    PFN_CreateVBC pCreate = hv ? (PFN_CreateVBC)GetProcAddress(hv, "CreateVssBackupComponentsInternal") : nullptr;
+    pFreeProps = hv ? (PFN_FreeProps)GetProcAddress(hv, "VssFreeSnapshotPropertiesInternal") : nullptr;
+    if (!pCreate) return REGDB_E_CLASSNOTREG;
+    step = L"CoInitializeEx";
+    if (!vssCom()) return E_FAIL;
+    ++g_vssSetNo;
+    VssSetGuard g; AsyncRef a; HRESULT hr;
+    step = L"CreateVssBackupComponents";
+    if (FAILED(hr = pCreate(&g.bc))) { g.bc = nullptr; return hr; }
+    step = L"InitializeForBackup";      if (FAILED(hr = g.bc->InitializeForBackup())) return hr;
+    step = L"SetBackupState";           if (FAILED(hr = g.bc->SetBackupState(false, false, VSS_BT_COPY, false))) return hr;
+    step = L"GatherWriterMetadata";     if (FAILED(hr = g.bc->GatherWriterMetadata(&a.a)) || FAILED(hr = a.wait())) return hr;
+    VSS_ID setId = GUID_NULL; std::vector<VSS_ID> ids(letters.size(), GUID_NULL);
+    step = L"StartSnapshotSet";         if (FAILED(hr = g.bc->StartSnapshotSet(&setId))) return hr;
+    g.started(setId);                   // from here every exit aborts the set
+    if (vssTestFail(L"start")) return E_FAIL;
+    if (vssTestFail(L"inprogress")) return SK_VSS_E_SET_IN_PROGRESS;
+    step = L"AddToSnapshotSet";
+    for (size_t i = 0; i < letters.size(); ++i) {
+        std::wstring root = letters[i] + L"\\";
+        if (FAILED(hr = g.bc->AddToSnapshotSet((VSS_PWSZ)root.c_str(), GUID_NULL, &ids[i]))) return hr;
+    }
+    if (vssTestFail(L"add")) return E_FAIL;
+    step = L"PrepareForBackup";         if (FAILED(hr = g.bc->PrepareForBackup(&a.a)) || FAILED(hr = a.wait())) return hr;
+    if (vssTestFail(L"prepare")) return E_FAIL;
+    pr(L"Creating VSS snapshot of"); for (auto& l : letters) pr(L" %ls", l.c_str()); pr(L" ...\n");
+    step = L"DoSnapshotSet";
+    hr = g.bc->DoSnapshotSet(&a.a);
+    if (SUCCEEDED(hr)) g.made();        // the snapshot may exist even when the wait below fails: delete it then too
+    if (FAILED(hr) || FAILED(hr = a.wait())) return hr;
+    if (vssTestFail(L"do")) return E_FAIL;
+    step = L"GetSnapshotProperties";
+    devices.clear();
+    for (auto& id : ids) {
+        VSS_SNAPSHOT_PROP p;
+        if (FAILED(hr = g.bc->GetSnapshotProperties(id, &p))) return hr;
+        devices.push_back(p.m_pwszSnapshotDeviceObject);
+        if (pFreeProps) pFreeProps(&p); else CoTaskMemFree(p.m_pwszSnapshotDeviceObject);
+    }
+    if (vssTestFail(L"after")) return E_FAIL;
+    g.commit(out);
+    return S_OK;
+}
+// with one retry when another snapshot set is still in progress (0x80042316)
+static HRESULT vssBuildSetRetry(const std::vector<std::wstring>& letters, Shadow& out, std::vector<std::wstring>& devices, const wchar_t*& step) {
+    HRESULT hr = vssBuildSet(letters, out, devices, step);
+    if (hr == SK_VSS_E_SET_IN_PROGRESS) {
+        pr(L"VSS: another snapshot is still being made on this PC (0x80042316). Waiting 10 seconds, then trying once more...\n");
+        appendLog(L"snapshot.log", nowText() + L"  VSS busy (0x80042316) at " + step + L", retried once after 10 s");
+        Sleep(10000);
+        hr = vssBuildSet(letters, out, devices, step);
+    }
+    return hr;
+}
+// snapshot of one drive. false = failed (message printed, nothing left behind)
+static bool vssCreate(const std::wstring& letter, Shadow& s) {
+    std::vector<std::wstring> devs; const wchar_t* step = L"";
+    HRESULT hr = vssBuildSetRetry({letter}, s, devs, step);
+    if (FAILED(hr)) {
+        if (hr == REGDB_E_CLASSNOTREG && wcscmp(step, L"CreateVssBackupComponents") == 0 && !s.bc) epr(L"ERROR: VSS is not available on this system.\n");
+        else if (wcscmp(step, L"CreateVssBackupComponents") == 0) epr(L"ERROR: CreateVssBackupComponents (run as Administrator, use the build matching Windows bitness) (HRESULT 0x%08lX)\n", (unsigned long)hr);
+        else epr(L"ERROR: %ls (HRESULT 0x%08lX)%ls\n", step, (unsigned long)hr, hr == SK_VSS_E_SET_IN_PROGRESS ? L" - another program is making a VSS snapshot; try again later" : L"");
+        return false;
+    }
+    s.device = devs.empty() ? L"" : devs[0];
+    return true;
+}
+// success: tell VSS the backup is complete, then release (the non-persistent snapshot is deleted here)
+static void vssFinish(Shadow& s) {
+    if (!s.bc) return;
+    vssLiveTake(s.bc);
+    AsyncRef a;
+    if (SUCCEEDED(s.bc->BackupComplete(&a.a))) { HRESULT hr = a.wait(); if (FAILED(hr)) epr(L"warning: VSS BackupComplete (HRESULT 0x%08lX)\n", (unsigned long)hr); }
+    s.bc->Release();
+    s.bc = nullptr; s.state = 0;
+}
+// failure after the snapshot was made: abort + delete the set + release
+static void vssDiscard(Shadow& s) {
+    if (!s.bc) return;
+    vssLiveTake(s.bc);
+    vssDiscardRaw(s.bc, s.setId, s.state);
+    s.bc = nullptr; s.state = 0;
+}
 // ---------------------------------------------------------------- 0.5b compression levels (zstd)
 static int levelValue(const std::wstring& name) {
     std::wstring n = lower(name);
@@ -2604,10 +2766,11 @@ static int cmdCreate(const std::wstring& vol, const std::wstring& storeOpt, int 
         }
         pr(L"Volume %ls locked (no VSS).\n", letter.c_str());
     } else {
-        s = vssCreate(letter);
+        if (!vssCreate(letter, s)) { SecureZeroMemory(mk, 32); return 3; }   // vss fix: nothing left behind; "create C: D:" goes on with D:
         if (!g_opt.signal.empty()) { HANDLE e = OpenEventW(EVENT_MODIFY_STATE, FALSE, g_opt.signal.c_str()); if (e) { SetEvent(e); CloseHandle(e); } }   // 0.5c watcher
         hv = CreateFileW(s.device.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-        if (hv == INVALID_HANDLE_VALUE) die(L"open snapshot device");
+        if (hv == INVALID_HANDLE_VALUE) die(L"open snapshot device");   // die() aborts + deletes the live set first (skVssEmergency)
+        if (vssTestFail(L"image")) die(L"(test) simulated failure while writing the image", ERROR_DISK_FULL);
     }
     { DWORD b0 = 0; DeviceIoControl(hv, FSCTL_ALLOW_EXTENDED_DASD_IO, nullptr, 0, nullptr, 0, &b0, nullptr); }
 
@@ -5816,35 +5979,12 @@ static void clPrivileges() {
     CloseHandle(tok);
 }
 // one VSS snapshot set for several drive letters; devices[i] = shadow device of roots[i]
+// vss fix: built by vssBuildSetRetry (RAII guard: a failed set is aborted, never left in progress)
 static bool clVssSet(const std::vector<std::wstring>& letters, Shadow& s, std::vector<std::wstring>& devices) {
-    HMODULE hv = LoadLibraryW(L"vssapi.dll");
-    PFN_CreateVBC pCreate = hv ? (PFN_CreateVBC)GetProcAddress(hv, "CreateVssBackupComponentsInternal") : nullptr;
-    pFreeProps = hv ? (PFN_FreeProps)GetProcAddress(hv, "VssFreeSnapshotPropertiesInternal") : nullptr;
-    if (!pCreate) { epr(L"ERROR: VSS is not available here%ls.\n", isWow64() ? L" (32-bit SnapKit on 64-bit Windows: use snapkit64)" : L""); return false; }
-    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED); (void)hr;
-    CoInitializeSecurity(nullptr, -1, nullptr, nullptr, RPC_C_AUTHN_LEVEL_PKT_PRIVACY, RPC_C_IMP_LEVEL_IDENTIFY, nullptr, EOAC_DYNAMIC_CLOAKING, nullptr);
-    auto fail = [&](const wchar_t* step, HRESULT h) { epr(L"ERROR: VSS %ls failed (HRESULT 0x%08lX)%ls\n", step, (unsigned long)h, isWow64() ? L" - use snapkit64 on 64-bit Windows" : L""); return false; };
-    if (FAILED(hr = pCreate(&s.bc))) return fail(L"CreateVssBackupComponents", hr);
-    if (FAILED(hr = s.bc->InitializeForBackup())) return fail(L"InitializeForBackup", hr);
-    if (FAILED(hr = s.bc->SetBackupState(false, false, VSS_BT_COPY, false))) return fail(L"SetBackupState", hr);
-    auto wait = [&](IVssAsync* a) -> HRESULT { if (!a) return S_OK; HRESULT w = a->Wait(), st = S_OK; if (SUCCEEDED(w)) a->QueryStatus(&st, nullptr); a->Release(); return FAILED(w) ? w : st; };
-    IVssAsync* a = nullptr;
-    if (FAILED(hr = s.bc->GatherWriterMetadata(&a)) || FAILED(hr = wait(a))) return fail(L"GatherWriterMetadata", hr);
-    VSS_ID setId; std::vector<VSS_ID> ids(letters.size());
-    if (FAILED(hr = s.bc->StartSnapshotSet(&setId))) return fail(L"StartSnapshotSet", hr);
-    for (size_t i = 0; i < letters.size(); ++i) {
-        std::wstring root = letters[i] + L"\\";
-        if (FAILED(hr = s.bc->AddToSnapshotSet((VSS_PWSZ)root.c_str(), GUID_NULL, &ids[i]))) return fail(L"AddToSnapshotSet", hr);
-    }
-    if (FAILED(hr = s.bc->PrepareForBackup(&a)) || FAILED(hr = wait(a))) return fail(L"PrepareForBackup", hr);
-    if (FAILED(hr = s.bc->DoSnapshotSet(&a)) || FAILED(hr = wait(a))) return fail(L"DoSnapshotSet", hr);
-    devices.clear();
-    for (auto& id : ids) {
-        VSS_SNAPSHOT_PROP p;
-        if (FAILED(hr = s.bc->GetSnapshotProperties(id, &p))) return fail(L"GetSnapshotProperties", hr);
-        devices.push_back(p.m_pwszSnapshotDeviceObject);
-        if (pFreeProps) pFreeProps(&p); else CoTaskMemFree(p.m_pwszSnapshotDeviceObject);
-    }
+    const wchar_t* step = L"";
+    HRESULT hr = vssBuildSetRetry(letters, s, devices, step);
+    if (hr == REGDB_E_CLASSNOTREG && !s.bc && wcscmp(step, L"CreateVssBackupComponents") == 0) { epr(L"ERROR: VSS is not available here%ls.\n", isWow64() ? L" (32-bit SnapKit on 64-bit Windows: use snapkit64)" : L""); return false; }
+    if (FAILED(hr)) { epr(L"ERROR: VSS %ls failed (HRESULT 0x%08lX)%ls\n", step, (unsigned long)hr, isWow64() ? L" - use snapkit64 on 64-bit Windows" : L""); return false; }
     return true;
 }
 static wchar_t clFreeLetter(wchar_t after = L'F') {
@@ -5997,8 +6137,7 @@ static int cmdClone(int src, int dst, bool yes) {
     Shadow sh; std::vector<std::wstring> devs, lets; std::vector<size_t> who;
     for (size_t i = 0; i < parts.size(); ++i) if (parts[i].ntfs && !parts[i].letter.empty() && !g_opt.novss) { lets.push_back(parts[i].letter); who.push_back(i); }
     if (!lets.empty()) {
-        pr(L"Creating VSS snapshot of"); for (auto& l : lets) pr(L" %ls", l.c_str()); pr(L" ...\n");
-        if (!clVssSet(lets, sh, devs)) { CloseHandle(hs); vssFinish(sh); return 3; }
+        if (!clVssSet(lets, sh, devs)) { CloseHandle(hs); vssDiscard(sh); return 3; }
         for (size_t k = 0; k < who.size(); ++k) { parts[who[k]].readDev = devs[k]; parts[who[k]].viaVss = true; }
     }
     std::vector<HANDLE> locks;
@@ -6009,7 +6148,7 @@ static int cmdClone(int src, int dst, bool yes) {
                 HANDLE hl = CreateFileW(p.readDev.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
                 DWORD br; if (hl == INVALID_HANDLE_VALUE || !DeviceIoControl(hl, FSCTL_LOCK_VOLUME, nullptr, 0, nullptr, 0, &br, nullptr)) {
                     if (hl != INVALID_HANDLE_VALUE) CloseHandle(hl);
-                    for (auto x : locks) CloseHandle(x); vssFinish(sh); CloseHandle(hs);
+                    for (auto x : locks) CloseHandle(x); vssDiscard(sh); CloseHandle(hs);
                     epr(L"ERROR: --novss: drive %ls is in use and cannot be locked - run without --novss (VSS).\n", p.letter.c_str()); return 34;
                 }
                 locks.push_back(hl);
@@ -6018,9 +6157,9 @@ static int cmdClone(int src, int dst, bool yes) {
         HANDLE hv = CreateFileW(p.readDev.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
         bool ok = hv != INVALID_HANDLE_VALUE && clNtfsScan(hv, p);
         if (hv != INVALID_HANDLE_VALUE) CloseHandle(hv);
-        if (!ok) { for (auto x : locks) CloseHandle(x); vssFinish(sh); CloseHandle(hs); epr(L"ERROR: cannot read the NTFS bitmap of %ls.\n", p.letter.empty() ? p.vol.c_str() : p.letter.c_str()); return 34; }
+        if (!ok) { for (auto x : locks) CloseHandle(x); vssDiscard(sh); CloseHandle(hs); epr(L"ERROR: cannot read the NTFS bitmap of %ls.\n", p.letter.empty() ? p.vol.c_str() : p.letter.c_str()); return 34; }
     }
-    if ((prc = plan(why)) != 0) { for (auto x : locks) CloseHandle(x); vssFinish(sh); CloseHandle(hs); epr(L"ERROR: cannot clone: %ls.\n", why.c_str()); return prc; }
+    if ((prc = plan(why)) != 0) { for (auto x : locks) CloseHandle(x); vssDiscard(sh); CloseHandle(hs); epr(L"ERROR: cannot clone: %ls.\n", why.c_str()); return prc; }
     // 2. take the target offline and give it an empty partition table (data is written before the partitions exist)
     std::vector<HANDLE> dlocks;
     for (auto& v : enumVolumes()) {
@@ -6030,14 +6169,14 @@ static int cmdClone(int src, int dst, bool yes) {
         DWORD br; DeviceIoControl(hv, FSCTL_LOCK_VOLUME, nullptr, 0, nullptr, 0, &br, nullptr); DeviceIoControl(hv, FSCTL_DISMOUNT_VOLUME, nullptr, 0, nullptr, 0, &br, nullptr);
         dlocks.push_back(hv);
     }
-    HANDLE hd; if (!clDiskOpen(dst, true, hd)) { for (auto x : dlocks) CloseHandle(x); for (auto x : locks) CloseHandle(x); vssFinish(sh); CloseHandle(hs); epr(L"ERROR: cannot open disk %d for writing.\n", dst); return 34; }
+    HANDLE hd; if (!clDiskOpen(dst, true, hd)) { for (auto x : dlocks) CloseHandle(x); for (auto x : locks) CloseHandle(x); vssDiscard(sh); CloseHandle(hs); epr(L"ERROR: cannot open disk %d for writing.\n", dst); return 34; }
     DWORD br = 0;
     DeviceIoControl(hd, IOCTL_DISK_DELETE_DRIVE_LAYOUT, nullptr, 0, nullptr, 0, &br, nullptr);
     CREATE_DISK cd{}; GUID diskId{}; DWORD sig = 0;
     CoCreateGuid(&diskId); { GUID t; CoCreateGuid(&t); sig = t.Data1 ? t.Data1 : 0x534B4331; }
     if (gpt) { cd.PartitionStyle = PARTITION_STYLE_GPT; cd.Gpt.DiskId = diskId; cd.Gpt.MaxPartitionCount = 128; }
     else { cd.PartitionStyle = PARTITION_STYLE_MBR; cd.Mbr.Signature = sig; }
-    auto bail = [&](const wchar_t* what) { DWORD e = GetLastError(); for (auto x : dlocks) CloseHandle(x); for (auto x : locks) CloseHandle(x); CloseHandle(hd); vssFinish(sh); CloseHandle(hs); epr(L"ERROR: %ls (code %lu).\n", what, e); return 34; };
+    auto bail = [&](const wchar_t* what) { DWORD e = GetLastError(); for (auto x : dlocks) CloseHandle(x); for (auto x : locks) CloseHandle(x); CloseHandle(hd); vssDiscard(sh); CloseHandle(hs); epr(L"ERROR: %ls (code %lu).\n", what, e); return 34; };
     if (!DeviceIoControl(hd, IOCTL_DISK_CREATE_DISK, &cd, sizeof(cd), nullptr, 0, &br, nullptr)) return bail(L"cannot initialise the target disk");
     DeviceIoControl(hd, IOCTL_DISK_UPDATE_PROPERTIES, nullptr, 0, nullptr, 0, &br, nullptr);
     for (auto x : dlocks) CloseHandle(x); dlocks.clear();
