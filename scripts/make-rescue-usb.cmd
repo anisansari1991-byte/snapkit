@@ -9,6 +9,9 @@ rem    --default-store  disks of 16 GB+ also get an NTFS "SNAPDATA" part for sna
 rem                     this makes it the place new snapshots are saved
 rem  THE WHOLE USB DISK IS ERASED. Boot from it when the PC's hard disk has failed.
 rem ==========================================================================
+rem sec fix 2: never run a program from the current folder (it may be a folder a normal user can write)
+set NoDefaultCurrentDirectoryInExePath=1
+cd /d "%SystemRoot%\System32"
 net session >nul 2>&1 || (echo Run as Administrator. & exit /b 1)
 set EXE=snapkit32.exe
 set BOOTEFI=bootia32.efi
@@ -45,7 +48,9 @@ for %%L in (R Q P O N M L K J I H) do if not exist %%L:\ (if not defined RL (set
 set SPLIT=
 if %SIZE_MB% GEQ 16000 set SPLIT=1
 
-set DP=%TEMP%\sk_usb_dp.txt
+rem sec fix 2: diskpart script next to this script (the admin-only SnapKit program folder), random name, not in %TEMP%
+set DP=%~dp0sk_usb_dp_%RANDOM%%RANDOM%.txt
+if exist "%DP%" del /f /q "%DP%"
 (
  echo select disk %DISK%
  echo clean

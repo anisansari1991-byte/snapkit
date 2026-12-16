@@ -8,16 +8,25 @@ rem    x86 : ADK for Windows 10 version 2004 (last one with 32-bit WinPE)
 rem  Open "Deployment and Imaging Tools Environment" as Administrator, then:
 rem      build-winpe.cmd amd64      or      build-winpe.cmd x86
 rem ==========================================================================
+setlocal
+set NoDefaultCurrentDirectoryInExePath=1
 set ARCH=%~1
 if "%ARCH%"=="" set ARCH=amd64
 set EXE=snapkit64.exe
 set BOOT=skboot64.exe
 if /i "%ARCH%"=="x86" (set EXE=snapkit32.exe& set BOOT=skboot32.exe)
-set WORK=C:\SnapKitPE_%ARCH%
 set HERE=%~dp0
-if exist "%WORK%" rmdir /s /q "%WORK%"
-call copype %ARCH% "%WORK%" || exit /b 1
-dism /Mount-Image /ImageFile:"%WORK%\media\sources\boot.wim" /Index:1 /MountDir:"%WORK%\mount" || exit /b 1
+rem sec fix 2 (audit H1): never the old fixed C:\SnapKitPE_<arch> (a normal user could make it first, or edit the mounted
+rem image there, since new folders in C:\ give Authenticated Users write access). A NEW folder with a random name in
+rem %SystemRoot%\Temp, made admin-only (SYSTEM + Administrators, protected) before anything goes into it; mkdir fails
+rem if the name exists. Deleted at the end, also after a failure (the image is unmounted with /Discard first).
+set WROOT=
+for /l %%i in (1,1,8) do if not defined WROOT call :mkwork
+if not defined WROOT (echo Could not create a private work folder in %SystemRoot%\Temp. & exit /b 1)
+set WORK=%WROOT%\pe
+call copype %ARCH% "%WORK%" || goto :fail
+dism /Mount-Image /ImageFile:"%WORK%\media\sources\boot.wim" /Index:1 /MountDir:"%WORK%\mount" || goto :fail
+set MOUNTED=1
 copy /y "%HERE%..\bin\%EXE%" "%WORK%\mount\Windows\System32\snapkit.exe"
 copy /y "%HERE%restore-menu.cmd" "%WORK%\mount\Windows\System32\restore-menu.cmd"
 copy /y "%HERE%rescue.cmd" "%WORK%\mount\Windows\System32\rescue.cmd"
@@ -35,8 +44,25 @@ for %%f in (segoeui.ttf segoeuib.ttf tahoma.ttf tahomabd.ttf arial.ttf) do if ex
  echo wpeinit
  echo restore-start.cmd
 ) > "%WORK%\mount\Windows\System32\startnet.cmd"
-dism /Unmount-Image /MountDir:"%WORK%\mount" /Commit || exit /b 1
+dism /Unmount-Image /MountDir:"%WORK%\mount" /Commit || goto :fail
+set MOUNTED=
 mkdir "%HERE%..\dist\%ARCH%" 2>nul
-copy /y "%WORK%\media\sources\boot.wim" "%HERE%..\dist\%ARCH%\boot.wim"
-copy /y "%WORK%\media\Boot\boot.sdi"    "%HERE%..\dist\%ARCH%\boot.sdi"
+copy /y "%WORK%\media\sources\boot.wim" "%HERE%..\dist\%ARCH%\boot.wim" || goto :fail
+copy /y "%WORK%\media\Boot\boot.sdi"    "%HERE%..\dist\%ARCH%\boot.sdi" || goto :fail
+rmdir /s /q "%WROOT%"
 echo Done: dist\%ARCH%\boot.wim and boot.sdi
+exit /b 0
+
+:fail
+if defined MOUNTED dism /Unmount-Image /MountDir:"%WORK%\mount" /Discard
+rmdir /s /q "%WROOT%" 2>nul
+echo Build failed - nothing was written to dist.
+exit /b 1
+
+:mkwork
+set W=%SystemRoot%\Temp\SnapKitPE-%RANDOM%%RANDOM%%RANDOM%%RANDOM%
+mkdir "%W%" 2>nul || exit /b 0
+icacls "%W%" /setowner *S-1-5-32-544 >nul 2>&1
+icacls "%W%" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F >nul || (rmdir "%W%" & exit /b 0)
+set WROOT=%W%
+exit /b 0

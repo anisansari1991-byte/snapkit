@@ -44,6 +44,7 @@ x86_64-w64-mingw32-g++ $CXXFLAGS tools/skreset/skreset.cpp src/sk_crypto.cpp -o 
 x86_64-w64-mingw32-g++ $CXXFLAGS tools/sklicense/sklicense.cpp src/sk_crypto.cpp -o "$OUT/sklicense.exe" -lbcrypt -lcrypt32
 # One-file installer (32-bit, runs on 32 and 64-bit Windows); embeds the engines, the 32-bit GUI, the boot screens and the scripts
 (cd src && i686-w64-mingw32-windres setup.rc -O coff -o ../setup_res.o)
-i686-w64-mingw32-g++ $CXXFLAGS src/setup.cpp setup_res.o -o "$OUT/SnapKitSetup.exe" -ladvapi32
+# sec fix 2: setup checks every unpacked file (SHA-256 from sk_crypto) and the owner of boot.wim next to it (netapi32)
+i686-w64-mingw32-g++ $CXXFLAGS src/setup.cpp src/sk_crypto.cpp setup_res.o -o "$OUT/SnapKitSetup.exe" -ladvapi32 -lbcrypt -lcrypt32 -lnetapi32
 rm -f setup_res.o
 ls -la "$OUT"

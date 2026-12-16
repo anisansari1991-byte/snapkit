@@ -10,8 +10,18 @@
 //           menu is added with Windows' built-in DISM, and the result is used. No ADK needed.
 //   3. Runs install.cmd (hidden SNAPSTORE partition, boot entry, first snapshot).
 //   4. Optionally schedules a daily snapshot and trusts the SnapKit certificate.
+//
+// sec fix 2 (security audit 2026-12-15, H1): everything is unpacked into a NEW folder with a random name under
+// %SystemRoot%\Temp that is created admin-only (protected DACL: SYSTEM + Administrators) in the same call that makes it,
+// and never into a fixed folder such as the old C:\SnapKitSetup.tmp that a normal user could make first. Every unpacked
+// file is checked against the SHA-256 of the copy inside this exe right after it is written and again just before
+// anything from the folder runs or the restore image is saved. The folder is held open so it cannot be renamed or
+// replaced, links are never followed, and it is deleted at the end (also after a failure). Child programs never start
+// from the current folder, and DLLs load only from System32.
 #include <windows.h>
 #include <winioctl.h>
+#include <sddl.h>
+#include <lm.h>
 #include <cstdio>
 #include <cstdint>
 #include <string>
@@ -21,6 +31,7 @@
 #include <cstdlib>
 #include <cwctype>
 #include "setup_res.h"
+#include "sk_crypto.h"
 
 using std::wstring;
 
@@ -55,7 +66,9 @@ static void outw(const wchar_t* fmt, ...) {
 }
 #define wprintf outw
 static void pauseI() { if (!g_silent) system("pause"); }
+static void cleanupWork();
 static int finish(int code) {
+    cleanupWork();
     if (g_silent || g_dry) wprintf(L"SnapKit Setup finished with exit code %d.\n", code);
     if (g_logf) { fclose(g_logf); g_logf = nullptr; }
     return code;
@@ -136,7 +149,8 @@ static wstring ask(const wchar_t* prompt, const wchar_t* def, const wchar_t* key
 }
 
 // Run a command line, show its output live, return the exit code. Output optionally captured.
-static DWORD run(const wstring& cmdline, wstring* out = nullptr, bool echo = true) {
+static DWORD run(const wstring& cmdline, wstring* out = nullptr, bool echo = true);
+static DWORD run(const wstring& cmdline, wstring* out, bool echo) {
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     HANDLE rd = nullptr, wr = nullptr;
     CreatePipe(&rd, &wr, &sa, 0);
@@ -169,17 +183,6 @@ static DWORD run(const wstring& cmdline, wstring* out = nullptr, bool echo = tru
     return code;
 }
 
-static bool extractRes(int id, const wstring& path) {
-    HRSRC r = FindResourceW(nullptr, MAKEINTRESOURCEW(id), (LPCWSTR)RT_RCDATA);
-    if (!r) return false;
-    HGLOBAL g = LoadResource(nullptr, r); DWORD sz = SizeofResource(nullptr, r);
-    const void* p = LockResource(g);
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    DWORD w = 0; BOOL ok = WriteFile(h, p, sz, &w, nullptr); CloseHandle(h);
-    return ok && w == sz;
-}
-
 static bool writeText(const wstring& path, const std::string& text) {
     HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
@@ -203,6 +206,230 @@ static bool isAdmin() {
         CheckTokenMembership(nullptr, admins, &member); FreeSid(admins);
     }
     return member != FALSE;
+}
+
+// ---- sec fix 2 (H1): private work folder, checked payloads, trusted inputs ------------------
+static wstring g_work;                              // the random admin-only work folder (empty = none yet)
+static HANDLE  g_workH = INVALID_HANDLE_VALUE;      // held open without delete sharing: nobody can rename or replace it
+static wstring g_mounted;                           // DISM mount folder while an image may be mounted (discarded on failure)
+struct Payload { wstring path; uint8_t sha[32]; };
+static std::vector<Payload> g_payloads;             // files unpacked into the work folder, re-checked before anything runs
+
+static bool sidIs(PSID s, WELL_KNOWN_SID_TYPE t) {
+    BYTE b[SECURITY_MAX_SID_SIZE]; DWORD n = sizeof(b);
+    return s && IsValidSid(s) && CreateWellKnownSid(t, nullptr, b, &n) && EqualSid(s, (PSID)b);
+}
+static wstring sidName(PSID s) {
+    wchar_t n[256], d[256]; DWORD nn = 256, dn = 256; SID_NAME_USE u;
+    if (s && LookupAccountSidW(nullptr, s, n, &nn, d, &dn, &u)) return wstring(d) + L"\\" + n;
+    LPWSTR p = nullptr; wstring r = L"unknown account"; if (s && ConvertSidToStringSidW(s, &p)) { r = p; LocalFree(p); } return r;
+}
+// owner that may own files setup uses: SYSTEM, Administrators, TrustedInstaller, the account running setup,
+// or an account in the local Administrators group (nested groups such as Domain Admins included)
+static bool trustedOwner(PSID o) {
+    if (!o || !IsValidSid(o)) return false;
+    if (sidIs(o, WinLocalSystemSid) || sidIs(o, WinBuiltinAdministratorsSid)) return true;
+    PSID ti = nullptr;
+    if (ConvertStringSidToSidW(L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", &ti)) { bool e = EqualSid(o, ti) != 0; LocalFree(ti); if (e) return true; }
+    HANDLE t; if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t)) {
+        BYTE b[512]; DWORD n = 0; bool me = GetTokenInformation(t, TokenUser, b, sizeof(b), &n) && EqualSid(o, ((TOKEN_USER*)b)->User.Sid);
+        CloseHandle(t); if (me) return true;
+    }
+    bool adm = false;
+    wchar_t name[256], dom[256], ba[256], bd[256]; DWORD nn = 256, dn = 256, bn = 256, bdn = 256; SID_NAME_USE use, u2;
+    BYTE bsid[SECURITY_MAX_SID_SIZE]; DWORD bs = sizeof(bsid);
+    if (LookupAccountSidW(nullptr, o, name, &nn, dom, &dn, &use) && use == SidTypeUser &&
+        CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, bsid, &bs) && LookupAccountSidW(nullptr, bsid, ba, &bn, bd, &bdn, &u2)) {
+        wstring acct = wstring(dom) + L"\\" + name;
+        LOCALGROUP_USERS_INFO_0* g = nullptr; DWORD rd = 0, tot = 0;
+        if (NetUserGetLocalGroups(nullptr, acct.c_str(), 0, LG_INCLUDE_INDIRECT, (LPBYTE*)&g, MAX_PREFERRED_LENGTH, &rd, &tot) == NERR_Success && g) {
+            for (DWORD i = 0; i < rd; ++i) if (g[i].lgrui0_name && _wcsicmp(g[i].lgrui0_name, ba) == 0) adm = true;
+            NetApiBufferFree(g);
+        }
+    }
+    return adm;
+}
+static bool handleSd(HANDLE h, std::vector<BYTE>& sd) {
+    DWORD need = 0; sd.assign(1024, 0);
+    if (GetKernelObjectSecurity(h, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, sd.data(), (DWORD)sd.size(), &need)) return true;
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || !need) return false;
+    sd.assign(need, 0);
+    return GetKernelObjectSecurity(h, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, sd.data(), (DWORD)sd.size(), &need) != 0;
+}
+static PSID sdOwner(std::vector<BYTE>& sd) { PSID o = nullptr; BOOL d = FALSE; return GetSecurityDescriptorOwner(sd.data(), &o, &d) ? o : nullptr; }
+// protected DACL whose allow entries are only SYSTEM and Administrators
+static bool sdAdminOnly(std::vector<BYTE>& sd) {
+    SECURITY_DESCRIPTOR_CONTROL c = 0; DWORD rev = 0;
+    if (!GetSecurityDescriptorControl(sd.data(), &c, &rev) || !(c & SE_DACL_PROTECTED)) return false;
+    BOOL present = FALSE, def = FALSE; PACL d = nullptr;
+    if (!GetSecurityDescriptorDacl(sd.data(), &present, &d, &def) || !present || !d) return false;
+    for (DWORD i = 0; i < d->AceCount; ++i) {
+        ACE_HEADER* h = nullptr; if (!GetAce(d, i, (LPVOID*)&h)) return false;
+        if (h->AceType == ACCESS_DENIED_ACE_TYPE) continue;
+        if (h->AceType != ACCESS_ALLOWED_ACE_TYPE) return false;
+        PSID s = (PSID)&((ACCESS_ALLOWED_ACE*)h)->SidStart;
+        if (!(sidIs(s, WinLocalSystemSid) || sidIs(s, WinBuiltinAdministratorsSid))) return false;
+    }
+    return true;
+}
+static wstring randHex(int bytes) {
+    std::vector<uint8_t> r(bytes);
+    if (!skc::randomBytes(r.data(), r.size())) return L"";
+    wstring s; wchar_t b[3]; for (auto c : r) { swprintf(b, 3, L"%02x", c); s += b; } return s;
+}
+// a NEW folder %SystemRoot%\Temp\SnapKitSetup-<32 hex>: created admin-only in one step (fails if the name exists),
+// then checked (not a link, owner trusted, protected SYSTEM + Administrators only) and held open
+static bool makeWorkDir(wstring& err) {
+    wstring base = g_win + L"\\Temp";
+    DWORD a = GetFileAttributesW(base.c_str());
+    if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY) || (a & FILE_ATTRIBUTE_REPARSE_POINT)) { err = base + L" is missing or is a link"; return false; }
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, FALSE};
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", SDDL_REVISION_1, &sa.lpSecurityDescriptor, nullptr)) { err = L"cannot build the folder permissions"; return false; }
+    wstring dir; bool made = false;
+    for (int i = 0; i < 8 && !made; ++i) {
+        wstring r = randHex(16); if (r.empty()) break;
+        dir = base + L"\\SnapKitSetup-" + r;
+        if (CreateDirectoryW(dir.c_str(), &sa)) made = true;
+        else if (GetLastError() != ERROR_ALREADY_EXISTS) break;   // a name that exists is never used: try another random one
+    }
+    LocalFree(sa.lpSecurityDescriptor);
+    if (!made) { err = L"cannot create a private work folder in " + base + L" (error " + std::to_wstring(GetLastError()) + L")"; return false; }
+    HANDLE h = CreateFileW(dir.c_str(), FILE_LIST_DIRECTORY | FILE_TRAVERSE | READ_CONTROL | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    BY_HANDLE_FILE_INFORMATION fi{}; std::vector<BYTE> sd;
+    bool ok = h != INVALID_HANDLE_VALUE && GetFileInformationByHandle(h, &fi) && !(fi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+           && handleSd(h, sd) && trustedOwner(sdOwner(sd)) && sdAdminOnly(sd);
+    if (!ok) { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); RemoveDirectoryW(dir.c_str()); err = L"the new work folder " + dir + L" is not private"; return false; }
+    g_work = dir; g_workH = h;
+    return true;
+}
+// delete a folder tree without ever following a link (a link itself is removed, never what it points to)
+static void wipeTree(const wstring& p, int depth) {
+    if (depth > 64) return;
+    WIN32_FIND_DATAW fd; HANDLE f = FindFirstFileW((p + L"\\*").c_str(), &fd);
+    if (f != INVALID_HANDLE_VALUE) {
+        do {
+            if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+            wstring c = p + L"\\" + fd.cFileName;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_READONLY) SetFileAttributesW(c.c_str(), fd.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY);
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) { if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) RemoveDirectoryW(c.c_str()); else DeleteFileW(c.c_str()); }
+            else if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) { wipeTree(c, depth + 1); RemoveDirectoryW(c.c_str()); }
+            else DeleteFileW(c.c_str());
+        } while (FindNextFileW(f, &fd));
+        FindClose(f);
+    }
+}
+static void cleanupWork() {
+    if (g_work.empty()) return;
+    bool keep = false;
+    if (!g_mounted.empty()) {   // a failed build may have left the image mounted: throw the changes away first
+        wstring o;
+        if (run(L"\"" + g_sys + L"\\dism.exe\" /Unmount-Wim /MountDir:\"" + g_mounted + L"\" /Discard", &o, false) != 0 && exists(g_mounted + L"\\Windows"))
+            keep = true;        // still mounted: never delete through a live mount
+        g_mounted.clear();
+    }
+    if (g_workH != INVALID_HANDLE_VALUE) { CloseHandle(g_workH); g_workH = INVALID_HANDLE_VALUE; }
+    if (!keep) { wipeTree(g_work, 0); RemoveDirectoryW(g_work.c_str()); }
+    if (exists(g_work)) wprintf(L"  note: the private setup folder %ls could not be removed completely (admin-only; safe to delete).\n", g_work.c_str());
+    g_work.clear(); g_payloads.clear();
+}
+static bool fileSha(const wstring& path, uint8_t out[32]) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION fi{};
+    if (!GetFileInformationByHandle(h, &fi) || (fi.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) { CloseHandle(h); return false; }
+    skc::Sha256 s; std::vector<uint8_t> b(1 << 20); DWORD n = 0;
+    while (ReadFile(h, b.data(), (DWORD)b.size(), &n, nullptr) && n) s.update(b.data(), n);
+    CloseHandle(h); s.final(out); return true;
+}
+// unpack one embedded file, then read it back: its SHA-256 must equal the copy inside this exe
+static bool extractChecked(int id, const wstring& path, std::vector<Payload>* list = &g_payloads) {
+    HRSRC r = FindResourceW(nullptr, MAKEINTRESOURCEW(id), (LPCWSTR)RT_RCDATA);
+    if (!r) return false;
+    HGLOBAL g = LoadResource(nullptr, r); DWORD sz = SizeofResource(nullptr, r);
+    const void* p = LockResource(g); if (!p) return false;
+    Payload pl; pl.path = path; skc::sha256(p, sz, pl.sha);
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD w = 0; BOOL ok = WriteFile(h, p, sz, &w, nullptr); CloseHandle(h);
+    uint8_t got[32];
+    if (!ok || w != sz || !fileSha(path, got) || !skc::ctEqual(got, pl.sha, 32)) { wprintf(L"  ! %ls does not match the copy inside SnapKitSetup.exe\n", path.c_str()); return false; }
+    if (list) list->push_back(pl);
+    return true;
+}
+static bool recheck(const std::vector<Payload>& list, const wchar_t* when) {
+    for (auto& pl : list) {
+        uint8_t got[32];
+        if (!fileSha(pl.path, got) || !skc::ctEqual(got, pl.sha, 32)) { wprintf(L"  ! %ls changed after it was unpacked (%ls) - stopped, nothing from it was run.\n", pl.path.c_str(), when); return false; }
+    }
+    return true;
+}
+// copy a file the admin put next to SnapKitSetup.exe (boot.wim / boot.sdi) into the work folder. The source is opened
+// once (no link followed, nobody may write, delete or rename it meanwhile), its owner must be trusted, and the copy is
+// read from that same open handle, so it cannot be swapped between the check and the copy.
+static bool copyTrusted(const wstring& src, const wstring& dst, wstring& why) {
+    HANDLE h = CreateFileW(src.c_str(), GENERIC_READ | READ_CONTROL, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (h == INVALID_HANDLE_VALUE) { why = L"cannot open it (error " + std::to_wstring(GetLastError()) + L")"; return false; }
+    BY_HANDLE_FILE_INFORMATION fi{}; std::vector<BYTE> sd;
+    if (!GetFileInformationByHandle(h, &fi) || (fi.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) { CloseHandle(h); why = L"it is a link"; return false; }
+    if (!handleSd(h, sd) || !trustedOwner(sdOwner(sd))) { why = L"it belongs to " + sidName(sdOwner(sd)) + L", not to an administrator"; CloseHandle(h); return false; }
+    HANDLE o = CreateFileW(dst.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (o == INVALID_HANDLE_VALUE) { CloseHandle(h); why = L"cannot write the copy"; return false; }
+    std::vector<uint8_t> b(1 << 20); DWORD n = 0, w = 0; bool ok = true;
+    while (ok && ReadFile(h, b.data(), (DWORD)b.size(), &n, nullptr) && n) ok = WriteFile(o, b.data(), n, &w, nullptr) && w == n;
+    CloseHandle(o); CloseHandle(h);
+    if (!ok) { DeleteFileW(dst.c_str()); why = L"copy failed"; }
+    return ok;
+}
+
+// Restore image check: while the image is mounted, a normal user who learned the random folder name could still create
+// files inside folders of the image that Windows lets everyone write to (for example Windows\Temp of the image), because
+// Windows lets every account pass through folders it cannot open. Such a file always belongs to that user's own account
+// (nobody can make a file owned by someone else), so before the image is saved every item in it must belong to
+// SYSTEM, TrustedInstaller / a service, a built-in group, or an administrator. Read with backup rights, links never followed.
+static void backupPriv(bool on) {
+    HANDLE t; if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &t)) return;
+    TOKEN_PRIVILEGES tp{}; tp.PrivilegeCount = 1;
+    if (LookupPrivilegeValueW(nullptr, SE_BACKUP_NAME, &tp.Privileges[0].Luid)) { tp.Privileges[0].Attributes = on ? SE_PRIVILEGE_ENABLED : 0; AdjustTokenPrivileges(t, FALSE, &tp, 0, nullptr, nullptr); }
+    CloseHandle(t);
+}
+static bool imageOwnerOk(PSID o, std::map<wstring, bool>& cache) {
+    if (!o || !IsValidSid(o)) return false;
+    PSID_IDENTIFIER_AUTHORITY a = GetSidIdentifierAuthority(o);
+    static const BYTE nt[6] = {0, 0, 0, 0, 0, 5};
+    if (memcmp(a->Value, nt, 6) == 0 && *GetSidSubAuthorityCount(o) >= 1 && *GetSidSubAuthority(o, 0) != 21) return true;   // SYSTEM, services, built-in groups
+    LPWSTR ss = nullptr; if (!ConvertSidToStringSidW(o, &ss)) return false;
+    wstring k = ss; LocalFree(ss);
+    auto it = cache.find(k); if (it != cache.end()) return it->second;
+    return cache[k] = trustedOwner(o);   // an account: only an administrator
+}
+static void scanImage(const wstring& dir, int depth, std::map<wstring, bool>& cache, std::vector<wstring>& bad, size_t& items) {
+    if (depth > 80 || bad.size() >= 20) return;
+    WIN32_FIND_DATAW fd; HANDLE f = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (f == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+        wstring c = dir + L"\\" + fd.cFileName; ++items;
+        HANDLE h = CreateFileW(c.c_str(), READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        std::vector<BYTE> sd; bool ok = false; wstring who = L"owner unreadable";
+        if (h != INVALID_HANDLE_VALUE) {
+            DWORD need = 0; sd.assign(256, 0);
+            bool got = GetKernelObjectSecurity(h, OWNER_SECURITY_INFORMATION, sd.data(), (DWORD)sd.size(), &need) != 0;
+            if (!got && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need) { sd.assign(need, 0); got = GetKernelObjectSecurity(h, OWNER_SECURITY_INFORMATION, sd.data(), (DWORD)sd.size(), &need) != 0; }
+            CloseHandle(h);
+            if (got) { PSID o = sdOwner(sd); ok = imageOwnerOk(o, cache); if (!ok) who = sidName(o); }
+        }
+        if (!ok) bad.push_back(c + L"  (" + who + L")");
+        else if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) scanImage(c, depth + 1, cache, bad, items);
+    } while (FindNextFileW(f, &fd) && bad.size() < 20);
+    FindClose(f);
+}
+// test hook (CI only sets it): wait after the mount until this file exists, so a test can act inside the mounted image
+static void testHold() {
+    wchar_t b[MAX_PATH] = {0};
+    if (!GetEnvironmentVariableW(L"SK_SETUP_TEST_HOLD", b, MAX_PATH) || !b[0]) return;
+    wprintf(L"  (test) holding until %ls exists\n", b);
+    for (int i = 0; i < 1200 && !exists(b); ++i) Sleep(500);
 }
 
 // ---- Build boot.wim from the PC's own WinRE --------------------------------------------
@@ -234,21 +461,25 @@ static bool buildFromWinRE(const wstring& work, const wstring& exeName, wstring&
     if (!ok) { wprintf(L"  ! copy of winre.wim failed (error %lu)\n", GetLastError()); return false; }
     SetFileAttributesW(wimOut.c_str(), FILE_ATTRIBUTE_NORMAL);
 
+    // sec fix 2: the mount folder is new, inside the private work folder (never an existing folder someone else made)
     wstring mnt = work + L"\\mount";
-    CreateDirectoryW(mnt.c_str(), nullptr);
+    if (!CreateDirectoryW(mnt.c_str(), nullptr)) { wprintf(L"  ! cannot create the mount folder %ls (error %lu)\n", mnt.c_str(), GetLastError()); return false; }
     wstring dism = L"\"" + g_sys + L"\\dism.exe\"";
     wprintf(L"  Mounting image (takes a minute)...\n");
+    g_mounted = mnt;   // from here a failure discards the mount before the folder is deleted
     if (run(dism + L" /Mount-Wim /WimFile:\"" + wimOut + L"\" /Index:1 /MountDir:\"" + mnt + L"\"") != 0) {
         wprintf(L"  ! DISM mount failed.\n"); return false;
     }
+    testHold();
     wstring s32 = mnt + L"\\Windows\\System32";
     bool x64 = exeName == L"snapkit64.exe";
-    bool good = extractRes(x64 ? IDR_SNAPKIT64 : IDR_SNAPKIT32, s32 + L"\\snapkit.exe")
-             && extractRes(IDR_RESTOREMENU, s32 + L"\\restore-menu.cmd")
-             && extractRes(IDR_RESCUE, s32 + L"\\rescue.cmd")
+    std::vector<Payload> img;   // files put into the image: checked when written and again right before the image is saved
+    bool good = extractChecked(x64 ? IDR_SNAPKIT64 : IDR_SNAPKIT32, s32 + L"\\snapkit.exe", &img)
+             && extractChecked(IDR_RESTOREMENU, s32 + L"\\restore-menu.cmd", &img)
+             && extractChecked(IDR_RESCUE, s32 + L"\\rescue.cmd", &img)
              // 0.6: simple picture screen (skboot.exe) started by restore-start.cmd; the text menu stays as the fallback
-             && extractRes(x64 ? IDR_SKBOOT64 : IDR_SKBOOT32, s32 + L"\\skboot.exe")
-             && extractRes(IDR_RESTSTART, s32 + L"\\restore-start.cmd");
+             && extractChecked(x64 ? IDR_SKBOOT64 : IDR_SKBOOT32, s32 + L"\\skboot.exe", &img)
+             && extractChecked(IDR_RESTSTART, s32 + L"\\restore-start.cmd", &img);
     // fonts with Arabic letters from this PC's own Windows, so Arabic never shows as boxes in the restore screen
     // (WinRE images often carry only Latin fonts); skboot loads them privately from System32\SnapKitFonts
     int fonts = 0;
@@ -262,8 +493,24 @@ static bool buildFromWinRE(const wstring& work, const wstring& exeName, wstring&
     if (exists(s32 + L"\\wpeinit.exe")) ini += "%SYSTEMROOT%\\System32\\wpeinit.exe\r\n";
     ini += "%SYSTEMROOT%\\System32\\cmd.exe, /c %SYSTEMROOT%\\System32\\restore-start.cmd\r\n";
     good = good && writeText(s32 + L"\\winpeshl.ini", ini);
+    if (good) {   // winpeshl.ini decides what runs at boot: read it back
+        Payload pl; pl.path = s32 + L"\\winpeshl.ini"; skc::sha256(ini.data(), ini.size(), pl.sha); img.push_back(pl);
+        good = recheck(img, L"before saving the restore image");
+        if (good) wprintf(L"  %zu SnapKit files in the restore image checked (SHA-256).\n", img.size());
+    }
+    if (good) {   // sec fix 2: nothing in the image may belong to a normal account
+        std::map<wstring, bool> cache; std::vector<wstring> bad; size_t items = 0;
+        backupPriv(true); scanImage(mnt, 0, cache, bad, items); backupPriv(false);
+        if (!bad.empty()) {
+            wprintf(L"  ! The restore image contains items that do not belong to Windows or an administrator - someone else\n"
+                    L"    wrote into it while it was being built. The image is thrown away:\n");
+            for (auto& b : bad) wprintf(L"      %ls\n", b.c_str());
+            good = false;
+        } else wprintf(L"  Restore image checked: %zu items, all owned by Windows or an administrator.\n", items);
+    }
     wprintf(L"  Saving image...\n");
     DWORD rc = run(dism + L" /Unmount-Wim /MountDir:\"" + mnt + L"\" " + (good ? L"/Commit" : L"/Discard"));
+    if (rc == 0) g_mounted.clear();
     RemoveDirectoryW(mnt.c_str());
     if (!good || rc != 0) { wprintf(L"  ! could not finish the restore image.\n"); return false; }
 
@@ -290,6 +537,14 @@ static int doUpdate(wstring dir) {
     while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/')) dir.pop_back();
     wprintf(L"SnapKit update %ls -> %ls\n", SETUP_VER, dir.c_str());
     if (!exists(dir + L"\\snapkit64.exe") && !exists(dir + L"\\snapkit32.exe")) { wprintf(L"  ! SnapKit is not installed in %ls - use the full setup.\n", dir.c_str()); return 11; }
+    {   // sec fix 2: the program folder must be a real folder (not a link) owned by an administrator
+        HANDLE h = CreateFileW(dir.c_str(), READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        BY_HANDLE_FILE_INFORMATION fi{}; std::vector<BYTE> sd;
+        bool ok = h != INVALID_HANDLE_VALUE && GetFileInformationByHandle(h, &fi) && !(fi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && handleSd(h, sd) && trustedOwner(sdOwner(sd));
+        wstring who = ok || sd.empty() ? L"" : sidName(sdOwner(sd));
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        if (!ok) { wprintf(L"  ! %ls is a link or is not owned by an administrator (%ls) - not updated.\n", dir.c_str(), who.c_str()); return 13; }
+    }
     Sleep(1500);   // let the engine that started this update exit
     struct F { int id; const wchar_t* name; bool always; } files[] = {
         {IDR_SNAPKIT32, L"snapkit32.exe", true}, {IDR_SNAPKIT64, L"snapkit64.exe", true}, {IDR_GUI, L"SnapKit.exe", true},
@@ -300,7 +555,8 @@ static int doUpdate(wstring dir) {
     for (auto& f : files) {
         wstring cur = dir + L"\\" + f.name, nw = cur + L".new", old = cur + L".old";
         if (!f.always && !exists(cur)) continue;
-        if (!extractRes(f.id, nw)) { wprintf(L"  ! could not unpack %ls\n", f.name); ok = false; break; }
+        DeleteFileW(nw.c_str());   // sec fix 2: written fresh and checked against the copy inside this exe before it replaces anything
+        if (!extractChecked(f.id, nw, nullptr)) { wprintf(L"  ! could not unpack %ls\n", f.name); DeleteFileW(nw.c_str()); ok = false; break; }
         DeleteFileW(old.c_str());
         bool had = exists(cur), moved = false;
         for (int t = 0; t < 20 && had && !moved; ++t) { moved = MoveFileExW(cur.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING) != 0; if (!moved) Sleep(500); }
@@ -335,6 +591,12 @@ static int doUpdate(wstring dir) {
 
 int wmain(int argc, wchar_t** argv) {
     SetConsoleTitleW(L"SnapKit Setup");
+    {   // sec fix 2: DLLs only from System32 (Windows 7 without KB2533623: unchanged), and cmd / child programs never look
+        // for a program in the current folder (it can be a normal user's Downloads folder when an admin approves the UAC prompt)
+        typedef BOOL (WINAPI *SddFn)(DWORD);
+        if (auto f = (SddFn)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetDefaultDllDirectories")) f(0x00000800 /*LOAD_LIBRARY_SEARCH_SYSTEM32*/);
+        SetEnvironmentVariableW(L"NoDefaultCurrentDirectoryInExePath", L"1");
+    }
     // ---- 0.6 switches: /silent /config <file> /log <file> /dryrun /makeconfig <file> /help ----
     wstring cfgPath, logPath, makeCfg, buildImg, updDir; bool help = false, update = false;
     for (int i = 1; i < argc; i++) {
@@ -351,6 +613,8 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"/help" || a == L"/?" || a == L"/h") help = true;
         else { fwprintf(stdout, L"Unknown option: %ls  (SnapKitSetup.exe /help)\n", argv[i]); return 10; }
     }
+    auto fullPath = [](wstring& p) { if (p.empty()) return; wchar_t b[MAX_PATH * 2]; DWORD n = GetFullPathNameW(p.c_str(), MAX_PATH * 2, b, nullptr); if (n && n < MAX_PATH * 2) p = b; };
+    fullPath(cfgPath); fullPath(logPath); fullPath(makeCfg); fullPath(buildImg); fullPath(updDir);   // before the current folder changes below
     if (!logPath.empty()) {
         g_logf = _wfopen(logPath.c_str(), L"wb");
         if (!g_logf) { fwprintf(stdout, L"Cannot write the log file %ls\n", logPath.c_str()); return 10; }
@@ -372,7 +636,8 @@ int wmain(int argc, wchar_t** argv) {
                 L"  SnapKitSetup.exe /buildimage <folder>    only build the restore system (boot.wim + boot.sdi) from this PC's\n"
                 L"      Windows Recovery image into <folder> (nothing is installed)\n"
                 L"  /dryrun  check the config and show what would be done, change nothing\n"
-                L"Exit codes: 0 ok, 1 not administrator, 2-4 install step failed, 5 first snapshot failed, 10 config error\n");
+                L"Exit codes: 0 ok, 1 not administrator, 2-4 install step failed, 5 first snapshot failed, 10 config error,\n"
+                L"  11-13 update: not installed / a file could not be replaced / program folder not safe (link or not admin-owned)\n");
         return finish(0);
     }
     if (!makeCfg.empty()) {
@@ -414,6 +679,7 @@ int wmain(int argc, wchar_t** argv) {
     g_os64 = si.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64;
     BOOL wow = FALSE; IsWow64Process(GetCurrentProcess(), &wow);
     g_sys = g_win + (wow ? L"\\Sysnative" : L"\\System32");
+    SetCurrentDirectoryW(g_win.c_str());   // sec fix 2: an admin-only current folder for every program started from here
     if (si.wProcessorArchitecture != PROCESSOR_ARCHITECTURE_AMD64 && si.wProcessorArchitecture != PROCESSOR_ARCHITECTURE_INTEL) {
         wprintf(L"This processor type is not supported (only x86 / x64).\n"); pauseI(); return finish(1);
     }
@@ -423,10 +689,15 @@ int wmain(int argc, wchar_t** argv) {
     wchar_t self[MAX_PATH]; GetModuleFileNameW(nullptr, self, MAX_PATH);
     wstring here = dirOf(self);
     if (!buildImg.empty()) {   // 0.6: restore image only (tests, spare Rescue USB images)
-        CreateDirectoryW(buildImg.c_str(), nullptr);
+        wstring err;   // sec fix 2: built in a private work folder, then only boot.wim + boot.sdi are copied to <folder>
+        if (!makeWorkDir(err)) { wprintf(L"  ! %ls\n", err.c_str()); return finish(3); }
+        wprintf(L"  Private work folder created (admin-only, random name, in %ls\\Temp).\n", g_win.c_str());
         wstring wim, sdi;
-        if (!buildFromWinRE(buildImg, exeName, wim, sdi)) return finish(3);
-        wprintf(L"Restore system built: %ls  %ls\n", wim.c_str(), sdi.c_str());
+        if (!buildFromWinRE(g_work, exeName, wim, sdi)) return finish(3);
+        CreateDirectoryW(buildImg.c_str(), nullptr);
+        wstring ow = buildImg + L"\\boot.wim", os = buildImg + L"\\boot.sdi";
+        if (!CopyFileW(wim.c_str(), ow.c_str(), FALSE) || !CopyFileW(sdi.c_str(), os.c_str(), FALSE)) { wprintf(L"  ! cannot copy the restore system to %ls (error %lu)\n", buildImg.c_str(), GetLastError()); return finish(3); }
+        wprintf(L"Restore system built: %ls  %ls\n", ow.c_str(), os.c_str());
         return finish(0);
     }
     if (update) return finish(doUpdate(updDir));   // 0.7 F2: automatic update - program files only
@@ -559,27 +830,45 @@ int wmain(int argc, wchar_t** argv) {
     if (_wcsicmp(ask(L"Type YES to continue", L"no", L"_yes").c_str(), L"YES") != 0) { wprintf(L"Cancelled.\n"); pauseI(); return finish(0); }
 
     // ---- 1. unpack --------------------------------------------------------------------
-    wstring work = drive + L":\\SnapKitSetup.tmp";   // NTFS folder on the local drive (DISM needs it)
-    CreateDirectoryW(work.c_str(), nullptr);
+    // sec fix 2 (H1): a NEW private folder with a random name, admin-only from the moment it exists (the old fixed
+    // <drive>:\SnapKitSetup.tmp could be made in advance by a normal user, who then owned it). An old folder of that name is never used.
     wprintf(L"\n[1/4] Unpacking files...\n");
+    {
+        wstring err;
+        if (!makeWorkDir(err)) { wprintf(L"  ! %ls\n", err.c_str()); pauseI(); return finish(2); }
+        wprintf(L"  Private work folder created (admin-only, random name, in %ls\\Temp).\n", g_win.c_str());
+    }
+    const wstring work = g_work;
     struct { int id; const wchar_t* name; } files[] = {
         {IDR_SNAPKIT32, L"snapkit32.exe"}, {IDR_SNAPKIT64, L"snapkit64.exe"}, {IDR_INSTALL, L"install.cmd"},
         {IDR_SNAPNOW, L"snapshot-now.cmd"}, {IDR_DAILY, L"schedule-daily.cmd"}, {IDR_UNINSTALL, L"uninstall.cmd"},
         {IDR_TRUST, L"trust-cert.cmd"}, {IDR_CER, L"SnapKit.cer"}, {IDR_RESTOREMENU, L"restore-menu.cmd"},
         {IDR_RESCUE, L"rescue.cmd"}, {IDR_MAKEUSB, L"make-rescue-usb.cmd"}, {IDR_GUI, L"SnapKit.exe"} };
-    for (auto& f : files) if (!extractRes(f.id, work + L"\\" + f.name)) { wprintf(L"  ! could not unpack %ls\n", f.name); pauseI(); return finish(2); }
+    for (auto& f : files) if (!extractChecked(f.id, work + L"\\" + f.name)) { wprintf(L"  ! could not unpack %ls\n", f.name); pauseI(); return finish(2); }
+    wprintf(L"  %zu files unpacked and checked (SHA-256 = the copy inside SnapKitSetup.exe).\n", g_payloads.size());
 
     // ---- 2. restore system ------------------------------------------------------------
     wstring wim, sdi;
+    bool given = false;
     if (exists(here + L"\\boot.wim") && exists(here + L"\\boot.sdi")) {
-        wprintf(L"\n[2/4] Using boot.wim + boot.sdi found next to SnapKitSetup.exe.\n");
-        wim = here + L"\\boot.wim"; sdi = here + L"\\boot.sdi";
-    } else if (!buildFromWinRE(work, exeName, wim, sdi)) { pauseI(); return finish(3); }
+        // sec fix 2: used only when an administrator owns both files; they are copied into the private folder first
+        wstring why;
+        if (copyTrusted(here + L"\\boot.wim", work + L"\\boot.wim", why) && copyTrusted(here + L"\\boot.sdi", work + L"\\boot.sdi", why)) {
+            wprintf(L"\n[2/4] Using boot.wim + boot.sdi found next to SnapKitSetup.exe (owned by an administrator).\n");
+            wim = work + L"\\boot.wim"; sdi = work + L"\\boot.sdi"; given = true;
+        } else {
+            wprintf(L"\n  ! boot.wim / boot.sdi next to SnapKitSetup.exe NOT used: %ls.\n"
+                    L"    Building the restore system from this PC instead.\n", why.c_str());
+            DeleteFileW((work + L"\\boot.wim").c_str()); DeleteFileW((work + L"\\boot.sdi").c_str());
+        }
+    }
+    if (!given && !buildFromWinRE(work, exeName, wim, sdi)) { pauseI(); return finish(3); }
 
     // ---- 3. install -------------------------------------------------------------------
     wprintf(L"\n[3/4] Installing (partition, boot menu, first snapshot - this can take a while)...\n");
     SetEnvironmentVariableW(L"SK_WIM", wim.c_str());
     SetEnvironmentVariableW(L"SK_SDI", sdi.c_str());
+    if (!recheck(g_payloads, L"before install.cmd")) { pauseI(); return finish(2); }   // sec fix 2: nothing changed since unpacking
     DWORD rc = run(L"\"" + g_sys + L"\\cmd.exe\" /c \"\"" + work + L"\\install.cmd\" " + drive + L" " + gb + L" \"" + protect + L"\" \"" + ext + L"\" " + mode + L"\"");
     if (rc == 5) { wprintf(L"\n  ! Installed, but the first snapshot failed (store too small?). Run uninstall.cmd and install again with a bigger store.\n"); pauseI(); return finish(5); }
     if (rc != 0) { wprintf(L"\n  ! install.cmd stopped with code %lu.\n", rc); pauseI(); return finish(4); }
@@ -602,10 +891,7 @@ int wmain(int argc, wchar_t** argv) {
         } else wprintf(L"  15-day trial. Activate any time: open SnapKit and press \"Activate SnapKit\".\n");
     }
 
-    // clean temp files (keep nothing big behind)
-    for (auto& f : files) DeleteFileW((work + L"\\" + f.name).c_str());
-    DeleteFileW((work + L"\\boot.wim").c_str()); DeleteFileW((work + L"\\boot.sdi").c_str());
-    RemoveDirectoryW(work.c_str());
+    cleanupWork();   // sec fix 2: the whole private folder goes (finish() does this too after any failure)
 
     wprintf(L"\n==============================================\n"
             L" SnapKit is installed.\n"

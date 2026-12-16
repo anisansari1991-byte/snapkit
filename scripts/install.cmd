@@ -11,6 +11,9 @@ rem  SnapKit - Developed by Anis Ansari - anis.ansari1991@gmail.com
 rem  Needs in the same folder: snapkit32.exe, snapkit64.exe,
 rem                            boot.wim + boot.sdi  (from build-winpe.cmd)
 rem ==========================================================================
+rem sec fix 2: never run a program from the current folder (it may be a folder a normal user can write)
+set NoDefaultCurrentDirectoryInExePath=1
+cd /d "%SystemRoot%\System32"
 net session >nul 2>&1 || (echo Run this as Administrator. & exit /b 1)
 if "%~2"=="" (echo Usage: install.cmd ^<drive-to-shrink^> ^<store-size-GB^> & exit /b 1)
 rem take only the letter: "C", "C:" and "C:\" all mean drive C (never use %~d1, it resolves "C" against the current folder)
@@ -41,7 +44,10 @@ bcdedit /enum {current} | find /i "winload.efi" >nul && set FW=UEFI
 echo Firmware: %FW%   Store letter (temporary): %LTR%:   Shrinking %SRC% by %~2 GB
 
 rem --- 1. shrink + create SNAPSTORE partition ----------------------------
-set DP=%TEMP%\snapkit_dp.txt
+rem sec fix 2: the diskpart script lives next to this script (SnapKitSetup: its private admin-only folder), never at a
+rem fixed name in %TEMP% (C:\Windows\Temp when run as SYSTEM) where a normal user could swap it before diskpart reads it
+set DP=%HERE%snapkit_dp_%RANDOM%%RANDOM%.txt
+if exist "%DP%" del /f /q "%DP%"
 (
  echo select volume %SRC:~0,1%
  echo shrink desired=%SIZEMB% minimum=%SIZEMB%
@@ -91,8 +97,8 @@ rem --- 4. hide the store partition ----------------------------------------
  rem last line: GPT only (on MBR it is a syntax error, which ends the script - nothing comes after it)
  echo gpt attributes=0x8000000000000001
 ) > "%DP%"
-diskpart /s "%DP%" > "%TEMP%\snapkit_hide.log" 2>&1
-if exist %LTR%:\ (echo WARNING: could not hide the store partition %LTR%: - see %TEMP%\snapkit_hide.log) else (echo Store partition hidden.)
+diskpart /s "%DP%" > "%ProgramFiles%\SnapKit\hide-store.log" 2>&1
+if exist %LTR%:\ (echo WARNING: could not hide the store partition %LTR%: - see %ProgramFiles%\SnapKit\hide-store.log) else (echo Store partition hidden.)
 del "%DP%"
 
 rem --- 5. where snapshots go + which drives -----------------------------------

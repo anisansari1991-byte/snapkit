@@ -1866,7 +1866,7 @@ static int keepSave(const std::wstring& root, const std::wstring& letter, const 
     ks.tmp = storeDir + L"\\keep.tmp";
     if (isUnc(storeDir) || freeBytesOf(storeDir) < ks.bytes + (64ull << 20)) {
         wchar_t t[MAX_PATH] = {0}; GetTempPathW(MAX_PATH, t);
-        std::wstring alt = std::wstring(t) + L"snapkit-keep.tmp";
+        std::wstring alt = std::wstring(t) + L"snapkit-keep-" + secRandHex(8) + L".tmp";   // sec fix 2: random name, never a fixed one in %TEMP%
         if (freeBytesOf(t) >= ks.bytes + (64ull << 20) && towupper(t[0]) != towupper(root[0])) ks.tmp = alt;
         else if (freeBytesOf(storeDir) < ks.bytes + (64ull << 20)) {
             epr(L"ERROR: the Keep files (%llu files, %ls) do not fit into the store. Free space, or restore with --no-keep.\n", (unsigned long long)ks.files, gb(ks.bytes).c_str());
@@ -3650,8 +3650,11 @@ static int createTask(const std::wstring& name, const std::wstring& trigger, con
         L"  </Settings>\r\n"
         L"  <Actions Context=\"Author\"><Exec><Command>" + xmlEsc(exe) + L"</Command><Arguments>" + xmlEsc(args) + L"</Arguments></Exec></Actions>\r\n"
         L"</Task>\r\n";
+    // sec fix 2 (H1): the task file goes to the admin-only ProgramData folder under a random name (never a fixed name in
+    // %TEMP%, which is C:\Windows\Temp for SYSTEM, where a normal user could plant or swap it before schtasks reads it)
     wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp);
-    std::wstring f = std::wstring(tmp) + L"snapkit-task.xml";
+    std::wstring pdt = pdDir();
+    std::wstring f = (pdt.empty() ? std::wstring(tmp) : pdt + L"\\") + L"snapkit-task-" + secRandHex(8) + L".xml";
     std::vector<uint8_t> b{0xFF, 0xFE};
     for (wchar_t c : x) { b.push_back((uint8_t)(c & 0xFF)); b.push_back((uint8_t)(c >> 8)); }
     if (!writeBytes(f, b.data(), b.size())) { epr(L"ERROR: cannot write %ls\n", f.c_str()); return 4; }
@@ -9806,6 +9809,12 @@ static int dispatch(const std::wstring& cmd, std::vector<std::wstring>& poss, co
                     const std::wstring& desc, const std::wstring& passArg, int keep, bool yes, bool isDefault, bool usb, bool fixedOk, bool havePass, uint64_t need);
 int wmain(int argc, wchar_t** argv) {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);   // no "insert a disk" popups for empty card readers
+    {   // sec fix 2 (H1): DLLs only from System32 (Windows 7 needs KB2533623; without it nothing changes), and programs started
+        // by name (schtasks, cmd scripts) are never looked up in the current folder, which may be a folder a normal user can write
+        typedef BOOL (WINAPI *SddFn)(DWORD);
+        if (auto f = (SddFn)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetDefaultDllDirectories")) f(0x00000800 /*LOAD_LIBRARY_SEARCH_SYSTEM32*/);
+        SetEnvironmentVariableW(L"NoDefaultCurrentDirectoryInExePath", L"1");
+    }
     if (!loadNtdll()) { epr(L"ERROR: ntdll functions missing\n"); return 1; }
     if (argc < 2) { usage(); return 1; }
     std::wstring cmd = argv[1], pos, store, target, desc, passArg;
