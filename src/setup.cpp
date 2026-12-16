@@ -387,11 +387,68 @@ static bool copyTrusted(const wstring& src, const wstring& dst, wstring& why) {
 // Windows lets every account pass through folders it cannot open. Such a file always belongs to that user's own account
 // (nobody can make a file owned by someone else), so before the image is saved every item in it must belong to
 // SYSTEM, TrustedInstaller / a service, a built-in group, or an administrator. Read with backup rights, links never followed.
-static void backupPriv(bool on) {
+static void backupPriv(bool on) {   // SeBackup + SeRestore: read and change any item of the mounted image
     HANDLE t; if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &t)) return;
-    TOKEN_PRIVILEGES tp{}; tp.PrivilegeCount = 1;
-    if (LookupPrivilegeValueW(nullptr, SE_BACKUP_NAME, &tp.Privileges[0].Luid)) { tp.Privileges[0].Attributes = on ? SE_PRIVILEGE_ENABLED : 0; AdjustTokenPrivileges(t, FALSE, &tp, 0, nullptr, nullptr); }
+    for (const wchar_t* n : { SE_BACKUP_NAME, SE_RESTORE_NAME }) {
+        TOKEN_PRIVILEGES tp{}; tp.PrivilegeCount = 1;
+        if (LookupPrivilegeValueW(nullptr, n, &tp.Privileges[0].Luid)) { tp.Privileges[0].Attributes = on ? SE_PRIVILEGE_ENABLED : 0; AdjustTokenPrivileges(t, FALSE, &tp, 0, nullptr, nullptr); }
+    }
     CloseHandle(t);
+}
+// Close the image to normal accounts right after the mount: every folder / file of the image whose permissions let an
+// account other than SYSTEM, Administrators or a service (TrustedInstaller) write, create, delete or change permissions
+// keeps only its read / run rights (the restore system runs as SYSTEM, so this changes nothing there). From then on
+// nobody else can add anything, so the owner check below cannot be raced. Returns how many items were closed.
+static bool adminishSid(PSID s) {
+    if (!s || !IsValidSid(s)) return false;
+    if (sidIs(s, WinLocalSystemSid) || sidIs(s, WinBuiltinAdministratorsSid)) return true;
+    PSID_IDENTIFIER_AUTHORITY a = GetSidIdentifierAuthority(s);
+    static const BYTE nt[6] = {0, 0, 0, 0, 0, 5};
+    return memcmp(a->Value, nt, 6) == 0 && *GetSidSubAuthorityCount(s) >= 1 && *GetSidSubAuthority(s, 0) == 80;   // NT SERVICE\* (TrustedInstaller)
+}
+static size_t closeItem(const wstring& p) {
+    HANDLE h = CreateFileW(p.c_str(), READ_CONTROL | WRITE_DAC, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    std::vector<BYTE> sd(1024); DWORD need = 0; size_t changed = 0;
+    bool got = GetKernelObjectSecurity(h, DACL_SECURITY_INFORMATION, sd.data(), (DWORD)sd.size(), &need) != 0;
+    if (!got && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need) { sd.assign(need, 0); got = GetKernelObjectSecurity(h, DACL_SECURITY_INFORMATION, sd.data(), (DWORD)sd.size(), &need) != 0; }
+    BOOL present = FALSE, def = FALSE; PACL d = nullptr;
+    if (got && GetSecurityDescriptorDacl(sd.data(), &present, &d, &def) && present && d) {
+        std::vector<BYTE> acl((BYTE*)d, (BYTE*)d + d->AclSize); PACL n = (PACL)acl.data();
+        const DWORD W = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES | FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | MAXIMUM_ALLOWED;
+        for (DWORD i = 0; i < n->AceCount; ++i) {
+            ACE_HEADER* ah = nullptr; if (!GetAce(n, i, (LPVOID*)&ah)) continue;
+            if (ah->AceType == ACCESS_DENIED_ACE_TYPE || ah->AceType == ACCESS_DENIED_OBJECT_ACE_TYPE || ah->AceType == SYSTEM_AUDIT_ACE_TYPE) continue;
+            ACCESS_MASK* m = &((ACCESS_ALLOWED_ACE*)ah)->Mask;   // the mask follows the header in every ACE type
+            if (ah->AceType == ACCESS_ALLOWED_ACE_TYPE && adminishSid((PSID)&((ACCESS_ALLOWED_ACE*)ah)->SidStart)) continue;
+            ACCESS_MASK o = *m;
+            if (*m & GENERIC_ALL) *m = (*m & ~GENERIC_ALL) | GENERIC_READ | GENERIC_EXECUTE;
+            *m &= ~W;
+            if (*m != o) ++changed;
+        }
+        if (changed) {
+            SECURITY_DESCRIPTOR nsd; InitializeSecurityDescriptor(&nsd, SECURITY_DESCRIPTOR_REVISION);
+            SECURITY_DESCRIPTOR_CONTROL c = 0; DWORD rev = 0; GetSecurityDescriptorControl(sd.data(), &c, &rev);
+            SetSecurityDescriptorDacl(&nsd, TRUE, n, FALSE);
+            SECURITY_INFORMATION si = DACL_SECURITY_INFORMATION | ((c & SE_DACL_PROTECTED) ? PROTECTED_DACL_SECURITY_INFORMATION : UNPROTECTED_DACL_SECURITY_INFORMATION);
+            if (!SetKernelObjectSecurity(h, si, &nsd) && !SetKernelObjectSecurity(h, DACL_SECURITY_INFORMATION, &nsd)) changed = 0;
+        }
+    }
+    CloseHandle(h);
+    return changed ? 1 : 0;
+}
+static void closeImage(const wstring& dir, int depth, size_t& closed, size_t& items) {
+    if (depth > 80) return;
+    if (depth == 0) closed += closeItem(dir);
+    WIN32_FIND_DATAW fd; HANDLE f = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (f == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+        wstring c = dir + L"\\" + fd.cFileName; ++items;
+        closed += closeItem(c);   // a folder is closed before anything inside it is looked at
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) closeImage(c, depth + 1, closed, items);
+    } while (FindNextFileW(f, &fd));
+    FindClose(f);
 }
 static bool imageOwnerOk(PSID o, std::map<wstring, bool>& cache) {
     if (!o || !IsValidSid(o)) return false;
@@ -424,11 +481,14 @@ static void scanImage(const wstring& dir, int depth, std::map<wstring, bool>& ca
     } while (FindNextFileW(f, &fd) && bad.size() < 20);
     FindClose(f);
 }
-// test hook (CI only sets it): wait after the mount until this file exists, so a test can act inside the mounted image
-static void testHold() {
+// test hooks (only CI sets them): wait until this file exists, so a test can act inside the mounted image.
+// SK_SETUP_TEST_HOLD = right after the mount (before the image is closed), SK_SETUP_TEST_HOLD2 = after every check,
+// just before the image is saved. "<file>.waiting" tells the test that setup has reached the point.
+static void testHold(const wchar_t* var) {
     wchar_t b[MAX_PATH] = {0};
-    if (!GetEnvironmentVariableW(L"SK_SETUP_TEST_HOLD", b, MAX_PATH) || !b[0]) return;
+    if (!GetEnvironmentVariableW(var, b, MAX_PATH) || !b[0]) return;
     wprintf(L"  (test) holding until %ls exists\n", b);
+    writeText(wstring(b) + L".waiting", "waiting");
     for (int i = 0; i < 1200 && !exists(b); ++i) Sleep(500);
 }
 
@@ -470,7 +530,12 @@ static bool buildFromWinRE(const wstring& work, const wstring& exeName, wstring&
     if (run(dism + L" /Mount-Wim /WimFile:\"" + wimOut + L"\" /Index:1 /MountDir:\"" + mnt + L"\"") != 0) {
         wprintf(L"  ! DISM mount failed.\n"); return false;
     }
-    testHold();
+    testHold(L"SK_SETUP_TEST_HOLD");
+    {   // sec fix 2: close the image to normal accounts before anything of ours goes into it
+        size_t closed = 0, items = 0;
+        backupPriv(true); closeImage(mnt, 0, closed, items); backupPriv(false);
+        wprintf(L"  Restore image closed to normal accounts (%zu of %zu items had write rights for them).\n", closed, items);
+    }
     wstring s32 = mnt + L"\\Windows\\System32";
     bool x64 = exeName == L"snapkit64.exe";
     std::vector<Payload> img;   // files put into the image: checked when written and again right before the image is saved
@@ -508,6 +573,7 @@ static bool buildFromWinRE(const wstring& work, const wstring& exeName, wstring&
             good = false;
         } else wprintf(L"  Restore image checked: %zu items, all owned by Windows or an administrator.\n", items);
     }
+    if (good) testHold(L"SK_SETUP_TEST_HOLD2");
     wprintf(L"  Saving image...\n");
     DWORD rc = run(dism + L" /Unmount-Wim /MountDir:\"" + mnt + L"\" " + (good ? L"/Commit" : L"/Discard"));
     if (rc == 0) g_mounted.clear();

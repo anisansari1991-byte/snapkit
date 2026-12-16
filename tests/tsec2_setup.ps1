@@ -134,7 +134,7 @@ function RunAsStd2($mode, $paths) {
 }
 function Denied2($v) { return ([string]$v) -match '^DENIED (UnauthorizedAccessException|SecurityException|IOException)' }
 # setup in the background (the test acts while it holds after the mount), output collected like Run
-function StartSetup($argList, $hold) {
+function StartSetup($argList, $hold, $hold2) {
     Log "> (background, cwd $dl) $setup $argList"
     $psi = [Diagnostics.ProcessStartInfo]::new($setup)
     foreach ($a in @($argList)) { $psi.ArgumentList.Add([string]$a) }
@@ -142,6 +142,7 @@ function StartSetup($argList, $hold) {
     $psi.StandardOutputEncoding = [Text.Encoding]::UTF8; $psi.StandardErrorEncoding = [Text.Encoding]::UTF8; $psi.CreateNoWindow = $true
     $psi.WorkingDirectory = $dl
     $psi.Environment['SK_SETUP_TEST_HOLD'] = $hold
+    if ($hold2) { $psi.Environment['SK_SETUP_TEST_HOLD2'] = $hold2 }
     $p = [Diagnostics.Process]::Start($psi)
     try { $p.StandardInput.Close() } catch {}
     return @{ p = $p; so = $p.StandardOutput.ReadToEndAsync(); se = $p.StandardError.ReadToEndAsync() }
@@ -153,20 +154,12 @@ function WaitSetup($bg, $sec) {
     $out = @($text -split "`r?`n" | Where-Object { $_ -ne '' }); $out | ForEach-Object { Log "    $_" }; Log "    (exit $code)"
     return @{ code = $code; out = ($out -join "`n") }
 }
-# wait for the new work folder, then for the mounted image (setup holds there until the hold file exists)
-function WaitWork($before, $bg) {
+# wait for the new work folder, then until setup holds at a test point (it writes <hold file>.waiting there)
+function WaitHold($hold, $bg) { for ($i = 0; $i -lt 900 -and -not (Test-Path "$hold.waiting") -and -not $bg.p.HasExited; $i++) { Start-Sleep 1 }; $ok = Test-Path "$hold.waiting"; Log "  setup holds at $(Split-Path $hold -Leaf): $ok"; return $ok }
+function WaitWork($before, $bg, $hold) {
     $w = $null
     for ($i = 0; $i -lt 600 -and -not $w -and -not $bg.p.HasExited; $i++) { $w = WorkDirs | Where-Object { $before -notcontains $_ } | Select-Object -First 1; if (-not $w) { Start-Sleep -Milliseconds 200 } }
-    if ($w) {
-        # mount finished = DISM lists it as mounted with status Ok (setup then holds until the hold file exists)
-        $ok = $false
-        for ($i = 0; $i -lt 300 -and -not $ok -and -not $bg.p.HasExited; $i++) {
-            Start-Sleep 2
-            try { $ok = @(Get-WindowsImage -Mounted -ErrorAction Stop | Where-Object { "$($_.Path)" -eq "$w\mount" -and [string]$_.MountStatus -eq 'Ok' }).Count -gt 0 } catch {}
-            if (-not $ok -and $i -ge 45) { $ok = Test-Path "$w\mount\Windows\System32\config\SYSTEM" }   # fallback: 90 s after the hive appeared
-        }
-        Log "  mounted image ready: $ok"
-    }
+    if ($w) { WaitHold $hold $bg | Out-Null }
     return $w
 }
 
@@ -185,9 +178,9 @@ $sqBefore0 = & $plantList $sq0; $sqBefore1 = & $plantList $sq1
 # ---- B. /buildimage: work folder closed while it runs; a file planted inside the mounted image is caught
 $before = WorkDirs
 $img = "$ud\img"
-$bg = StartSetup @('/silent', '/buildimage', $img) "$ud\hold-A.txt"
+$bg = StartSetup @('/silent', '/buildimage', $img) "$ud\hold-A.txt" ''
 $t0 = Get-Date
-$w = WaitWork $before $bg
+$w = WaitWork $before $bg "$ud\hold-A.txt"
 Result 'sec2: setup made a NEW work folder with a random name in C:\Windows\Temp' ($w -and (Split-Path $w -Leaf) -match '^SnapKitSetup-[0-9a-f]{32}$') "$w"
 $plantedImg = $false
 if ($w) {
@@ -210,9 +203,9 @@ Result 'sec2: /buildimage work folder deleted afterwards, image unmounted' ($w -
 "[SnapKit]`r`nProtect=$G`r`nStore=hidden`r`nStoreGB=auto`r`nDailyTime=none`r`n" | Set-Content "$ud\sec2.ini" -Encoding ascii
 $slog = "$logs\sec2-setup.log"
 $before = WorkDirs
-$bg = StartSetup @('/silent', '/config', "$ud\sec2.ini", '/log', $slog) "$ud\hold-B.txt"
+$bg = StartSetup @('/silent', '/config', "$ud\sec2.ini", '/log', $slog) "$ud\hold-B.txt" "$ud\hold-C.txt"
 $t0 = Get-Date
-$w2 = WaitWork $before $bg
+$w2 = WaitWork $before $bg "$ud\hold-B.txt"
 if ($w2) {
     Log "  work folder: $(AclText2 $w2)"
     Result 'sec2: install work folder is admin-only (protected DACL: SYSTEM + Administrators, owner Administrators)' ((IsClosed2 $w2) -and $w2 -ne $sq0) (AclText2 $w2)
@@ -227,9 +220,17 @@ if ($w2) {
     } else { Result 'sec2: standard user probe ran' $false }
 } else { Result 'sec2: install made a new work folder' $false }
 Set-Content "$ud\hold-B.txt" 'go'
+# after the image was closed and checked, just before it is saved: the standard user can no longer add anything to it
+if ($w2 -and (WaitHold "$ud\hold-C.txt" $bg)) {
+    $jc = RunAsStd2 'imgplant' "$w2"
+    $allowed = @('img_temp','img_system32','img_programdata','img_users_public' | Where-Object { -not $jc -or $jc.$_ -eq 'ALLOWED' })
+    Result 'sec2: once closed, the standard user cannot write anywhere into the mounted image (no race before it is saved)' ($jc -and $allowed.Count -eq 0 -and (Denied2 $jc.img_temp) -and (Denied2 $jc.img_programdata) -and (Denied2 $jc.img_users_public)) "$($jc.img_temp)"
+} else { Result 'sec2: setup reached the point just before the image is saved' $false }
+Set-Content "$ud\hold-C.txt" 'go'
 $r = WaitSetup $bg 1800
 Result 'sec2: SnapKitSetup end-to-end still succeeds (silent, from a user-writable folder)' ($r.code -eq 0) ("exit=$($r.code) {0:N0}s" -f ((Get-Date)-$t0).TotalSeconds)
 Result 'sec2: every unpacked file checked against the copy inside the setup (SHA-256)' ($r.out -match '12 files unpacked and checked' -and $r.out -match 'SnapKit files in the restore image checked')
+Result 'sec2: restore image closed to normal accounts, then every item checked for its owner' ($r.out -match 'Restore image closed to normal accounts \(\d+ of \d+' -and $r.out -match 'all owned by Windows or an administrator') ([regex]::Match($r.out, 'closed to normal accounts \([^)]*\)').Value)
 Result 'sec2: boot.wim / boot.sdi planted next to the setup by the standard user NOT used' ($r.out -match 'NOT used' -and $r.out -match [regex]::Escape($u) -and $r.out -match 'Building the SnapKit Restore system')
 $marks = @(Get-ChildItem $ud -Filter 'marker-*.txt' -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
 Result 'sec2: no planted program ever ran (install.cmd, engine, net/diskpart/bcdedit/... in the start folder)' ($marks.Count -eq 0) ($marks -join ',')
