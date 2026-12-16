@@ -87,6 +87,8 @@ enum Str {
     S_SEAL_OLD, S_SEAL_OTHER, S_SEAL_BAD, S_SEAL_ASK, S_SEAL_WHY_OLD, S_SEAL_WHY_OTHER, S_SEAL_BAD_MSG, S_SEAL_NEED, S_SEAL_FAIL,
     // sec fix 8 (H7 + M4): unsafe names in a snapshot / links in the target folder
     S_UNSAFE_ITEM, S_UNSAFE_MSG,
+    // sec fix 9: restore system (boot entry) updated by SnapKitSetup /update
+    S_IMG_UPDATED, S_IMG_FAILED,
     S_COUNT
 };
 struct StrRow { Str id; const wchar_t* en; const wchar_t* ar; };
@@ -480,6 +482,10 @@ static const StrRow STRINGS[] = {
     {S_UNSAFE_ITEM, L"Unsafe name - skipped", L"اسم غير آمن - تم تخطيه"},
     {S_UNSAFE_MSG, L"Some items were NOT restored for your safety: their names are not valid Windows names, or a shortcut-folder (junction / link) was in the way. Nothing was written outside the folder you chose.\n\nThe snapshot may be damaged or crafted. The other files were restored normally.\n\nSnapKit - Developed by Anis Ansari",
                    L"لم تتم استعادة بعض العناصر حفاظاً على أمانك: أسماؤها غير صالحة في Windows، أو كان في الطريق مجلد اختصار (رابط). لم يُكتب أي شيء خارج المجلد الذي اخترته.\n\nقد تكون اللقطة تالفة أو معدّلة عمداً. تمت استعادة باقي الملفات بشكل طبيعي.\n\nSnapKit - تطوير أنيس أنصاري - Developed by Anis Ansari"},
+    {S_IMG_UPDATED, L"SnapKit also updated its restore system on this PC (the \"SnapKit Restore\" screen you can start when the PC starts), so it has the newest protection.\n\nIf you made a SnapKit Rescue USB before, please make it again: the old USB still restores, but it does not have the new protection.\n\nSnapKit - Developed by Anis Ansari - anis.ansari1991@gmail.com",
+                    L"قام SnapKit أيضاً بتحديث نظام الاستعادة على هذا الجهاز (شاشة \"SnapKit Restore\" التي يمكنك فتحها عند بدء تشغيل الجهاز) ليحصل على أحدث حماية.\n\nإذا كنت قد صنعت قرص USB للإنقاذ من SnapKit من قبل، فيرجى صنعه مرة أخرى: القرص القديم ما زال يستعيد، لكنه لا يملك الحماية الجديدة.\n\nSnapKit - تطوير أنيس أنصاري - Developed by Anis Ansari - anis.ansari1991@gmail.com"},
+    {S_IMG_FAILED, L"SnapKit was updated, but its restore system on this PC could NOT be updated (%ls).\n\nThe previous restore system is kept and still works. SnapKit tries again at the next update. If this message comes back, please contact anis.ansari1991@gmail.com.\n\nSnapKit - Developed by Anis Ansari",
+                   L"تم تحديث SnapKit، لكن تعذّر تحديث نظام الاستعادة على هذا الجهاز.\n\nتم الإبقاء على نظام الاستعادة السابق وما زال يعمل. سيحاول SnapKit مرة أخرى في التحديث القادم. إذا ظهرت هذه الرسالة مرة أخرى، يرجى التواصل مع anis.ansari1991@gmail.com.\n\nSnapKit - تطوير أنيس أنصاري - Developed by Anis Ansari"},
 };
 static int g_lang = 0;                       // 0 English, 1 Arabic
 static const wchar_t* T(Str id) {
@@ -608,6 +614,46 @@ static const UINT WM_APP_LOG = WM_APP + 1, WM_APP_DONE = WM_APP + 2, WM_APP_STAR
 static DWORD rtlEx() { return g_lang ? WS_EX_LAYOUTRTL : 0; }
 static UINT mbFlags() { return g_lang ? (MB_RTLREADING | MB_RIGHT) : 0; }
 static int msg(HWND owner, const std::wstring& text, UINT flags) { return MessageBoxW(owner, text.c_str(), L"SnapKit", flags | mbFlags()); }
+// sec fix 9: SnapKitSetup /update writes %ProgramData%\SnapKit\restore-image.txt (state=updated|failed, reason, notice=1).
+// The window app shows its message once (in the chosen language), then marks it shown (notice=0).
+struct ImgNote { std::wstring state, reason; bool notice = false; };
+static void appendLog(const std::wstring& s);
+static std::wstring imgNotePath() { wchar_t b[MAX_PATH] = {0}; ExpandEnvironmentStringsW(L"%ProgramData%\\SnapKit\\restore-image.txt", b, MAX_PATH); return b; }
+static bool readImgNote(const std::wstring& path, ImgNote& n, std::string* raw = nullptr) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    char b[4096]; DWORD r = 0; BOOL ok = ReadFile(h, b, sizeof(b), &r, nullptr); CloseHandle(h);
+    if (!ok) return false;
+    std::string s(b, r); if (raw) *raw = s;
+    size_t st = 0;
+    while (st < s.size()) {
+        size_t e = s.find('\n', st); if (e == std::string::npos) e = s.size();
+        std::string l = s.substr(st, e - st); st = e + 1;
+        while (!l.empty() && (l.back() == '\r' || l.back() == ' ')) l.pop_back();
+        size_t q = l.find('='); if (q == std::string::npos) continue;
+        std::string k = l.substr(0, q), v = l.substr(q + 1);
+        if (k == "state") n.state = fromUtf8(v); else if (k == "reason") n.reason = fromUtf8(v).substr(0, 300); else if (k == "notice") n.notice = v == "1";
+    }
+    return true;
+}
+static std::wstring imgNoteText(const ImgNote& n) {
+    if (n.state == L"updated") return T(S_IMG_UPDATED);
+    if (n.state == L"failed") return F(S_IMG_FAILED, n.reason.empty() ? L"-" : n.reason.c_str());
+    return L"";
+}
+static void showImageNotice(HWND h) {
+    std::wstring p = imgNotePath(); ImgNote n; std::string raw;
+    if (!readImgNote(p, n, &raw) || !n.notice) return;
+    std::wstring t = imgNoteText(n); if (t.empty()) return;
+    size_t at = raw.find("notice=1");
+    if (at != std::string::npos) {   // shown once: notice=0 (same file, the rest kept)
+        raw[at + 7] = '0';
+        HANDLE f = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (f != INVALID_HANDLE_VALUE) { DWORD w; WriteFile(f, raw.data(), (DWORD)raw.size(), &w, nullptr); CloseHandle(f); }
+    }
+    appendLog(t);
+    msg(h, t, n.state == L"updated" ? MB_ICONINFORMATION : MB_ICONWARNING);
+}
 static void setStatus(const std::wstring& s) { if (g_status) SendMessageW(g_status, SB_SETTEXTW, 0, (LPARAM)s.c_str()); }
 static void appendLog(const std::wstring& s) {
     if (!g_log) return;
@@ -2127,7 +2173,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if ((int)w == 59 && !g_selftest) msg(h, T(S_UNSAFE_MSG), MB_ICONWARNING);                        // sec fix 8
         if (!g_selftest && !licCodeText((int)w).empty() && msg(h, licCodeText((int)w) + L"\n\n" + T(S_LIC_OPEN), MB_YESNO | MB_ICONWARNING) == IDYES) actLicense();
         return 0;
-    case WM_APP_START: refresh(); return 0;
+    case WM_APP_START: refresh(); if (!g_selftest) showImageNotice(h); return 0;   // sec fix 9: restore system updated / not
     case WM_CLOSE: DestroyWindow(h); return 0;
     case WM_DESTROY: PostQuitMessage(0); return 0;
     }
@@ -2465,6 +2511,23 @@ static int selftest(const std::wstring& logPath) {
             check(b, u.state == want && text(ui.status) == updStatusText(u) && engineVersion() == L"0.7" && IsWindowEnabled(GetDlgItem(d, 435)) == (u.state == L"available"));
             DestroyWindow(d);
         }
+    }
+    {   // sec fix 9: restore-system notice after SnapKitSetup /update, EN + AR, credit kept
+        wchar_t np[MAX_PATH] = {0};
+        if (GetEnvironmentVariableW(L"SK_SELFTEST_IMGNOTE", np, MAX_PATH)) {   // run by tsec9_update_image: the real note setup wrote
+            ImgNote n; bool rd = readImgNote(np, n);
+            for (int lang = 0; lang < 2; ++lang) {
+                setLanguage(lang); std::wstring t = imgNoteText(n);
+                put(std::wstring(L"image notice (") + (lang ? L"AR" : L"EN") + L", state " + n.state + L", notice " + (n.notice ? L"1" : L"0") + L"): " + t);
+                bool ok = rd && !t.empty() && t.find(CREDIT) != std::wstring::npos;
+                if (n.state == L"updated") ok = ok && t.find(L"USB") != std::wstring::npos && t.find(lang ? L"SnapKit Restore" : L"Rescue USB") != std::wstring::npos;
+                if (n.state == L"failed") ok = ok && (lang ? t.find(L"السابق") != std::wstring::npos : t.find(L"previous restore system is kept") != std::wstring::npos);
+                check((std::wstring(L"sec fix 9: restore system notice in plain words - ") + (lang ? L"Arabic" : L"English")).c_str(), ok);
+            }
+        }
+        check(L"sec fix 9: restore system notices have English + Arabic text with the credit",
+              std::wstring(STRINGS[S_IMG_UPDATED].ar).find(L"USB") != std::wstring::npos && std::wstring(STRINGS[S_IMG_UPDATED].en).find(CREDIT) != std::wstring::npos &&
+              std::wstring(STRINGS[S_IMG_FAILED].ar).find(L"Anis Ansari") != std::wstring::npos);
     }
     setLanguage(0);
     check(L"0.5b: About names zstd licence", std::wstring(STRINGS[S_ABOUT_TEXT].en).find(L"zstd") != std::wstring::npos && std::wstring(STRINGS[S_ABOUT_TEXT].ar).find(L"zstd") != std::wstring::npos);

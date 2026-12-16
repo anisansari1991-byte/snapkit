@@ -496,6 +496,90 @@ static void testHold(const wchar_t* var) {
     for (int i = 0; i < 1200 && !exists(b); ++i) Sleep(500);
 }
 
+// ---- sec fix 9: what goes into a restore image (new build AND the /update refresh use exactly this) -------------
+// Every restore image SnapKit makes or refreshes carries Windows\System32\snapkit-image.txt (the "image marker"):
+//   SKIMG1 / version / arch / SHA-256 of the engine, boot screen, text menu, rescue menu, start script / SHA-256 of
+//   this PC's key (or none). The same text plus "wim=<SHA-256 of boot.wim>" sits next to boot.wim on the SnapKit
+//   partition (sources\snapkit-image.txt), so /update can see without mounting whether the image is current.
+// Images made before sec fix 9 have no marker: /update always refreshes them.
+static const wchar_t* SETUP_VER_IMG = L"0.7";   // = SETUP_VER (kept separate: SETUP_VER is declared further down)
+static std::string g_imgMarker;                  // marker of the image built / refreshed in this run (without the wim line)
+static std::string hexA(const uint8_t* p, size_t n) { return skc::hexEnc(p, n); }
+static bool resSha(int id, uint8_t out[32]) {
+    HRSRC r = FindResourceW(nullptr, MAKEINTRESOURCEW(id), (LPCWSTR)RT_RCDATA); if (!r) return false;
+    HGLOBAL g = LoadResource(nullptr, r); DWORD sz = SizeofResource(nullptr, r); const void* p = LockResource(g); if (!p) return false;
+    skc::sha256(p, sz, out); return true;
+}
+static std::string toUtf8W(const wstring& w) {
+    int m = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    std::string u(m, 0); if (m) WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &u[0], m, nullptr, nullptr); return u;
+}
+// the marker this setup would write for an image of the given bitness with the given PC key hash (nullptr = no key)
+static std::string imageMarker(bool x64, const uint8_t* keySha) {
+    struct { const char* name; int id; } f[] = { {"engine", x64 ? IDR_SNAPKIT64 : IDR_SNAPKIT32}, {"skboot", x64 ? IDR_SKBOOT64 : IDR_SKBOOT32},
+        {"menu", IDR_RESTOREMENU}, {"rescue", IDR_RESCUE}, {"start", IDR_RESTSTART} };
+    std::string m = "SKIMG1\r\nversion=" + toUtf8W(SETUP_VER_IMG) + "\r\narch=" + (x64 ? "64" : "32") + "\r\n";
+    for (auto& e : f) { uint8_t h[32]; if (!resSha(e.id, h)) return ""; m += std::string(e.name) + "=" + hexA(h, 32) + "\r\n"; }
+    m += "pckey=" + (keySha ? hexA(keySha, 32) : std::string("none")) + "\r\n";
+    return m;
+}
+// EN line on the console + log; the Arabic line next to it (UTF-8 in the log and in redirected output, real
+// characters on a console). Plain words for a non-technical customer.
+static void sayEnAr(const wchar_t* en, const wchar_t* ar) {
+    wprintf(L"%ls\n", en);
+    wstring a = wstring(ar) + L"\n";
+    HANDLE ho = GetStdHandle(STD_OUTPUT_HANDLE); DWORD mode = 0, w = 0;
+    if (ho != INVALID_HANDLE_VALUE && GetConsoleMode(ho, &mode)) { fflush(stdout); WriteConsoleW(ho, a.c_str(), (DWORD)a.size(), &w, nullptr); }
+    else { std::string u = toUtf8W(a); fflush(stdout); fwrite(u.data(), 1, u.size(), stdout); fflush(stdout); }
+    std::string u = toUtf8W(a); logRaw(u.data(), u.size());
+}
+// put the SnapKit files into a mounted image (mnt = mount folder): engine, boot screen, menus, fonts for Arabic,
+// this PC's key, winpeshl.ini and the image marker. Each file is hash-checked when written; img gets them all.
+static bool fillImage(const wstring& mnt, bool x64, std::vector<Payload>& img, std::string& markerOut) {
+    wstring s32 = mnt + L"\\Windows\\System32";
+    if (GetFileAttributesW(s32.c_str()) == INVALID_FILE_ATTRIBUTES) { wprintf(L"  ! the image has no Windows\\System32 folder.\n"); return false; }
+    bool good = extractChecked(x64 ? IDR_SNAPKIT64 : IDR_SNAPKIT32, s32 + L"\\snapkit.exe", &img)
+             && extractChecked(IDR_RESTOREMENU, s32 + L"\\restore-menu.cmd", &img)
+             && extractChecked(IDR_RESCUE, s32 + L"\\rescue.cmd", &img)
+             // 0.6: simple picture screen (skboot.exe) started by restore-start.cmd; the text menu stays as the fallback
+             && extractChecked(x64 ? IDR_SKBOOT64 : IDR_SKBOOT32, s32 + L"\\skboot.exe", &img)
+             && extractChecked(IDR_RESTSTART, s32 + L"\\restore-start.cmd", &img);
+    // fonts with Arabic letters from this PC's own Windows, so Arabic never shows as boxes in the restore screen
+    // (WinRE images often carry only Latin fonts); skboot loads them privately from System32\SnapKitFonts
+    int fonts = 0;
+    if (good) {
+        wstring fd = s32 + L"\\SnapKitFonts"; CreateDirectoryW(fd.c_str(), nullptr);
+        const wchar_t* ff[] = { L"segoeui.ttf", L"segoeuib.ttf", L"tahoma.ttf", L"tahomabd.ttf", L"arial.ttf" };
+        for (auto f : ff) if (exists(g_win + L"\\Fonts\\" + f) && CopyFileW((g_win + L"\\Fonts\\" + f).c_str(), (fd + L"\\" + f).c_str(), FALSE)) ++fonts;
+        wprintf(L"  Restore screen: picture screen + text menu fallback, %d font file(s) for Arabic.\n", fonts);
+    }
+    // sec fix 3 (H3b): this PC's key, so the restore system uses only the stores registered to this PC (store.sig) and never
+    // auth.dat / licence / settings from another drive. Made by the engine itself (from its admin-only machine.key).
+    bool haveKey = false; uint8_t keySha[32];
+    if (good) {
+        wstring kf = s32 + L"\\snapkit-pc.key", ko;
+        DeleteFileW(kf.c_str());   // sec fix 9: an old key copy in a refreshed image is never kept
+        DWORD krc = run(L"\"" + s32 + L"\\snapkit.exe\" pc-key export \"" + kf + L"\"", &ko, false);
+        Payload pk; pk.path = kf;
+        if (krc == 0 && fileSha(kf, pk.sha)) { img.push_back(pk); memcpy(keySha, pk.sha, 32); haveKey = true; wprintf(L"  PC key put into the restore image (it only uses snapshot stores registered to this PC).\n"); }
+        else wprintf(L"  ! the PC key could not be made (code %lu) - the restore system will ignore stores on removable drives.\n", krc);
+    }
+    std::string ini = "[LaunchApps]\r\n";
+    if (exists(s32 + L"\\wpeinit.exe")) ini += "%SYSTEMROOT%\\System32\\wpeinit.exe\r\n";
+    ini += "%SYSTEMROOT%\\System32\\cmd.exe, /c %SYSTEMROOT%\\System32\\restore-start.cmd\r\n";
+    good = good && writeText(s32 + L"\\winpeshl.ini", ini);
+    if (good) { Payload pl; pl.path = s32 + L"\\winpeshl.ini"; skc::sha256(ini.data(), ini.size(), pl.sha); img.push_back(pl); }
+    // sec fix 9: the image marker (what is inside, for the next /update)
+    std::string mk = good ? imageMarker(x64, haveKey ? keySha : nullptr) : "";
+    good = good && !mk.empty() && writeText(s32 + L"\\snapkit-image.txt", mk);
+    if (good) { Payload pl; pl.path = s32 + L"\\snapkit-image.txt"; skc::sha256(mk.data(), mk.size(), pl.sha); img.push_back(pl); markerOut = mk; }
+    if (good) {   // winpeshl.ini decides what runs at boot: read everything back
+        good = recheck(img, L"before saving the restore image");
+        if (good) wprintf(L"  %zu SnapKit files in the restore image checked (SHA-256).\n", img.size());
+    }
+    return good;
+}
+
 // ---- Build boot.wim from the PC's own WinRE --------------------------------------------
 static bool findWinRE(wstring& wimOut, bool& reDisabledByUs) {
     reDisabledByUs = false;
@@ -540,42 +624,9 @@ static bool buildFromWinRE(const wstring& work, const wstring& exeName, wstring&
         backupPriv(true); closeImage(mnt, 0, closed, items); backupPriv(false);
         wprintf(L"  Restore image closed to normal accounts (%zu of %zu items had write rights for them).\n", closed, items);
     }
-    wstring s32 = mnt + L"\\Windows\\System32";
     bool x64 = exeName == L"snapkit64.exe";
     std::vector<Payload> img;   // files put into the image: checked when written and again right before the image is saved
-    bool good = extractChecked(x64 ? IDR_SNAPKIT64 : IDR_SNAPKIT32, s32 + L"\\snapkit.exe", &img)
-             && extractChecked(IDR_RESTOREMENU, s32 + L"\\restore-menu.cmd", &img)
-             && extractChecked(IDR_RESCUE, s32 + L"\\rescue.cmd", &img)
-             // 0.6: simple picture screen (skboot.exe) started by restore-start.cmd; the text menu stays as the fallback
-             && extractChecked(x64 ? IDR_SKBOOT64 : IDR_SKBOOT32, s32 + L"\\skboot.exe", &img)
-             && extractChecked(IDR_RESTSTART, s32 + L"\\restore-start.cmd", &img);
-    // fonts with Arabic letters from this PC's own Windows, so Arabic never shows as boxes in the restore screen
-    // (WinRE images often carry only Latin fonts); skboot loads them privately from System32\SnapKitFonts
-    int fonts = 0;
-    if (good) {
-        wstring fd = s32 + L"\\SnapKitFonts"; CreateDirectoryW(fd.c_str(), nullptr);
-        const wchar_t* ff[] = { L"segoeui.ttf", L"segoeuib.ttf", L"tahoma.ttf", L"tahomabd.ttf", L"arial.ttf" };
-        for (auto f : ff) if (exists(g_win + L"\\Fonts\\" + f) && CopyFileW((g_win + L"\\Fonts\\" + f).c_str(), (fd + L"\\" + f).c_str(), FALSE)) ++fonts;
-        wprintf(L"  Restore screen: picture screen + text menu fallback, %d font file(s) for Arabic.\n", fonts);
-    }
-    // sec fix 3 (H3b): this PC's key, so the restore system uses only the stores registered to this PC (store.sig) and never
-    // auth.dat / licence / settings from another drive. Made by the engine itself (from its admin-only machine.key).
-    if (good) {
-        wstring kf = s32 + L"\\snapkit-pc.key", ko;
-        DWORD krc = run(L"\"" + s32 + L"\\snapkit.exe\" pc-key export \"" + kf + L"\"", &ko, false);
-        Payload pk; pk.path = kf;
-        if (krc == 0 && fileSha(kf, pk.sha)) { img.push_back(pk); wprintf(L"  PC key put into the restore image (it only uses snapshot stores registered to this PC).\n"); }
-        else wprintf(L"  ! the PC key could not be made (code %lu) - the restore system will ignore stores on removable drives.\n", krc);
-    }
-    std::string ini = "[LaunchApps]\r\n";
-    if (exists(s32 + L"\\wpeinit.exe")) ini += "%SYSTEMROOT%\\System32\\wpeinit.exe\r\n";
-    ini += "%SYSTEMROOT%\\System32\\cmd.exe, /c %SYSTEMROOT%\\System32\\restore-start.cmd\r\n";
-    good = good && writeText(s32 + L"\\winpeshl.ini", ini);
-    if (good) {   // winpeshl.ini decides what runs at boot: read it back
-        Payload pl; pl.path = s32 + L"\\winpeshl.ini"; skc::sha256(ini.data(), ini.size(), pl.sha); img.push_back(pl);
-        good = recheck(img, L"before saving the restore image");
-        if (good) wprintf(L"  %zu SnapKit files in the restore image checked (SHA-256).\n", img.size());
-    }
+    bool good = fillImage(mnt, x64, img, g_imgMarker);   // sec fix 9: the same filling as the /update refresh
     if (good) {   // sec fix 2: nothing in the image may belong to a normal account
         std::map<wstring, bool> cache; std::vector<wstring> bad; size_t items = 0;
         backupPriv(true); scanImage(mnt, 0, cache, bad, items); backupPriv(false);
@@ -621,11 +672,232 @@ static void injectPcKey(const wstring& work, const wstring& wim, const wstring& 
     wprintf(ok && rc == 0 ? L"  PC key added to the restore image.\n" : L"  ! PC key not added to the restore image.\n");
 }
 
+// ---- sec fix 9: /update refreshes the restore image (SnapKit Restore boot entry) -----------------------------------
+// Before sec fix 9, /update replaced only the program files, so an updated PC kept booting the OLD restore image with
+// the old engine and menus (no boot gate H3, no seal checks H2, no parser bounds H6, no NTFS/path fixes H7/M4).
+// Now /update (and /refreshimage) finds the image the "SnapKit Restore" boot entry really starts, copies it into the
+// private work folder, mounts it, puts the new engine / boot screen / menus / PC key / marker in with the same code
+// as a new install (fillImage), checks every item's owner, saves it, and only then swaps it in on the SnapKit partition:
+// new copy written next to it and hash-checked, old one renamed to boot.wim.old, new one renamed to boot.wim, checked
+// again; any failure puts the old image back. The boot entry points at the same file name, so it keeps working and is
+// never touched. The old image is deleted only after the new one is in place and checked.
+// Test hook (an admin's own environment only, like SK_SETUP_TEST_HOLD): SK_SETUP_TEST_IMGFAIL = mount | commit | swap.
+enum ImgResult { IMG_REFRESHED, IMG_CURRENT, IMG_NOENTRY, IMG_FAILED };
+static wstring g_imgWhy;   // plain reason when IMG_FAILED
+static wstring testFail() { wchar_t b[32] = {0}; GetEnvironmentVariableW(L"SK_SETUP_TEST_IMGFAIL", b, 32); return lowerW(b); }
+static wstring hexWof(const uint8_t* p) { std::string h = hexA(p, 32); return wstring(h.begin(), h.end()); }
+static bool readSmall(const wstring& path, std::string& out, size_t maxLen = 65536) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{}; bool ok = GetFileSizeEx(h, &sz) && sz.QuadPart >= 0 && (uint64_t)sz.QuadPart <= maxLen;
+    if (ok) { out.assign((size_t)sz.QuadPart, 0); DWORD r = 0; ok = out.empty() || (ReadFile(h, &out[0], (DWORD)out.size(), &r, nullptr) && r == out.size()); }
+    CloseHandle(h); return ok;
+}
+// write a small file through a temp name + rename (never half-written), no link followed
+static bool writeAtomic(const wstring& path, const std::string& text) {
+    wstring tmp = path + L"." + randHex(8) + L".tmp";
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD w = 0; bool ok = WriteFile(h, text.data(), (DWORD)text.size(), &w, nullptr) && w == text.size() && FlushFileBuffers(h);
+    CloseHandle(h);
+    if (ok) ok = MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    if (!ok) DeleteFileW(tmp.c_str());
+    return ok;
+}
+// "\Device\HarddiskVolume5" -> "\\?\Volume{...}\"; "S:" -> "S:\"
+static wstring volumeRootOf(const wstring& spec) {
+    if (spec.size() == 2 && spec[1] == L':' && iswalpha(spec[0])) return spec + L"\\";
+    wchar_t vn[MAX_PATH]; HANDLE f = FindFirstVolumeW(vn, MAX_PATH); wstring found;
+    if (f == INVALID_HANDLE_VALUE) return L"";
+    do {
+        wstring v = vn; if (v.size() < 6 || v.compare(0, 4, L"\\\\?\\") != 0) continue;
+        wstring name = v.substr(4); if (!name.empty() && name.back() == L'\\') name.pop_back();
+        wchar_t dev[MAX_PATH] = {0};
+        if (QueryDosDeviceW(name.c_str(), dev, MAX_PATH) && _wcsicmp(dev, spec.c_str()) == 0) { found = v; break; }
+    } while (FindNextVolumeW(f, vn, MAX_PATH));
+    FindVolumeClose(f);
+    return found;
+}
+static wstring fixedVolumeLabelled(const wchar_t* label) {   // fallback: the SNAPSTORE partition on a fixed disk (as copy-boot)
+    wchar_t vn[MAX_PATH]; HANDLE f = FindFirstVolumeW(vn, MAX_PATH); wstring found;
+    if (f == INVALID_HANDLE_VALUE) return L"";
+    do {
+        wchar_t lab[MAX_PATH + 1] = {0};
+        if (GetDriveTypeW(vn) == DRIVE_FIXED && GetVolumeInformationW(vn, lab, MAX_PATH + 1, nullptr, nullptr, nullptr, nullptr, 0) && _wcsicmp(lab, label) == 0
+            && exists(wstring(vn) + L"sources\\boot.wim")) { found = vn; break; }
+    } while (FindNextVolumeW(f, vn, MAX_PATH));
+    FindVolumeClose(f);
+    return found;
+}
+// the boot entry id from <dir>\bootentry.txt ("" = none)
+static wstring bootEntryId(const wstring& dir) {
+    std::string b; if (!readSmall(dir + L"\\bootentry.txt", b, 4096)) return L"";
+    size_t s0 = b.find('{'), s1 = b.find('}');
+    if (s0 == std::string::npos || s1 == std::string::npos || s1 < s0 || s1 - s0 != 37) return L"";
+    for (size_t i = s0 + 1; i < s1; ++i) if (!(isxdigit((unsigned char)b[i]) || b[i] == '-')) return L"";
+    return wstring(b.begin() + s0, b.begin() + s1 + 1);
+}
+// "bcdedit /enum {id} /v": does the entry exist, and which file does its "device" start?
+static bool bootEntryWim(const wstring& id, wstring& volSpec, wstring& path) {
+    wstring o; if (run(L"\"" + g_sys + L"\\bcdedit.exe\" /enum " + id + L" /v", &o, false) != 0) return false;
+    if (lowerW(o).find(lowerW(id)) == wstring::npos) return false;   // "no matching objects" can still exit 0
+    size_t st = 0;
+    while (st < o.size()) {
+        size_t e = o.find(L'\n', st); if (e == wstring::npos) e = o.size();
+        wstring l = trimW(o.substr(st, e - st)); st = e + 1;
+        if (lowerW(l.substr(0, 7)) != L"device " && lowerW(l.substr(0, 7)) != L"device\t") continue;
+        wstring v = trimW(l.substr(6));
+        size_t a = v.find(L'['), b = v.find(L']'), c = v.find(L',');
+        if (a == wstring::npos || b == wstring::npos || b < a) return true;   // entry exists, device not readable
+        volSpec = v.substr(a + 1, b - a - 1);
+        path = v.substr(b + 1, (c == wstring::npos || c < b ? v.size() : c) - b - 1);
+        return true;
+    }
+    return true;
+}
+// the bitness of a mounted image from its own cmd.exe (PE machine type); -1 unknown
+static int imageBits(const wstring& mnt) {
+    HANDLE h = CreateFileW((mnt + L"\\Windows\\System32\\cmd.exe").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    uint8_t hd[4096]; DWORD r = 0; bool ok = ReadFile(h, hd, sizeof(hd), &r, nullptr) && r >= 0x40; CloseHandle(h);
+    if (!ok || hd[0] != 'M' || hd[1] != 'Z') return -1;
+    uint32_t pe = *(uint32_t*)(hd + 0x3c); if (pe + 6 > r || memcmp(hd + pe, "PE\0\0", 4) != 0) return -1;
+    uint16_t m = *(uint16_t*)(hd + pe + 4);
+    return m == 0x8664 ? 64 : m == 0x14c ? 32 : -1;
+}
+static ImgResult refreshImage(const wstring& dir) {
+    wprintf(L"\nRestore system (SnapKit Restore boot entry):\n");
+    wstring id = bootEntryId(dir);
+    if (id.empty()) { wprintf(L"  No SnapKit Restore boot entry is recorded in %ls (bootentry.txt) - restore system not changed.\n", dir.c_str()); return IMG_NOENTRY; }
+    wstring spec, path;
+    if (!bootEntryWim(id, spec, path)) { g_imgWhy = L"the SnapKit Restore boot entry " + id + L" is missing from the boot menu"; return IMG_FAILED; }
+    wstring root = spec.empty() ? L"" : volumeRootOf(spec);
+    if (!path.empty() && _wcsicmp(path.c_str(), L"\\sources\\boot.wim") != 0) root.clear();   // not ours: use the SnapKit partition
+    if (root.empty()) root = fixedVolumeLabelled(L"SNAPSTORE");
+    if (root.empty()) { g_imgWhy = L"the SnapKit partition with the restore system was not found"; return IMG_FAILED; }
+    if (root.back() != L'\\') root += L'\\';
+    wstring wim = root + L"sources\\boot.wim", mark = root + L"sources\\snapkit-image.txt";
+    wprintf(L"  Boot entry %ls starts %ls\n", id.c_str(), wim.c_str());
+    uint8_t curSha[32];
+    if (!fileSha(wim, curSha)) { g_imgWhy = L"the restore system file boot.wim cannot be read"; return IMG_FAILED; }
+    // what this setup would put in: needs this PC's key (from the engine that was just updated)
+    wstring eng = dir + (g_os64 ? L"\\snapkit64.exe" : L"\\snapkit32.exe"), kf = g_work + L"\\pc.key", ko;
+    uint8_t keySha[32]; bool haveKey = run(L"\"" + eng + L"\" pc-key export \"" + kf + L"\"", &ko, false) == 0 && fileSha(kf, keySha);
+    DeleteFileW(kf.c_str());
+    std::string want = imageMarker(g_os64, haveKey ? keySha : nullptr), have;
+    if (!want.empty() && readSmall(mark, have) && have == want + "wim=" + hexA(curSha, 32) + "\r\n") {
+        wprintf(L"  The restore system already has SnapKit %ls (engine, menus, PC key) - nothing to do.\n", SETUP_VER_IMG);
+        return IMG_CURRENT;
+    }
+    wprintf(L"  The restore system is older than this SnapKit (%ls) - updating it now (takes a few minutes).\n", have.empty() ? L"made before version markers" : L"different files");
+    // room for the new copy next to the old one until the swap
+    WIN32_FILE_ATTRIBUTE_DATA fa{}; GetFileAttributesExW(wim.c_str(), GetFileExInfoStandard, &fa);
+    uint64_t wsz = ((uint64_t)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
+    ULARGE_INTEGER fr{}; GetDiskFreeSpaceExW(root.c_str(), &fr, nullptr, nullptr);
+    if (fr.QuadPart < wsz + wsz / 8 + (64ull << 20)) {
+        g_imgWhy = L"not enough free space on the SnapKit partition (" + std::to_wstring(fr.QuadPart >> 20) + L" MB free, about " + std::to_wstring((wsz + wsz / 8 + (64ull << 20)) >> 20) + L" MB needed)";
+        return IMG_FAILED;
+    }
+    // 1. private copy (the image on the partition is not touched until the new one is ready)
+    wstring work = g_work + L"\\refresh.wim", mnt = g_work + L"\\mountimg";
+    uint8_t cpSha[32];
+    if (!CopyFileW(wim.c_str(), work.c_str(), FALSE) || !fileSha(work, cpSha) || !skc::ctEqual(cpSha, curSha, 32)) { g_imgWhy = L"the restore system could not be copied"; return IMG_FAILED; }
+    SetFileAttributesW(work.c_str(), FILE_ATTRIBUTE_NORMAL);
+    // 2. mount, fill, check, save
+    if (!CreateDirectoryW(mnt.c_str(), nullptr)) { g_imgWhy = L"no mount folder"; return IMG_FAILED; }
+    wstring dism = L"\"" + g_sys + L"\\dism.exe\"";
+    wprintf(L"  Mounting the restore system (takes a minute)...\n");
+    g_mounted = mnt;
+    if (testFail() == L"mount" || run(dism + L" /Mount-Wim /WimFile:\"" + work + L"\" /Index:1 /MountDir:\"" + mnt + L"\"") != 0) {
+        run(dism + L" /Unmount-Wim /MountDir:\"" + mnt + L"\" /Discard", nullptr, false); g_mounted.clear(); RemoveDirectoryW(mnt.c_str());
+        g_imgWhy = L"the restore system could not be opened (DISM mount)"; return IMG_FAILED;
+    }
+    {   size_t closed = 0, items = 0;
+        backupPriv(true); closeImage(mnt, 0, closed, items); backupPriv(false);
+        wprintf(L"  Restore image closed to normal accounts (%zu of %zu items had write rights for them).\n", closed, items);
+    }
+    int bits = imageBits(mnt); bool x64 = bits == 64 || (bits < 0 && g_os64);
+    if (bits > 0 && (bits == 64) != g_os64) wprintf(L"  note: the restore system is %d-bit, Windows is %ls-bit - the %d-bit SnapKit goes into it.\n", bits, g_os64 ? L"64" : L"32", bits);
+    std::vector<Payload> img; std::string mk;
+    bool good = fillImage(mnt, x64, img, mk);
+    if (good) {
+        std::map<wstring, bool> cache; std::vector<wstring> bad; size_t items = 0;
+        backupPriv(true); scanImage(mnt, 0, cache, bad, items); backupPriv(false);
+        if (!bad.empty()) { wprintf(L"  ! The restore image contains items that do not belong to Windows or an administrator:\n"); for (auto& b : bad) wprintf(L"      %ls\n", b.c_str()); good = false; }
+        else wprintf(L"  Restore image checked: %zu items, all owned by Windows or an administrator.\n", items);
+    }
+    if (good && testFail() == L"commit") { wprintf(L"  (test) failure injected before the image is saved\n"); good = false; }
+    wprintf(good ? L"  Saving the restore system...\n" : L"  Throwing the unfinished copy away...\n");
+    DWORD rc = run(dism + L" /Unmount-Wim /MountDir:\"" + mnt + L"\" " + (good ? L"/Commit" : L"/Discard"));
+    if (rc == 0) g_mounted.clear();
+    RemoveDirectoryW(mnt.c_str());
+    if (!good || rc != 0) { g_imgWhy = good ? L"the new restore system could not be saved (DISM)" : L"the new restore system could not be prepared"; return IMG_FAILED; }
+    wstring wo; if (run(dism + L" /Get-WimInfo /WimFile:\"" + work + L"\" /Index:1", &wo, false) != 0) { g_imgWhy = L"the new restore system file is not readable"; return IMG_FAILED; }
+    uint8_t newSha[32]; if (!fileSha(work, newSha)) { g_imgWhy = L"the new restore system file cannot be read"; return IMG_FAILED; }
+    // 3. swap on the SnapKit partition: new copy next to it (checked), old -> boot.wim.old, new -> boot.wim (checked); any failure = old back
+    wstring nw = wim + L".new", old = wim + L".old";
+    DeleteFileW(nw.c_str()); DeleteFileW(old.c_str());
+    uint8_t chk[32];
+    bool okNew = CopyFileW(work.c_str(), nw.c_str(), FALSE) != 0;
+    if (okNew) { HANDLE h = CreateFileW(nw.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr); if (h != INVALID_HANDLE_VALUE) { FlushFileBuffers(h); CloseHandle(h); } }
+    if (!okNew || !fileSha(nw, chk) || !skc::ctEqual(chk, newSha, 32)) { DeleteFileW(nw.c_str()); g_imgWhy = L"the new restore system could not be written to the SnapKit partition"; return IMG_FAILED; }
+    if (!MoveFileExW(wim.c_str(), old.c_str(), MOVEFILE_WRITE_THROUGH)) { DeleteFileW(nw.c_str()); g_imgWhy = L"the old restore system could not be set aside"; return IMG_FAILED; }
+    bool placed = testFail() != L"swap" && MoveFileExW(nw.c_str(), wim.c_str(), MOVEFILE_WRITE_THROUGH) != 0;
+    if (testFail() == L"swap") wprintf(L"  (test) failure injected while the new restore system is put in place\n");
+    if (!placed || !fileSha(wim, chk) || !skc::ctEqual(chk, newSha, 32)) {
+        if (placed) DeleteFileW(wim.c_str());
+        bool back = MoveFileExW(old.c_str(), wim.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0 && fileSha(wim, chk) && skc::ctEqual(chk, curSha, 32);
+        DeleteFileW(nw.c_str());
+        wprintf(back ? L"  The previous restore system was put back (checked).\n" : L"  ! The previous restore system could NOT be put back: it is %ls\n", old.c_str());
+        g_imgWhy = back ? L"the new restore system could not be put in place" : L"the new restore system could not be put in place and the old one is at " + old;
+        return IMG_FAILED;
+    }
+    // 4. the boot entry still starts the same file; the old image goes; the marker is written
+    wstring s2, p2;
+    if (!bootEntryWim(id, s2, p2)) wprintf(L"  ! the boot entry %ls is not readable any more - check the boot menu.\n", id.c_str());
+    else wprintf(L"  Boot entry %ls kept (it starts the same file).\n", id.c_str());
+    if (!DeleteFileW(old.c_str())) MoveFileExW(old.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+    if (!writeAtomic(mark, mk + "wim=" + hexA(newSha, 32) + "\r\n")) wprintf(L"  note: the version note next to the restore system could not be written (the next update checks the image again).\n");
+    g_imgMarker = mk;
+    wprintf(L"  Restore system updated: engine %ls..., SHA-256 of boot.wim %ls...\n", wstring(mk.begin() + mk.find("engine=") + 7, mk.begin() + mk.find("engine=") + 23).c_str(), hexWof(newSha).substr(0, 16).c_str());
+    return IMG_REFRESHED;
+}
+// result for the window app: %ProgramData%\SnapKit\restore-image.txt (notice=1 -> it shows one message, EN or AR)
+static void writeImageNotice(const wchar_t* state, const wstring& why) {
+    wchar_t pd[MAX_PATH] = {0}; ExpandEnvironmentStringsW(L"%ProgramData%\\SnapKit", pd, MAX_PATH);
+    if (!exists(pd)) return;
+    SYSTEMTIME t; GetLocalTime(&t); char ts[40]; snprintf(ts, sizeof(ts), "%04u-%02u-%02u %02u:%02u", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute);
+    std::string s = "state=" + toUtf8W(state) + "\r\nversion=" + toUtf8W(SETUP_VER_IMG) + "\r\ntime=" + ts + "\r\n";
+    if (!why.empty()) s += "reason=" + toUtf8W(why) + "\r\n";
+    if (wcscmp(state, L"updated") == 0) s += "usb=remake\r\n";
+    s += "notice=1\r\n";
+    writeAtomic(wstring(pd) + L"\\restore-image.txt", s);
+}
+// run the refresh and tell the customer in plain EN + AR. Returns 0 (updated / current / no entry) or 14 (failed, old kept).
+static int refreshAndTell(const wstring& dir) {
+    if (g_work.empty()) { wstring err; if (!makeWorkDir(err)) { g_imgWhy = err; } }
+    ImgResult r = g_work.empty() ? IMG_FAILED : refreshImage(dir);
+    if (!g_mounted.empty()) { wstring o; if (run(L"\"" + g_sys + L"\\dism.exe\" /Unmount-Wim /MountDir:\"" + g_mounted + L"\" /Discard", &o, false) == 0) g_mounted.clear(); }
+    if (r == IMG_REFRESHED) {
+        writeImageNotice(L"updated", L"");
+        sayEnAr(L"The SnapKit Restore system on this PC was updated too (new protection at start-up). If you made a SnapKit Rescue USB, make it again.",
+                L"تم تحديث نظام استعادة SnapKit على هذا الجهاز أيضاً (حماية جديدة عند بدء التشغيل). إذا صنعت قرص USB للإنقاذ من SnapKit، فاصنعه مرة أخرى.");
+        return 0;
+    }
+    if (r == IMG_CURRENT || r == IMG_NOENTRY) return 0;
+    writeImageNotice(L"failed", g_imgWhy);
+    wprintf(L"  ! restore system not updated: %ls\n", g_imgWhy.c_str());
+    sayEnAr(L"The SnapKit Restore system could NOT be updated - the previous one is kept and still works. SnapKit tries again at the next update.",
+            L"تعذّر تحديث نظام استعادة SnapKit - تم الإبقاء على النظام السابق وما زال يعمل. سيحاول SnapKit مرة أخرى في التحديث القادم.");
+    return 14;
+}
+
 // ---- 0.7 F2: /update [/dir <folder>] - replaces ONLY the program files of an existing installation (engine, window app,
 // scripts). Started by "snapkit update install" after the download was checked against the signed manifest (size + SHA-256).
 // Partition, boot entry, settings, licence and snapshots are not touched. Each old file is first renamed to <name>.old
 // (Windows allows renaming a running program), the new one put in place; on any failure every file is put back.
-// Exit codes: 0 updated, 11 SnapKit not installed in that folder, 12 a file could not be replaced (everything rolled back).
+// Exit codes: 0 updated, 11 SnapKit not installed in that folder, 12 a file could not be replaced (everything rolled back),
+// 13 program folder not safe, 14 (sec fix 9) program files updated but the restore system could not be (old one kept).
 static const wchar_t* SETUP_VER = L"0.7";                       // registry DisplayVersion / version.txt: always plain
 static const wchar_t* SETUP_VER_SHOW = L"0.7" SK_BUILD_TAG_W;   // sec fix 4: what the banner shows
 static int doUpdate(wstring dir) {
@@ -695,9 +967,12 @@ static int doUpdate(wstring dir) {
     }
     // sec fix 1: an update from 0.7 or older locks %ProgramData%\SnapKit + every store and re-wraps old secrets now
     run(L"\"" + dir + (g_os64 ? L"\\snapkit64.exe" : L"\\snapkit32.exe") + L"\" secure", nullptr, false);
-    wprintf(L"SnapKit is updated to %ls (%zu files). Snapshots, settings and the licence were not touched.\n"
-            L"SnapKit - Developed by Anis Ansari - anis.ansari1991@gmail.com\n", SETUP_VER, done.size());
-    return 0;
+    wprintf(L"SnapKit is updated to %ls (%zu files). Snapshots, settings and the licence were not touched.\n", SETUP_VER, done.size());
+    // sec fix 9: the restore system (boot entry "SnapKit Restore") gets the new engine and menus too; on any failure the
+    // old one stays in place and keeps working (exit 14: program updated, restore system not)
+    int irc = refreshAndTell(dir);
+    wprintf(L"SnapKit - Developed by Anis Ansari - anis.ansari1991@gmail.com\n");
+    return irc;
 }
 
 int wmain(int argc, wchar_t** argv) {
@@ -709,7 +984,7 @@ int wmain(int argc, wchar_t** argv) {
         SetEnvironmentVariableW(L"NoDefaultCurrentDirectoryInExePath", L"1");
     }
     // ---- 0.6 switches: /silent /config <file> /log <file> /dryrun /makeconfig <file> /help ----
-    wstring cfgPath, logPath, makeCfg, buildImg, updDir; bool help = false, update = false;
+    wstring cfgPath, logPath, makeCfg, buildImg, updDir; bool help = false, update = false, refreshImg = false;
     for (int i = 1; i < argc; i++) {
         wstring a = lowerW(argv[i]);
         if (!a.empty() && a[0] == L'-') a[0] = L'/';
@@ -720,6 +995,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"/makeconfig" && i + 1 < argc) makeCfg = argv[++i];
         else if (a == L"/buildimage" && i + 1 < argc) buildImg = argv[++i];
         else if (a == L"/update") { update = true; g_silent = true; }
+        else if (a == L"/refreshimage") { refreshImg = true; g_silent = true; }   // sec fix 9: only the restore system
         else if (a == L"/dir" && i + 1 < argc) updDir = argv[++i];
         else if (a == L"/help" || a == L"/?" || a == L"/h") help = true;
         else { fwprintf(stdout, L"Unknown option: %ls  (SnapKitSetup.exe /help)\n", argv[i]); return 10; }
@@ -744,11 +1020,14 @@ int wmain(int argc, wchar_t** argv) {
                 L"  SnapKitSetup.exe /makeconfig file.ini    write a commented example config\n"
                 L"  SnapKitSetup.exe /update [/dir folder] [/log file]   replace only the program files of an\n"
                 L"      existing SnapKit (used by automatic updates; snapshots, settings, licence untouched)\n"
+                L"  SnapKitSetup.exe /refreshimage [/dir folder] [/log file]   only bring the SnapKit Restore system\n"
+                L"      (boot entry) up to this version; the old one is kept if anything fails (/update does this too)\n"
                 L"  SnapKitSetup.exe /buildimage <folder>    only build the restore system (boot.wim + boot.sdi) from this PC's\n"
                 L"      Windows Recovery image into <folder> (nothing is installed)\n"
                 L"  /dryrun  check the config and show what would be done, change nothing\n"
                 L"Exit codes: 0 ok, 1 not administrator, 2-4 install step failed, 5 first snapshot failed, 10 config error,\n"
-                L"  11-13 update: not installed / a file could not be replaced / program folder not safe (link or not admin-owned)\n");
+                L"  11-13 update: not installed / a file could not be replaced / program folder not safe (link or not admin-owned)\n"
+                L"  14 program updated but the restore system could not be (the previous one is kept), 15 no restore boot entry\n");
         return finish(0);
     }
     if (!makeCfg.empty()) {
@@ -811,7 +1090,15 @@ int wmain(int argc, wchar_t** argv) {
         wprintf(L"Restore system built: %ls  %ls\n", ow.c_str(), os.c_str());
         return finish(0);
     }
-    if (update) return finish(doUpdate(updDir));   // 0.7 F2: automatic update - program files only
+    if (update) return finish(doUpdate(updDir));   // 0.7 F2: automatic update - program files (+ sec fix 9: restore system)
+    if (refreshImg) {   // sec fix 9: bring the restore system up to this setup's version (retry after a failed refresh)
+        wstring dir = updDir;
+        if (dir.empty()) { wchar_t pfd[MAX_PATH]; ExpandEnvironmentStringsW(g_os64 ? L"%ProgramW6432%" : L"%ProgramFiles%", pfd, MAX_PATH); dir = pfd; if (dir.find(L'%') != wstring::npos) { ExpandEnvironmentStringsW(L"%ProgramFiles%", pfd, MAX_PATH); dir = pfd; } dir += L"\\SnapKit"; }
+        while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/')) dir.pop_back();
+        if (!exists(dir + L"\\snapkit64.exe") && !exists(dir + L"\\snapkit32.exe")) { wprintf(L"  ! SnapKit is not installed in %ls - use the full setup.\n", dir.c_str()); return finish(11); }
+        if (bootEntryId(dir).empty()) { wprintf(L"  ! No SnapKit Restore boot entry is recorded in %ls - run the full setup.\n", dir.c_str()); return finish(15); }
+        return finish(refreshAndTell(dir));
+    }
 
     // ---- questions --------------------------------------------------------------------
     auto usedGBof = [](wchar_t L, uint64_t* freeOut) -> uint64_t {
@@ -978,6 +1265,11 @@ int wmain(int argc, wchar_t** argv) {
 
     // ---- 3. install -------------------------------------------------------------------
     wprintf(L"\n[3/4] Installing (partition, boot menu, first snapshot - this can take a while)...\n");
+    if (!given && !g_imgMarker.empty()) {   // sec fix 9: version note next to boot.wim, so /update sees the image is current
+        uint8_t ws[32];
+        if (fileSha(wim, ws) && writeText(work + L"\\snapkit-image.txt", g_imgMarker + "wim=" + hexA(ws, 32) + "\r\n"))
+            SetEnvironmentVariableW(L"SK_IMGMARK", (work + L"\\snapkit-image.txt").c_str());
+    }
     SetEnvironmentVariableW(L"SK_WIM", wim.c_str());
     SetEnvironmentVariableW(L"SK_SDI", sdi.c_str());
     if (!recheck(g_payloads, L"before install.cmd")) { pauseI(); return finish(2); }   // sec fix 2: nothing changed since unpacking

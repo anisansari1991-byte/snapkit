@@ -244,6 +244,18 @@ It needs no kernel driver, so no EV certificate. Every tool used is free.
 - To restore: restart the PC, choose **SnapKit Restore**, type the number, then type YES.
 - To snapshot D: or E: as well: `snapkit64 create D:`
 
+## Updates and the restore system (sec fix 9)
+- `SnapKitSetup /update` (automatic updates) replaces the program files AND brings the **SnapKit Restore** system (the
+  image the boot entry starts, `sources\boot.wim` on the hidden SnapKit partition) up to the new engine, boot screen and
+  menus, so the protection added in later versions is also there at start-up. It copies the image, changes the copy,
+  checks it, then swaps it in; if anything fails, the previous image stays (byte-identical) and keeps working, and setup
+  exits with **14** (program updated, restore system not). The boot entry is never changed.
+- `SnapKitSetup /refreshimage [/dir folder] [/log file]`: only the restore system (technician retry after a 14).
+- After an update the window app says so once (English or Arabic). **Make the Rescue USB again** after an update:
+  an old Rescue USB still restores, but carries the old restore system.
+- `sources\snapkit-image.txt` next to boot.wim (and `Windows\System32\snapkit-image.txt` inside it) records the version
+  and file hashes; the update uses it to skip the image when it is already current.
+
 ## About the signature
 - The exe files are signed with a **free self-signed** certificate. Windows shows "Unknown publisher" (and SmartScreen may warn on download); the program still runs, because it isn't a driver.
 - **SnapKit never makes Windows trust this certificate** (security audit H5, sec fix 7). Older versions added it to the Root and TrustedPublisher stores; setup, `SnapKitSetup /update` and `uninstall.cmd` now remove exactly that certificate (`snapkit cert-clean`, other certificates are never touched). Updates are checked with SnapKit's own separate update key, not with Windows trust.

@@ -20,6 +20,10 @@
 #                                                  are inside it; the core extract tests need the core sections, not run).
 #                                                  The Linux NTFS reader unit test (tests/unit/ntfs_test.sh, ASan + UBSan,
 #                                                  crafted + fuzzed images) runs in the build job on every push.
+#                                                  sec fix 9 (SnapKitSetup /update refreshes the restore image) ->
+#                                                  tsec9_update_image only (real install + old-style image + failure
+#                                                  injection + refresh; t07_online / tsec7_cert also run /update but are
+#                                                  not selected: test folder without boot entry / tiny image).
 #   "vss fix" (VSS snapshot-set fixes)          -> tests/tvss_*.ps1 + t06_clone (+ build + smoke)
 #   changed tests/t05b_X.ps1 / t05c_X / t06_X / tsecN_X -> that test
 #   nothing matched                             -> build + Windows smoke check only

@@ -71,6 +71,9 @@ if not defined SK_WIM set SK_WIM=%HERE%boot.wim
 if not defined SK_SDI set SK_SDI=%HERE%boot.sdi
 copy /y "%SK_WIM%" %LTR%:\sources\boot.wim || (echo boot.wim missing - run build-winpe.cmd first & exit /b 3)
 copy /y "%SK_SDI%" %LTR%:\boot\boot.sdi || exit /b 3
+rem sec fix 9: version note of the restore image (engine / menus / PC key hashes), read by SnapKitSetup /update
+if exist "%LTR%:\sources\snapkit-image.txt" del /f /q "%LTR%:\sources\snapkit-image.txt"
+if defined SK_IMGMARK copy /y "%SK_IMGMARK%" %LTR%:\sources\snapkit-image.txt >nul
 
 rem --- 3. boot menu entry "SnapKit Restore" -------------------------------
 bcdedit /enum {ramdiskoptions} >nul 2>&1 || bcdedit /create {ramdiskoptions} /d "SnapKit Ramdisk" >nul
