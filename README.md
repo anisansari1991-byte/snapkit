@@ -216,11 +216,9 @@ It needs no kernel driver, so no EV certificate. Every tool used is free.
 | scripts/install.cmd | Creates the hidden partition, adds the boot menu entry, takes the first snapshot |
 | scripts/snapshot-now.cmd | Takes a snapshot now |
 | scripts/schedule-daily.cmd | Takes an automatic snapshot every day |
-| scripts/trust-cert.cmd | Makes a PC trust the SnapKit certificate |
 | scripts/uninstall.cmd | Removes the boot entry and the scheduled task |
 | winpe/build-winpe.cmd, restore-start.cmd, restore-menu.cmd | Build the restore system (boot.wim); simple screen (skboot.exe) with the text menu as fallback |
-| cert/SnapKit.pfx | Signing certificate with its private key. The password is kept separately; never share it. |
-| cert/SnapKit.cer | Public certificate, for trusting it on PCs |
+| cert/SnapKit.cer | Public part of the SnapKit signing certificate (the PFX with the private key is never in this repo). SnapKit no longer asks Windows to trust it. |
 | build.sh | Builds from source on Linux with free mingw-w64 |
 
 ## Step 1: Build the restore system once, on your own PC
@@ -232,7 +230,7 @@ It needs no kernel driver, so no EV certificate. Every tool used is free.
 ## Step 2: Install on a PC (TEST IN A VIRTUALBOX VM FIRST)
 1. Copy these into one folder: `bin\snapkit32.exe`, `bin\snapkit64.exe`, `scripts\*.cmd`, and from dist, `boot.wim` and `boot.sdi`. Use the boot.wim that matches the PC's Windows bitness.
 2. Open cmd as Administrator and run `install.cmd C 150`. This takes 150 GB from C: for the hidden partition.
-3. Optional: `trust-cert.cmd` and `schedule-daily.cmd 20:00` (default 20:00).
+3. Optional: `schedule-daily.cmd 20:00` (default 20:00).
 
 ## Daily use
 - `snapkit64 create C: --desc "before update"`: take a snapshot
@@ -242,9 +240,10 @@ It needs no kernel driver, so no EV certificate. Every tool used is free.
 - To snapshot D: or E: as well: `snapkit64 create D:`
 
 ## About the signature
-- The exe files are signed with a **free self-signed** certificate. On PCs where you run trust-cert.cmd, the publisher shows as "SnapKit (Anis Ansari)".
-- On other PCs, Windows will show "Unknown publisher" but the program still runs, because it isn't a driver.
-- A paid certificate is only needed if you sell it publicly and want SmartScreen to show no warning. That's optional.
+- The exe files are signed with a **free self-signed** certificate. Windows shows "Unknown publisher" (and SmartScreen may warn on download); the program still runs, because it isn't a driver.
+- **SnapKit never makes Windows trust this certificate** (security audit H5, sec fix 7). Older versions added it to the Root and TrustedPublisher stores; setup, `SnapKitSetup /update` and `uninstall.cmd` now remove exactly that certificate (`snapkit cert-clean`, other certificates are never touched). Updates are checked with SnapKit's own separate update key, not with Windows trust.
+- The only real fix for "Unknown publisher" is a certificate from a public certificate authority (paid). With zero budget: keep the self-signed one and accept the warning.
+- Keep the PFX (private key) and its password in two different places, never in this repo, never shared.
 
 ## Limits in this version (Phase 0)
 - Each snapshot is a full image. Incremental snapshots (changed data only) come in Phase 1.

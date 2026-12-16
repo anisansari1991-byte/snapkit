@@ -4,8 +4,7 @@
 #define IDR_SNAPNOW     104
 #define IDR_DAILY       105
 #define IDR_UNINSTALL   106
-#define IDR_TRUST       107
-#define IDR_CER         108
+// 107, 108: trust-cert.cmd + SnapKit.cer until sec fix 7 (H5) - no longer shipped, numbers not reused
 #define IDR_RESTOREMENU 109
 #define IDR_RESCUE      110
 #define IDR_MAKEUSB     111

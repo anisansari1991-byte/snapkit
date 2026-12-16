@@ -13,6 +13,8 @@
 #                                                  sec fix 6 (H6 parser bounds, crafted .ski files) -> tsec6_bounds; the same
 #                                                  head commit also changes tsec5_hdrauth.ps1 (third PC key), so the
 #                                                  changed-test rule below adds sec5_hdrauth -> build + smoke + sec6 + sec5
+#                                                  sec fix 7 (H5 certificate trust) -> tsec7_cert + t07_online (update
+#                                                  signature checks still work; /update now also runs cert-clean)
 #   "vss fix" (VSS snapshot-set fixes)          -> tests/tvss_*.ps1 + t06_clone (+ build + smoke)
 #   changed tests/t05b_X.ps1 / t05c_X / t06_X / tsecN_X -> that test
 #   nothing matched                             -> build + Windows smoke check only
@@ -45,8 +47,9 @@ else
       0.7)  add "${T07[$((n-1))]}";;
     esac
   done < <(echo "$MSGS" | grep -oiE '(^|[^0-9.])(0\.5b|0\.5c|0\.6|0\.7) feature [0-9]+' | sed -E 's/^[^0-9]*//; s/ feature / /I')
-  for n in $(echo "$MSGS" | grep -oiE '(^|[^a-z])sec fix [0-9]+' | grep -oE '[0-9]+$'); do
-    for t in "${TSEC[@]}"; do case "$t" in sec${n}_*) add "$t";; esac; done
+  for sn in $(echo "$MSGS" | grep -oiE '(^|[^a-z])sec fix [0-9]+' | grep -oE '[0-9]+$'); do   # sn: add() uses $n itself
+    for t in "${TSEC[@]}"; do case "$t" in sec${sn}_*) add "$t";; esac; done
+    [ "$sn" = 7 ] && add online   # sec fix 7: SnapKitSetup /update + signed update manifest checks (t07_online)
   done
   if echo "$MSGS" | grep -qiE '(^|[^a-z])vss fix'; then
     for t in "${TSEC[@]}"; do case "$t" in vss_*) add "$t";; esac; done

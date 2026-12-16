@@ -9,7 +9,10 @@
 //        b) the PC's own Windows Recovery image (winre.wim) is copied, the SnapKit restore
 //           menu is added with Windows' built-in DISM, and the result is used. No ADK needed.
 //   3. Runs install.cmd (hidden SNAPSTORE partition, boot entry, first snapshot).
-//   4. Optionally schedules a daily snapshot and trusts the SnapKit certificate.
+//   4. Optionally schedules a daily snapshot.
+// sec fix 7 (security audit 2026-12-15, H5): setup NEVER adds the SnapKit certificate to a Windows trust store any more
+// (it used to put it into Root + TrustedPublisher). install.cmd and /update run "snapkit cert-clean", which removes
+// exactly that certificate where an older SnapKit put it; uninstall.cmd does the same. trust-cert.cmd is no longer shipped.
 //
 // sec fix 2 (security audit 2026-12-15, H1): everything is unpacked into a NEW folder with a random name under
 // %SystemRoot%\Temp that is created admin-only (protected DACL: SYSTEM + Administrators) in the same call that makes it,
@@ -647,7 +650,7 @@ static int doUpdate(wstring dir) {
     struct F { int id; const wchar_t* name; bool always; } files[] = {
         {IDR_SNAPKIT32, L"snapkit32.exe", true}, {IDR_SNAPKIT64, L"snapkit64.exe", true}, {IDR_GUI, L"SnapKit.exe", true},
         {IDR_SNAPNOW, L"snapshot-now.cmd", false}, {IDR_DAILY, L"schedule-daily.cmd", false}, {IDR_UNINSTALL, L"uninstall.cmd", false},
-        {IDR_TRUST, L"trust-cert.cmd", false}, {IDR_MAKEUSB, L"make-rescue-usb.cmd", false}, {IDR_CER, L"SnapKit.cer", false} };
+        {IDR_MAKEUSB, L"make-rescue-usb.cmd", false} };   // sec fix 7: trust-cert.cmd + SnapKit.cer no longer shipped
     std::vector<wstring> done;   // names whose old copy is now <name>.old
     bool ok = true;
     for (auto& f : files) {
@@ -667,6 +670,16 @@ static int doUpdate(wstring dir) {
         for (auto& n : done) { wstring cur = dir + L"\\" + n; MoveFileExW((cur + L".old").c_str(), cur.c_str(), MOVEFILE_REPLACE_EXISTING); }
         wprintf(L"  ! Update stopped - the previous SnapKit files were put back. Nothing else was changed.\n");
         return 12;
+    }
+    // sec fix 7 (H5): an older SnapKit shipped trust-cert.cmd + SnapKit.cer and made Windows trust the certificate.
+    // Remove both files and, with the new engine, exactly that certificate from every trust store (nothing else is touched).
+    for (const wchar_t* gone : {L"trust-cert.cmd", L"SnapKit.cer"}) {
+        wstring p = dir + L"\\" + gone;
+        if (exists(p) && DeleteFileW(p.c_str())) wprintf(L"  removed %ls (no longer used)\n", gone);
+    }
+    {
+        DWORD crc = run(L"\"" + dir + (g_os64 ? L"\\snapkit64.exe" : L"\\snapkit32.exe") + L"\" cert-clean");   // output shown in the update log
+        if (crc) wprintf(L"  ! the old SnapKit certificate could not be removed everywhere (code %lu) - run \"snapkit cert-clean\" as administrator.\n", crc);
     }
     for (auto& n : done) {   // old copies: delete now, or at the next restart when still running
         wstring old = dir + L"\\" + n + L".old";
@@ -940,7 +953,7 @@ int wmain(int argc, wchar_t** argv) {
     struct { int id; const wchar_t* name; } files[] = {
         {IDR_SNAPKIT32, L"snapkit32.exe"}, {IDR_SNAPKIT64, L"snapkit64.exe"}, {IDR_INSTALL, L"install.cmd"},
         {IDR_SNAPNOW, L"snapshot-now.cmd"}, {IDR_DAILY, L"schedule-daily.cmd"}, {IDR_UNINSTALL, L"uninstall.cmd"},
-        {IDR_TRUST, L"trust-cert.cmd"}, {IDR_CER, L"SnapKit.cer"}, {IDR_RESTOREMENU, L"restore-menu.cmd"},
+        {IDR_RESTOREMENU, L"restore-menu.cmd"},   // sec fix 7: no trust-cert.cmd / SnapKit.cer
         {IDR_RESCUE, L"rescue.cmd"}, {IDR_MAKEUSB, L"make-rescue-usb.cmd"}, {IDR_GUI, L"SnapKit.exe"} };
     for (auto& f : files) if (!extractChecked(f.id, work + L"\\" + f.name)) { wprintf(L"  ! could not unpack %ls\n", f.name); pauseI(); return finish(2); }
     wprintf(L"  %zu files unpacked and checked (SHA-256 = the copy inside SnapKitSetup.exe).\n", g_payloads.size());
@@ -979,7 +992,7 @@ int wmain(int argc, wchar_t** argv) {
     wstring skdir = pfd; if (skdir.find(L'%') != wstring::npos) { ExpandEnvironmentStringsW(L"%ProgramFiles%", pfd, MAX_PATH); skdir = pfd; }
     skdir += L"\\SnapKit";
     if (_wcsicmp(daily.c_str(), L"N") != 0) run(pf + skdir + L"\\schedule-daily.cmd\" " + daily + L"\"");
-    run(pf + skdir + L"\\trust-cert.cmd\"\"", nullptr, false);
+    // sec fix 7 (H5): no certificate is trusted any more (install.cmd already removed the old one with "snapkit cert-clean")
     // 0.7: optional activation (the 15-day trial already started in install.cmd; it never restarts on a reinstall)
     {
         wstring key = g_silent ? (g_cfg.count(L"licensekey") ? g_cfg[L"licensekey"] : L"")

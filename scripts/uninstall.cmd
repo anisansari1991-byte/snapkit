@@ -14,6 +14,9 @@ if /i "%PROCESSOR_ARCHITECTURE%"=="AMD64" set EXE=%ProgramFiles%\SnapKit\snapkit
 if defined PROCESSOR_ARCHITEW6432 set EXE=%ProgramFiles%\SnapKit\snapkit64.exe
 if exist "%EXE%" "%EXE%" schedule remove all >nul 2>&1
 if exist "%EXE%" "%EXE%" agent off >nul 2>&1
+rem sec fix 7 (H5): remove the SnapKit certificate an older SnapKit made Windows trust (exactly that one, nothing else)
+if exist "%EXE%" "%EXE%" cert-clean
+if not exist "%EXE%" for %%S in (Root TrustedPublisher) do certutil -delstore %%S 38f97e4a6f8a85ae8be75db3a1dc1654788d67df >nul 2>&1
 netsh advfirewall firewall delete rule name="SnapKit LAN Agent" >nul 2>&1
 for %%T in ("SnapKit Daily Snapshot" "SnapKit Weekly Verify" "SnapKit Health Check" "SnapKit LAN Agent" "SnapKit Online Check") do schtasks /delete /f /tn %%T >nul 2>&1
 reg delete "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SnapKit" /f >nul 2>&1

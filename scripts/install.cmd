@@ -63,7 +63,9 @@ mkdir "%ProgramFiles%\SnapKit" 2>nul
 copy /y "%HERE%snapkit32.exe" "%ProgramFiles%\SnapKit\" >nul
 copy /y "%HERE%snapkit64.exe" "%ProgramFiles%\SnapKit\" >nul
 if exist "%HERE%SnapKit.exe" copy /y "%HERE%SnapKit.exe" "%ProgramFiles%\SnapKit\" >nul
-for %%F in (snapshot-now.cmd schedule-daily.cmd uninstall.cmd trust-cert.cmd make-rescue-usb.cmd SnapKit.cer) do if exist "%HERE%%%F" copy /y "%HERE%%%F" "%ProgramFiles%\SnapKit\" >nul
+for %%F in (snapshot-now.cmd schedule-daily.cmd uninstall.cmd make-rescue-usb.cmd) do if exist "%HERE%%%F" copy /y "%HERE%%%F" "%ProgramFiles%\SnapKit\" >nul
+rem sec fix 7 (H5): SnapKit no longer ships trust-cert.cmd / SnapKit.cer - remove copies an older SnapKit left here
+for %%F in (trust-cert.cmd SnapKit.cer) do if exist "%ProgramFiles%\SnapKit\%%F" del /f /q "%ProgramFiles%\SnapKit\%%F"
 mkdir %LTR%:\sources %LTR%:\boot %LTR%:\snapkit 2>nul
 if not defined SK_WIM set SK_WIM=%HERE%boot.wim
 if not defined SK_SDI set SK_SDI=%HERE%boot.sdi
@@ -113,6 +115,9 @@ if /i "%MODE%"=="cross" (
 
 rem sec fix 1 (C1 + C2): %ProgramData%\SnapKit, the licence folder and every store (hidden SNAPSTORE included) -> SYSTEM + Administrators only
 "%ProgramFiles%\SnapKit\%EXE%" secure >nul || echo WARNING: SnapKit could not protect all of its folders - run "snapkit secure" as Administrator.
+rem sec fix 7 (H5): Windows must NOT trust the SnapKit signing certificate. An older SnapKit added it to Root and
+rem TrustedPublisher; remove exactly that certificate (other certificates are never touched). Nothing is ever added.
+"%ProgramFiles%\SnapKit\%EXE%" cert-clean || echo WARNING: the old SnapKit certificate could not be removed - run "snapkit cert-clean" as Administrator.
 
 rem --- 6. "Apps and Features" entry -------------------------------------------
 set ARP=HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SnapKit

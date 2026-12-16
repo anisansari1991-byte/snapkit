@@ -73,6 +73,13 @@ mkdir -p "$OUT"
 CXXFLAGS="-std=c++17 -O2 -municode -static -s -Wall -D_WIN32_WINNT=0x0601 $BUILDDEF"
 # zstd 1.5.7 (BSD, vendored unchanged in third_party/zstd): built per arch, single-threaded, no assembler (Win7 + mingw)
 ZSRC="third_party/zstd/lib/common/*.c third_party/zstd/lib/compress/*.c third_party/zstd/lib/decompress/*.c"
+# sec fix 7 (H5): "snapkit cert-clean" removes exactly the old SnapKit certificate from Windows trust stores; the
+# thumbprint compiled into the engine must be the SHA-1 of cert/SnapKit.cer (the certificate older setups trusted)
+CERT_SHA1=$(sha1sum cert/SnapKit.cer | cut -c1-40 | tr a-f A-F)
+grep -q "SK_OLDCERT_THUMB = L\"$CERT_SHA1\"" src/snapkit.cpp || { echo "BUILD STOPPED: SK_OLDCERT_THUMB in src/snapkit.cpp is not the SHA-1 of cert/SnapKit.cer ($CERT_SHA1)" >&2; exit 2; }
+if grep -rqiE 'certutil[^\r\n]*-addstore|Import-Certificate|CertAddEncodedCertificateToStore' scripts winpe src; then
+  echo "BUILD STOPPED: something shipped adds a certificate to a Windows store (sec fix 7)" >&2; exit 2
+fi
 for t in x86_64:64 i686:32; do
   a=${t%%:*}; b=${t##*:}
   zd=zstd_obj$b; rm -rf $zd; mkdir -p $zd
