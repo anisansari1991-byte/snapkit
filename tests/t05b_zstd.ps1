@@ -32,9 +32,10 @@ $row = TsvRow 'legacy-lznt1'
 Result 'old LZNT1 image (v1) written by the test hook' ($r.code -eq 0 -and $row -ne $null -and (HdrVersion $row[8]) -eq 1 -and $row[11] -eq 'lznt1')
 $r = Run $sk @('list'); Result 'list shows Type full* for the old image' ($r.out -match 'full\*\s+legacy-lznt1')
 if ($row) {
-    $r = Run $sk @('verify',$row[0]); Result 'verify old LZNT1 image' ($r.code -eq 0)
+    # sec fix 5: an old image has no seal - used only after the user confirms (--trust-unverified)
+    $r = Run $sk @('verify',$row[0],'--trust-unverified'); Result 'verify old LZNT1 image' ($r.code -eq 0)
     "legacy damage" | Set-Content 'T:\files\note.txt'
-    $r = Run $sk @('restore',$row[0],'--target','auto','--yes'); Start-Sleep 3
+    $r = Run $sk @('restore',$row[0],'--target','auto','--yes','--trust-unverified'); Start-Sleep 3
     $d = Compare-Object $hZ (HashTree 'T:\'); Result 'restore of an old LZNT1 image: files identical' ($r.code -eq 0 -and $d.Count -eq 0) "diff=$($d.Count)"
 }
 # level from settings

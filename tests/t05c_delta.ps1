@@ -35,7 +35,7 @@ Result 'delta and full restore cover the same chunk count' ($c3[1] -eq $c[1])
 $r = Run $sk @('create','T:','--store',$dts,'--legacy-lznt1','--desc','delta-old'); $no = SnapNum (Run $sk @('list','--store',$dts)).out 'delta-old'
 $oldBase = HashTree 'T:\'
 "delta old $(Get-Random)" | Set-Content 'T:\files\note.txt'
-$r = Run $sk @('restore',"$no",'--store',$dts,'--target','T:','--yes'); $c4 = Chunks $r.out
+$r = Run $sk @('restore',"$no",'--store',$dts,'--target','T:','--yes','--trust-unverified'); $c4 = Chunks $r.out   # sec fix 5: old image = no seal
 Start-Sleep 3
 $d4 = Compare-Object $oldBase (HashTree 'T:\')
 # (older images zero the free clusters inside a chunk, so on a drive with old data in free space most chunks really differ
