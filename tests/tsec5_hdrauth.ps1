@@ -18,7 +18,7 @@ $rkey5 = Join-Path $root 'tests\keys\test-reset-private.txt'
 $menu5 = Join-Path $root 'winpe\restore-menu.cmd'
 Remove-Item Env:SK_TRUST_UNVERIFIED, Env:SK_TEST_SEAL_PC_KEY, Env:SK_TEST_NO_SEAL, Env:SK_TEST_PE, Env:SK_TEST_PE_KEY, Env:SK_AUTO_TRUST -ErrorAction SilentlyContinue
 # list --tsv gives \\?\Volume{..}\snapkit\x.ski for the hidden-letter-free store path; PowerShell's file cmdlets need S:\
-function Sp($p) { if ($p -match '^\\\\\?\\Volume\{[^}]+\}\\(.*)$') { return 'S:\' + $Matches[1] } return $p }
+function StorePath5($p) { if ($p -match '^\\\\\?\\Volume\{[^}]+\}\\(.*)$') { return 'S:\' + $Matches[1] } return $p }
 function Tsv5($label) { $r = Run $sk @('list', '--tsv'); foreach ($l in ($r.out -split "`n")) { $c = $l -split "`t"; if ($c.Count -ge 9 -and $c[4] -eq $label) { return $c } }; return $null }
 function U64($f, [long]$off) { $fs = [IO.File]::OpenRead($f); $b = [byte[]]::new(8); $fs.Position = $off; [void]$fs.Read($b, 0, 8); $fs.Close(); return [BitConverter]::ToUInt64($b, 0) }
 function U32($f, [long]$off) { $fs = [IO.File]::OpenRead($f); $b = [byte[]]::new(4); $fs.Position = $off; [void]$fs.Read($b, 0, 4); $fs.Close(); return [BitConverter]::ToUInt32($b, 0) }
@@ -52,7 +52,7 @@ $kb = [byte[]]::new(40); [Text.Encoding]::ASCII.GetBytes('SKPCKEY1').CopyTo($kb,
 # ---- 0. a new snapshot is sealed
 'sec5 base' | Set-Content 'T:\files\sec5.txt'
 $r = Run $sk @('create', 'T:', '--store', 'S:', '--full', '--keep', '0', '--desc', 'sec5base')
-$row = Tsv5 'sec5base'; $num = if ($row) { $row[0] } else { '0' }; $file = if ($row) { Sp $row[8] } else { '' }
+$row = Tsv5 'sec5base'; $num = if ($row) { $row[0] } else { '0' }; $file = if ($row) { StorePath5 $row[8] } else { '' }
 $info = Run $sk @('info', $num)
 Result 'sec5: new snapshot is sealed (header SKSEAL01, list seal column ok, info SEAL=ok)' ($r.code -eq 0 -and $row -and $row.Count -ge 15 -and $row[14] -eq 'ok' -and (Ascii $file 840 8) -eq 'SKSEAL01' -and $info.out -match 'SEAL=ok') "#$num"
 $tabOff = if ($file) { U64 $file 856 } else { 0 }; $tabCnt = if ($file) { U64 $file 864 } else { 0 }; $mapOff = if ($file) { U64 $file 768 } else { 0 }
@@ -114,7 +114,7 @@ $r = Run $sk @('verify', $xf); Result 'sec5: cross-store copy (other volume) ver
 Remove-Item 'T:\files\sec5-marker.txt' -Force -ErrorAction SilentlyContinue; 'sec5 old' | Set-Content 'T:\files\sec5.txt'
 $env:SK_TEST_NO_SEAL = '1'; $r = Run $sk @('create', 'T:', '--store', 'S:', '--full', '--keep', '0', '--desc', 'sec5old'); Remove-Item Env:SK_TEST_NO_SEAL
 $hOld = HashTree 'T:\'
-$ro = Tsv5 'sec5old'; $nOld = if ($ro) { $ro[0] } else { '0' }; $fOld = if ($ro) { Sp $ro[8] } else { '' }
+$ro = Tsv5 'sec5old'; $nOld = if ($ro) { $ro[0] } else { '0' }; $fOld = if ($ro) { StorePath5 $ro[8] } else { '' }
 $l = Run $sk @('list')
 Result 'sec5: snapshot without a seal is listed as old ("NOT SEALED: older format")' ($r.code -eq 0 -and $ro -and $ro[14] -eq 'old' -and $l.out -match 'sec5old\s+\[NOT SEALED: older format\]')
 $v = Run $sk @('verify', $nOld); $tc = Run $sk @('trust-check', $nOld)
@@ -166,7 +166,7 @@ Result 'sec5: back on the first PC: its own seal was kept (second slot) -> still
 $pa = 'Sec5-Pass-1'; $pb = 'Sec5-Pass-2'; $pc = 'Sec5-Pass-3'
 Run $sk @('password', 'set', '--new', $pa) | Out-Null
 $r = Run $sk @('create', 'T:', '--store', 'S:', '--full', '--keep', '0', '--encrypt', '--desc', 'sec5enc', '--password', $pa)
-$re = Tsv5 'sec5enc'; $nE = if ($re) { $re[0] } else { '0' }; $fE = if ($re) { Sp $re[8] } else { '' }
+$re = Tsv5 'sec5enc'; $nE = if ($re) { $re[0] } else { '0' }; $fE = if ($re) { StorePath5 $re[8] } else { '' }
 Result 'sec5: encrypted snapshot sealed (PC MAC + data-key MAC)' ($r.code -eq 0 -and $re -and $re[6] -eq '1' -and $re[14] -eq 'ok' -and -not ((Ascii $fE 976 32) -eq ([string][char]0 * 32)))
 $env:SK_TEST_SEAL_PC_KEY = $other5
 $ro = Tsv5 'sec5enc'; $v = Run $sk @('verify', $nE, '--no-recovery', '--password', $pa)
@@ -197,7 +197,7 @@ $pb5 = Tsv5 'sec5base'; $po = Tsv5 'sec5old2'; $nPE = if ($pb5) { $pb5[0] } else
 $v = Run $sk @('verify', $nPE); $vt = Run $sk @('verify', $t5)
 Result 'sec5: restore system (PC key from the image): sealed snapshot verifies, a changed one is refused (47)' ($pb5 -and $pb5[14] -eq 'ok' -and $v.code -eq 0 -and $v.out -match 'Seal: ok' -and $vt.code -eq 47)
 # (another PC's restore system ignores S: - not registered to it - so the store is named explicitly)
-$env:SK_TEST_PE_KEY = $other5; $vo = Run $sk @('verify', $(if ($pb5) { Sp $pb5[8] } else { 'x' }), '--store', 'S:'); $env:SK_TEST_PE_KEY = $keyf5
+$env:SK_TEST_PE_KEY = $other5; $vo = Run $sk @('verify', $(if ($pb5) { StorePath5 $pb5[8] } else { 'x' }), '--store', 'S:'); $env:SK_TEST_PE_KEY = $keyf5
 Result 'sec5: restore system of ANOTHER PC (other key): plain snapshot refused (46)' ($vo.code -eq 46)
 'sec5 pe changed' | Set-Content 'T:\files\sec5.txt'; $hx = HashTree 'T:\'
 $g = Gui5 @('--auto', "restore:$nO2") 'unsealed-stop'
