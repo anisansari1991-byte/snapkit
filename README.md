@@ -30,7 +30,13 @@ made for people who are not technical:
   or copy Desktop / Documents / Pictures ... from a snapshot to a USB drive.
 - **Fix for new PC** - after restoring onto different hardware (disk drivers, start-up files).
 - **Rescue onto new disk** - put a snapshot onto a new / replaced disk (type ERASE to confirm).
-- **Command prompt (advanced)**, Restart, Turn off, and an English / Arabic button (Arabic = right-to-left).
+- **For technicians** (command prompt), Restart, Turn off, and an English / Arabic button (Arabic = right-to-left).
+  Security fix 3: the command prompt opens only after the restore password, or - when none is set - a technician unlock
+  code: the screen shows a request code, Anis signs it with `skreset unlock <request code> --key <file>`, and the code
+  works once. The text menu has the same gate (`snapkit boot-unlock gate`), and everything typed in it is read and checked
+  by the engine (`snapkit menu-ask`), never by cmd. The restore system uses only snapshot stores registered to this PC
+  (`store.sig`, signed with this PC's key that setup puts into the restore image); a USB stick or disk with a fake
+  `auth.dat` is ignored. `snapkit store-register <X:>` registers an older extra store; `snapkit pc-key status` shows them.
 Mouse or keyboard (Tab, Enter, Esc = back); works from 640x480 up. Win32 + GDI only (skboot.exe), so it starts on the
 WinRE images of Windows 7 to 11, 32 and 64 bit. Setup copies this PC's own Arabic-capable fonts into the restore image,
 so Arabic never shows as boxes; if no such font is found, the Arabic button is switched off.

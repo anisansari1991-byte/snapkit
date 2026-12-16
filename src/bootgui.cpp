@@ -12,7 +12,8 @@
 // All real work is done by the tested engine (snapkit.exe) and rescue.cmd - this screen only asks plain questions.
 // winpe\restore-start.cmd starts it and falls back to the old text menu (restore-menu.cmd) when it cannot start.
 //
-//   skboot.exe --boot                     full screen (WinPE). Exit: 10 restart, 11 turn off, 12 command prompt
+//   skboot.exe --boot                     full screen (WinPE). Exit: 10 restart, 11 turn off, 12 command prompt (only after
+//                                         the restore password, or - none set - a technician unlock code: sec fix 3)
 //   skboot.exe [--size 800x600]           normal window (Windows, for checks)
 //   skboot.exe --lang ar|en
 //   skboot.exe --selftest <log> [--size WxH]   headless: builds every screen in both languages and at 640x480,
@@ -20,6 +21,8 @@
 //   skboot.exe --auto restore:<#>[:<password>] --log <file>    test hook: clicks through the real screens
 //              --auto deleted:<#>[:<password>]                 (bring back deleted files)
 //              --auto copy:<#>:<password|->:<X:><snapshot folder>    (copy files to another drive, e.g. copy:3:-:F:\files)
+//              --auto cmd[:-:<password or unlock code>]       (For technicians: 12 = command prompt allowed, 20 wrong
+//                                                              password, 30 stopped at the lock screen, 31 code refused)
 //   environment: SK_ENGINE=<engine exe> (default: snapkit.exe next to skboot.exe, else snapkit64/32.exe),
 //                SK_BOOTGUI_NOARABIC=1 (act as if no Arabic font exists: fallback check),
 //                SK_BOOTGUI_FAIL=<code> (exit at once with that code: tests the text-menu fallback)
@@ -53,7 +56,8 @@ enum S {
     T_F_DOWNLOADS, T_F_VIDEOS, T_F_MUSIC, T_F_ALL, T_FREE, T_PROG_COPY, T_DONE_COPY, T_CHOOSE_BOTH,
     T_HW_TITLE, T_HW_TEXT, T_HW_NONE, T_HW_DRV, T_HW_CHECK, T_HW_FIX, T_PROG_HW, T_DONE_HW,
     T_RS_TITLE, T_RS_TEXT, T_RS_SNAP, T_RS_DISK, T_RS_TYPE, T_RS_START, T_RS_TYPE_ERR, T_PROG_RS, T_DONE_RS, T_NO_DISKS,
-    T_DISK_EMPTY, T_DISK_DATA, T_SELECT_ONE, T_LOCKED, T_NO_ARABIC, T_MONTHS, T_FAIL_LIC, T_COUNT_
+    T_DISK_EMPTY, T_DISK_DATA, T_SELECT_ONE, T_LOCKED, T_NO_ARABIC, T_MONTHS, T_FAIL_LIC,
+    T_UL_TITLE, T_UL_TEXT, T_UL_CODE, T_UL_WRONG, T_UL_NOREQ, T_UL_OPEN, T_COUNT_
 };
 struct Row { S id; const wchar_t* en; const wchar_t* ar; };
 static const Row STR[] = {
@@ -70,7 +74,7 @@ static const Row STR[] = {
     {T_LANG, L"العربية", L"English"},
     {T_RESTART, L"Restart", L"إعادة التشغيل"},
     {T_SHUTDOWN, L"Turn off", L"إيقاف التشغيل"},
-    {T_CMD, L"Command prompt (advanced)", L"موجه الأوامر (متقدم)"},
+    {T_CMD, L"For technicians", L"للفنيين"},
     {T_BACK, L"Back", L"رجوع"},
     {T_NEXT, L"Next", L"التالي"},
     {T_OK, L"OK", L"موافق"},
@@ -159,6 +163,14 @@ static const Row STR[] = {
                L"يناير|فبراير|مارس|أبريل|مايو|يونيو|يوليو|أغسطس|سبتمبر|أكتوبر|نوفمبر|ديسمبر"},
     {T_FAIL_LIC, L"Trial ended - activate to restore or take snapshots. Start Windows, open SnapKit and press Activate. Your snapshots are safe and kept.",
                  L"انتهت الفترة التجريبية - فعّل البرنامج للاستعادة أو لالتقاط اللقطات. شغّل ويندوز وافتح SnapKit واضغط تفعيل. لقطاتك آمنة ومحفوظة."},
+    // sec fix 3 (H3a): the command prompt is locked for normal users
+    {T_UL_TITLE, L"Technician unlock", L"فتح القفل للفني"},
+    {T_UL_TEXT, L"The command prompt is only for technicians and is locked on this PC. Send this request code to Anis Ansari (anis.ansari1991@gmail.com) or your administrator and type the unlock code you get back:",
+                L"موجه الأوامر للفنيين فقط وهو مقفل على هذا الجهاز. أرسل رمز الطلب هذا إلى أنيس أنصاري (anis.ansari1991@gmail.com) أو إلى المسؤول، ثم اكتب رمز فتح القفل الذي تحصل عليه:"},
+    {T_UL_CODE, L"Unlock code:", L"رمز فتح القفل:"},
+    {T_UL_WRONG, L"This unlock code is not valid. Check it and try again.", L"رمز فتح القفل غير صالح. تحقق منه وحاول مرة أخرى."},
+    {T_UL_NOREQ, L"No request code could be made (code %d).", L"تعذر إنشاء رمز الطلب (الرمز %d)."},
+    {T_UL_OPEN, L"Unlock", L"فتح القفل"},
 };
 static int g_lang = 0;
 static const wchar_t* T(S id) { for (auto& r : STR) if (r.id == id) return g_lang ? r.ar : r.en; return L"?"; }
@@ -322,13 +334,13 @@ static int runEngine(const std::wstring& args, std::wstring& out, const EnvList&
 }
 
 // ---------------------------------------------------------------- state
-enum Screen { SC_HOME, SC_PASSWORD, SC_PICK, SC_CONFIRM, SC_PROGRESS, SC_DONE, SC_FAIL, SC_FILES, SC_DELPREVIEW, SC_COPY, SC_HWFIX, SC_RESCUE, SC_COUNT };
-static const wchar_t* SCREEN_NAME[] = { L"home", L"password", L"pick", L"confirm", L"progress", L"done", L"fail", L"files", L"delpreview", L"copy", L"hwfix", L"rescue" };
+enum Screen { SC_HOME, SC_PASSWORD, SC_PICK, SC_CONFIRM, SC_PROGRESS, SC_DONE, SC_FAIL, SC_FILES, SC_DELPREVIEW, SC_COPY, SC_HWFIX, SC_RESCUE, SC_UNLOCK, SC_COUNT };
+static const wchar_t* SCREEN_NAME[] = { L"home", L"password", L"pick", L"confirm", L"progress", L"done", L"fail", L"files", L"delpreview", L"copy", L"hwfix", L"rescue", L"unlock" };
 enum Flow { FL_NONE, FL_RESTORE, FL_FILES, FL_HWFIX, FL_RESCUE, FL_CMD };
 enum {
     ID_TITLE = 1001, ID_SUB, ID_CREDIT, ID_LANG, ID_RESTART, ID_SHUTDOWN, ID_CMD,
     ID_BIG_RESTORE = 1101, ID_BIG_FILES, ID_BIG_HWFIX, ID_BIG_RESCUE,
-    ID_LIST = 1201, ID_NEXT, ID_BACK, ID_EDIT, ID_INFO, ID_BAR, ID_PCT, ID_LIST2, ID_OPT1, ID_OPT2, ID_CHECK, ID_DETAILS, ID_REFRESH, ID_LABEL1, ID_LABEL2, ID_WARN
+    ID_LIST = 1201, ID_NEXT, ID_BACK, ID_EDIT, ID_INFO, ID_BAR, ID_PCT, ID_LIST2, ID_OPT1, ID_OPT2, ID_CHECK, ID_DETAILS, ID_REFRESH, ID_LABEL1, ID_LABEL2, ID_WARN, ID_REQ
 };
 struct Snap { std::wstring num, date, drive, label; bool locked = false; };
 struct Disk { int num = -1; std::wstring size, bus, letters, model; bool empty = false, store = false; };
@@ -337,7 +349,8 @@ HWND g_mainWnd() { return g_main; }
 static Screen g_screen = SC_HOME;
 static Flow g_flow = FL_NONE;
 static bool g_boot = false, g_selftest = false, g_busy = false, g_arabicOk = true;
-static int g_exitCode = 0, g_lastCode = 0, g_pwFails = 0;
+static int g_exitCode = 0, g_lastCode = 0, g_pwFails = 0, g_ulFails = 0;
+static std::wstring g_ulReq;                  // sec fix 3: request code shown on the technician unlock screen
 static std::wstring g_pwHex;                  // accepted restore password (hex) for this session
 static int g_pwState = -1;                    // -1 unknown, 0 no password set, 1 set
 static std::vector<Snap> g_snaps;
@@ -681,6 +694,18 @@ static void layoutRescue() {
     navRow(true, T(T_RS_START));
     int w = Sx(170); button(T(T_REFRESH), (g_cw - w) / 2, navY(), w, Sx(46), ID_REFRESH);
 }
+// sec fix 3 (H3a): no restore password set -> the command prompt needs a technician unlock code (signed by the vendor)
+static void layoutUnlock() {
+    frame(T(T_UL_TITLE), L"");
+    int m = Sx(28), y = Sx(64);
+    label(T(T_UL_TEXT), m, y, g_cw - 2 * m, Sx(88), ID_INFO, g_fDesc); y += Sx(92);
+    label(g_ulReq, m, y, g_cw - 2 * m, Sx(34), ID_REQ, g_fBig); y += Sx(42);
+    label(T(T_UL_CODE), m, y, g_cw - 2 * m, Sx(26), ID_LABEL1, g_fNorm); y += Sx(28);
+    HWND e = edit(m, y, g_cw - 2 * m, Sx(34), ID_EDIT, false); y += Sx(40);
+    label(g_ulFails ? T(T_UL_WRONG) : L"", m, y, g_cw - 2 * m, Sx(28), ID_WARN, g_fNorm);
+    navRow(true, T(T_UL_OPEN));
+    focus(e);
+}
 static void show(Screen s) {
     g_screen = s;
     clearScreen();
@@ -698,6 +723,7 @@ static void show(Screen s) {
     case SC_COPY: layoutCopy(); break;
     case SC_HWFIX: layoutHwfix(); break;
     case SC_RESCUE: layoutRescue(); break;
+    case SC_UNLOCK: layoutUnlock(); break;
     default: break;
     }
     if (g_screen == SC_HOME) focus(item(ID_BIG_RESTORE));
@@ -772,8 +798,29 @@ static void afterPassword() {
 static void startFlow(Flow f) {
     g_flow = f;
     if (g_pwState < 0) { std::wstring o; g_pwState = runEngine(L"password status", o) == 0 ? 1 : 0; }
+    if (f == FL_CMD) {   // sec fix 3 (H3a): never a command prompt without the restore password or a technician unlock code
+        if (g_pwState == 1) { g_pwHex.clear(); g_pwFails = 0; show(SC_PASSWORD); return; }   // always typed again for the prompt
+        std::wstring o; int rc = runEngine(L"boot-unlock request", o);
+        g_ulReq.clear();
+        for (auto& l : splitLines(o)) if (l.rfind(L"Request code: ", 0) == 0) g_ulReq = trim(l.substr(14));
+        logLine(L"UNLOCK request " + (g_ulReq.empty() ? L"(none)" : g_ulReq));
+        if (rc != 0 || g_ulReq.empty()) { g_lastCode = rc ? rc : 22; g_details = o; show(SC_FAIL); if (HWND sb = item(ID_SUB)) SetWindowTextW(sb, F(T_UL_NOREQ, g_lastCode).c_str()); return; }
+        g_ulFails = 0; show(SC_UNLOCK); return;
+    }
     if (g_pwState == 1 && g_pwHex.empty()) { g_pwFails = 0; show(SC_PASSWORD); return; }
     afterPassword();
+}
+static void onUnlockOk() {
+    std::wstring code = trim(textOf(item(ID_EDIT))), o;
+    if (code.empty()) return;
+    bool okChars = code.size() <= 200;
+    for (wchar_t c : code) if (!(iswalnum(c) && c < 128) && c != L'-' && c != L' ') okChars = false;
+    int rc = okChars ? runEngine(L"boot-unlock apply " + quoteArg(code), o) : 31;
+    logLine(L"UNLOCK " + std::wstring(rc == 0 ? L"accepted" : L"refused"));
+    if (rc == 0) { g_exitCode = 12; DestroyWindow(g_main); return; }
+    ++g_ulFails; g_lastCode = rc;
+    if (g_ulFails >= 3) Sleep(3000);
+    show(SC_UNLOCK);
 }
 static void goPick() { g_warn.clear(); loadSnaps(); show(SC_PICK); }
 static void onPasswordOk() {
@@ -792,6 +839,7 @@ static int curSel(int id) { HWND l = item(id); return l ? (int)SendMessageW(l, L
 static void onNext() {
     switch (g_screen) {
     case SC_PASSWORD: onPasswordOk(); break;
+    case SC_UNLOCK: onUnlockOk(); break;
     case SC_PICK: {
         int i = curSel(ID_LIST);
         if (i < 0 || i >= (int)g_snaps.size()) { g_warn = g_snaps.empty() ? L"" : T(T_SELECT_ONE); show(SC_PICK); return; }
@@ -936,7 +984,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_COMMAND: {
         int id = LOWORD(w), code = HIWORD(w);
         if (id == IDCANCEL) { onBack(); return 0; }
-        if (id == IDOK) { if (g_screen == SC_PASSWORD || GetFocus() == item(ID_EDIT)) onNext(); else { HWND f = GetFocus(); if (f && GetParent(f) == h) SendMessageW(f, BM_CLICK, 0, 0); } return 0; }
+        if (id == IDOK) { if (g_screen == SC_PASSWORD || g_screen == SC_UNLOCK || GetFocus() == item(ID_EDIT)) onNext(); else { HWND f = GetFocus(); if (f && GetParent(f) == h) SendMessageW(f, BM_CLICK, 0, 0); } return 0; }
         if ((id == ID_LIST || id == ID_LIST2) && code == LBN_DBLCLK && id == ID_LIST && (g_screen == SC_PICK)) { onNext(); return 0; }
         if (code != BN_CLICKED && code != 0) return 0;
         if (g_busy || g_inCall) return 0;
@@ -1009,14 +1057,20 @@ void autoTick() {
     if (g_busy || g_inCall || !g_main) return;
     static Screen last = SC_COUNT; static int same = 0;
     if (g_screen == last) { if (++same > 600) { logLine(L"AUTO stuck on " + std::wstring(SCREEN_NAME[g_screen])); autoFinish(98); return; } } else { last = g_screen; same = 0; }
-    if (same > 0 && g_screen != SC_PROGRESS && g_screen != SC_PASSWORD) return;   // act once per screen
+    if (same > 0 && g_screen != SC_PROGRESS && g_screen != SC_PASSWORD && g_screen != SC_UNLOCK) return;   // act once per screen
     switch (g_screen) {
     case SC_HOME:
         if (g_autoStep++ > 0) { autoFinish(g_lastCode ? g_lastCode : 97); return; }
-        click(g_autoKind == L"restore" ? ID_BIG_RESTORE : ID_BIG_FILES); break;
+        click(g_autoKind == L"restore" ? ID_BIG_RESTORE : g_autoKind == L"cmd" ? ID_CMD : ID_BIG_FILES); break;
     case SC_PASSWORD:
         if (same > 0 && !(g_pwFails > 0 && same == 1)) return;
         if (g_pwFails > 0) { logLine(L"AUTO password refused (" + std::to_wstring(g_pwFails) + L")"); autoFinish(20); return; }
+        SetWindowTextW(item(ID_EDIT), g_autoPw.c_str()); click(ID_NEXT); break;
+    case SC_UNLOCK:   // sec fix 3 test hook: --auto cmd[:-:<unlock code>] ; 30 = stopped at the lock, 31 = code refused
+        if (same > 0 && !(g_ulFails > 0 && same == 1)) return;
+        logLine(L"AUTO unlock screen, request " + g_ulReq);
+        if (g_ulFails > 0) { autoFinish(31); return; }
+        if (g_autoPw.empty()) { autoFinish(30); return; }
         SetWindowTextW(item(ID_EDIT), g_autoPw.c_str()); click(ID_NEXT); break;
     case SC_PICK: {
         int idx = -1; for (size_t i = 0; i < g_snaps.size(); ++i) if (g_snaps[i].num == g_autoSel) idx = (int)i;
@@ -1077,6 +1131,7 @@ static int selftest() {
     g_folders = { {L"Anis  \u2013  Desktop", L"\\Users\\Anis\\Desktop"}, {L"All files of Anis", L"\\Users\\Anis"} };
     g_targets.clear(); g_hwWin = { L"E:  Windows 10 Pro 64-bit (build 19045)" };
     g_delList = { L"C:\\Users\\Anis\\Documents\\report.docx" }; g_delFiles = 1; g_delDirs = 0;
+    g_ulReq = L"AEAB-CDEF-GHIJ-KLMN-OPQR-STUV-WXYZ-2345";
     g_flow = FL_RESTORE; g_details = L"engine output line 1\nline 2"; g_doneText = L"Done text"; g_progTitle = L"Restoring drive C:"; g_lastCode = 7;
     struct Want { Screen s; std::vector<int> ids; };
     std::vector<Want> wants = {
@@ -1092,6 +1147,7 @@ static int selftest() {
         {SC_COPY, {ID_TITLE, ID_LIST, ID_LIST2, ID_NEXT, ID_BACK, ID_CREDIT}},
         {SC_HWFIX, {ID_TITLE, ID_LIST, ID_EDIT, ID_CHECK, ID_NEXT, ID_BACK, ID_DETAILS, ID_CREDIT}},
         {SC_RESCUE, {ID_TITLE, ID_LIST, ID_LIST2, ID_EDIT, ID_NEXT, ID_BACK, ID_CREDIT}},
+        {SC_UNLOCK, {ID_TITLE, ID_INFO, ID_REQ, ID_EDIT, ID_NEXT, ID_BACK, ID_CREDIT}},
     };
     const int sizes[][2] = { {640, 480}, {800, 600}, {1024, 768} };
     HDC mdc = CreateCompatibleDC(nullptr);

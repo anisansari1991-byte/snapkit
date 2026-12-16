@@ -487,6 +487,8 @@ static std::wstring nasStoreDir(const std::wstring& unc) {
 static std::wstring readDefaultStore();
 static std::map<std::wstring, std::wstring> loadStoreMap();
 static std::wstring volumeOf(const std::wstring& path);
+static bool skPeMode();
+static std::vector<std::wstring> skPeStores(const std::vector<std::wstring>& in);
 static std::vector<std::wstring> allStores() {
     std::vector<std::wstring> out;
     for (auto& v : enumVolumes()) {
@@ -513,6 +515,7 @@ static std::vector<std::wstring> allStores() {
         if (!dup) out.push_back(d);
     }
 #endif
+    if (skPeMode()) out = skPeStores(out);       // sec fix 3 (H3b): WinPE uses only stores registered to this PC
     return out;
 }
 static std::wstring configPath() {
@@ -793,13 +796,15 @@ static bool loadAuthFrom(const std::wstring& path, SkAuth& a) {
     return memcmp(a.magic, AUTH_MAGIC, 8) == 0 && a.version == 1;
 }
 // ProgramData first (running Windows), then the copies in the stores (WinPE / Rescue USB)
-static bool loadAuth(SkAuth& a) {
+static bool loadAuth(SkAuth& a);
+static void saveAuth(const SkAuth& a);
+static bool loadAuthLegacy(SkAuth& a) {
     std::wstring pd = pdDir();
     if (!pd.empty() && loadAuthFrom(pd + L"\\auth.dat", a)) return true;
     for (auto& d : allStores()) if (loadAuthFrom(d + L"\\auth.dat", a)) return true;
     return false;
 }
-static void saveAuth(const SkAuth& a) {
+static void saveAuthLegacy(const SkAuth& a) {
     std::wstring pd = pdDir();
     if (!pd.empty()) { CreateDirectoryW(pd.c_str(), nullptr); if (!writeBytes(pd + L"\\auth.dat", &a, sizeof(a))) die(L"write auth.dat"); }
     for (auto& d : allStores()) if (!writeBytes(d + L"\\auth.dat", &a, sizeof(a))) epr(L"WARNING: could not update %ls\\auth.dat\n", d.c_str());
@@ -1386,6 +1391,7 @@ static void secStoreMkdir(const std::wstring& dir) {
 static std::wstring licDirPersistRaw() { std::wstring p = pdDirRaw(); return p.empty() ? L"" : p.substr(0, p.size() - 7) + L"SnapKitLicense"; }
 static std::vector<std::wstring> allStores();
 static std::wstring findStoreRoot();
+static int authSyncAll(bool knownToo, bool quiet);   // sec fix 3 (SEC_boot.cpp)
 static int secAllStores(bool quiet, int* failed) {
     int n = 0; if (failed) *failed = 0;
     for (auto& d : allStores()) { int r = secStoreAcl(d, true, quiet); if (r == 0) ++n; else if (r == 2 && failed) ++*failed; }
@@ -1410,6 +1416,7 @@ static void secStartup(bool full) {
     secMigrateSecrets();
     if (first) {
         int failed = 0; secAllStores(!full, &failed);
+        authSyncAll(true, true);                     // sec fix 3: register the stores SnapKit set up for the restore system
         if (!marker) { const char t[] = "SnapKit sec fix 1: folders protected, secrets re-wrapped\r\n"; writeBytes(pd + L"\\security.v1", t, sizeof(t) - 1); }
     }
 }
@@ -1433,8 +1440,404 @@ static int cmdSecure() {
     std::wstring sr = findStoreRoot();
     if (!sr.empty()) for (const wchar_t* sub : {L"sources", L"boot"}) if (fileExists(sr + sub)) secStoreAcl(sr + sub, true, true);
     const char t[] = "SnapKit sec fix 1: folders protected, secrets re-wrapped\r\n"; writeBytes(pd + L"\\security.v1", t, sizeof(t) - 1);
+    authSyncAll(true, false);                        // sec fix 3: SnapKit's own stores registered for the restore system (store.sig)
     if (!g_secLog.empty()) pr(L"%ls", g_secLog.c_str());
     return (r < 0 || failed) ? 2 : 0;
+}
+
+// ---------------------------------------------------------------- sec fix 3 (audit 2026-12-15 H3): verified stores + boot command-prompt gate
+// (b) WinPE used to take auth.dat from the FIRST volume with a snapkit\snapkit.store marker, so a USB stick with a marker and
+//     an auth.dat without a password switched the restore password off. Now every registered store carries "store.sig":
+//        "SKSTSIG1" | store id (16 random bytes, made once per store) | generation (u64) | SHA-256 of its auth.dat (zeros = none)
+//        | HMAC-SHA256(PC key, everything before + serial number of the store's volume)                              = 96 bytes
+//     PC key = HMAC-SHA256(machine.key, "SNAPKIT-PCKEY-1") (machine.key = sec fix 1 admin-only per-PC key). Setup writes it into
+//     the restore image (System32\snapkit-pc.key), so the boot entry, the hotkey, the boot-fail rescue and the Rescue USB made
+//     from this PC know it. In WinPE only stores whose store.sig checks count (snapshots, auth.dat, licence copy, exclude.txt);
+//     the password comes from the verified store with the HIGHEST generation, so an old copy can never win. A store is
+//     registered by store-init / nas-add / store-move, by setup, or by "snapkit store-register" - never just by being plugged in.
+//     Restore image without a PC key (built by hand with build-winpe.cmd): removable drives are ignored and a copy WITH a
+//     password wins over one without.
+// (a) the boot screen / text menu command prompt: restore password, or - when none is set - a technician unlock code
+//     (challenge signed by the vendor reset key, domain "SNAPKIT-PECMD-1"; tools/skreset unlock <request>).
+// (c) text menu input: "snapkit menu-ask" reads every answer and prints only a checked token (restore-menu.cmd).
+// Test simulation of WinPE on normal Windows: SK_TEST_PE=1 (+ SK_TEST_PE_KEY=<key file>); ignored inside real WinPE.
+static const char* SIG_MAGIC = "SKSTSIG1";
+static const char* PCKEY_MAGIC = "SKPCKEY1";
+#pragma pack(push, 1)
+struct SkStoreSig { char magic[8]; uint8_t id[16]; uint64_t gen; uint8_t authHash[32]; uint8_t mac[32]; };
+#pragma pack(pop)
+static_assert(sizeof(SkStoreSig) == 96, "store sig size");
+static std::wstring skEnv(const wchar_t* n) { wchar_t b[MAX_PATH * 2] = {0}; DWORD k = GetEnvironmentVariableW(n, b, MAX_PATH * 2); return (k && k < MAX_PATH * 2) ? std::wstring(b) : L""; }
+static bool skPeMode() { return secInPE() || skEnv(L"SK_TEST_PE") == L"1"; }
+static std::wstring skExeDir() { wchar_t p[MAX_PATH] = {0}; GetModuleFileNameW(nullptr, p, MAX_PATH); std::wstring s = p; size_t k = s.find_last_of(L'\\'); return k == std::wstring::npos ? L"." : s.substr(0, k); }
+static std::wstring pcKeyImagePath() {           // where the key sits inside the restore image (next to snapkit.exe in System32)
+    if (!secInPE()) { std::wstring t = skEnv(L"SK_TEST_PE_KEY"); if (!t.empty()) return t; }
+    return skExeDir() + L"\\snapkit-pc.key";
+}
+static int g_pcKeyState = -1; static uint8_t g_pcKey[32];
+static bool pcKey(uint8_t k[32]) {
+    if (g_pcKeyState < 0) {
+        g_pcKeyState = 0;
+        if (skPeMode()) {
+            std::vector<uint8_t> b;
+            if (readBytes(pcKeyImagePath(), b, 4096) && b.size() == 40 && memcmp(b.data(), PCKEY_MAGIC, 8) == 0 && !isZero(b.data() + 8, 32)) { memcpy(g_pcKey, b.data() + 8, 32); g_pcKeyState = 1; }
+            if (!b.empty()) SecureZeroMemory(b.data(), b.size());
+        } else {
+            std::vector<uint8_t> e;
+            if (secEntropy(e, true) && e.size() == 32) { const char* d = "SNAPKIT-PCKEY-1"; skc::hmacSha256(e.data(), 32, d, strlen(d), g_pcKey); g_pcKeyState = 1; SecureZeroMemory(e.data(), e.size()); }
+        }
+    }
+    if (g_pcKeyState == 1) memcpy(k, g_pcKey, 32);
+    return g_pcKeyState == 1;
+}
+// the MAC also covers the serial number of the volume the store is on, so a copy of a genuine store.sig on another
+// drive (a stick) does not check
+static uint32_t storeVolSerial(const std::wstring& dir) {
+    if (isUnc(dir)) return 0;
+    std::wstring v = volumeOf(dir); DWORD sn = 0;
+    if (v.empty() || !GetVolumeInformationW(v.c_str(), nullptr, 0, &sn, nullptr, nullptr, nullptr, 0)) return 0xFFFFFFFFu;
+    return sn;
+}
+static void sigMac(const SkStoreSig& s, uint32_t serial, const uint8_t key[32], uint8_t out[32]) {
+    uint8_t b[offsetof(SkStoreSig, mac) + 4]; memcpy(b, &s, offsetof(SkStoreSig, mac)); memcpy(b + offsetof(SkStoreSig, mac), &serial, 4);
+    skc::hmacSha256(key, 32, b, sizeof(b), out);
+}
+static bool storeSigRead(const std::wstring& dir, SkStoreSig& s) {
+    std::vector<uint8_t> b;
+    if (!readBytes(dir + L"\\store.sig", b, 4096) || b.size() != sizeof(SkStoreSig)) return false;
+    memcpy(&s, b.data(), sizeof(s));
+    if (memcmp(s.magic, SIG_MAGIC, 8) != 0) return false;
+    uint8_t k[32], m[32]; if (!pcKey(k)) return false;
+    sigMac(s, storeVolSerial(dir), k, m); SecureZeroMemory(k, 32);
+    return skc::ctEqual(m, s.mac, 32);
+}
+static bool storeVerified(const std::wstring& dir, SkStoreSig* out = nullptr) { SkStoreSig s; if (!storeSigRead(dir, s)) return false; if (out) *out = s; return true; }
+static bool storeOnRemovable(const std::wstring& dir) {
+    if (isUnc(dir)) return false;
+    std::wstring v = volumeOf(dir); if (v.empty()) return false;
+    return GetDriveTypeW(v.c_str()) == DRIVE_REMOVABLE;
+}
+// WinPE: only registered stores (called at the end of allStores())
+static bool g_peNoted = false;
+static std::vector<std::wstring> skPeStores(const std::vector<std::wstring>& in) {
+    std::vector<std::wstring> out; uint8_t k[32]; bool key = pcKey(k); SecureZeroMemory(k, 32);
+    int ignored = 0;
+    for (auto& d : in) {
+        bool ok = key ? storeVerified(d) : !storeOnRemovable(d);
+        if (ok) out.push_back(d); else ++ignored;
+    }
+    if (!g_peNoted && (ignored || !key) && skEnv(L"SK_GUI") != L"1") {
+        g_peNoted = true;
+        if (!key) epr(L"NOTE: this restore system has no PC key (built by hand) - stores on removable drives are ignored.\n");
+        if (ignored) epr(L"NOTE: %d store(s) ignored - not registered to this PC (a store is registered when SnapKit creates it, or with 'snapkit store-register').\n", ignored);
+    }
+    return out;
+}
+// ---- generation of the restore password file (%ProgramData%\SnapKit\auth.gen)
+static uint64_t authGenRead() { std::vector<uint8_t> b; uint64_t g = 0; std::wstring pd = pdDirRaw(); if (!pd.empty() && readBytes(pd + L"\\auth.gen", b, 64) && b.size() == 8) memcpy(&g, b.data(), 8); return g; }
+static void authGenWrite(uint64_t g) { std::wstring pd = pdDirRaw(); if (!pd.empty()) writeBytes(pd + L"\\auth.gen", &g, 8); }
+static bool pdAuthBytes(std::vector<uint8_t>& b) {
+    std::wstring pd = pdDirRaw(); b.clear();
+    if (pd.empty() || skPeMode() || !readBytes(pd + L"\\auth.dat", b, 4096) || b.size() != sizeof(SkAuth)) { b.clear(); return false; }
+    return memcmp(b.data(), AUTH_MAGIC, 8) == 0;
+}
+// write auth.dat (the PC's own copy) + store.sig into one store (Windows only, needs the PC key)
+static bool storeSign(const std::wstring& dir, uint64_t gen, const std::vector<uint8_t>& auth) {
+    uint8_t k[32]; if (skPeMode() || !pcKey(k)) return false;
+    SkStoreSig s{}; SkStoreSig old;
+    bool keepId = storeSigRead(dir, old);
+    memcpy(s.magic, SIG_MAGIC, 8);
+    if (keepId) memcpy(s.id, old.id, 16); else skc::randomBytes(s.id, 16);
+    s.gen = gen;
+    bool ok = true;
+    if (!auth.empty()) { ok = writeBytes(dir + L"\\auth.dat", auth.data(), auth.size()); skc::sha256(auth.data(), auth.size(), s.authHash); }
+    sigMac(s, storeVolSerial(dir), k, s.mac); SecureZeroMemory(k, 32);
+    return ok && writeBytes(dir + L"\\store.sig", &s, sizeof(s));
+}
+static uint64_t maxVerifiedGen() { uint64_t m = 0; SkStoreSig s; for (auto& d : allStores()) if (storeVerified(d, &s) && s.gen > m) m = s.gen; return m; }
+// the generation every store should carry now (never lower than what a registered store already has)
+static uint64_t authGenCurrent() {
+    uint64_t g = authGenRead(), m = maxVerifiedGen();
+    if (m > g) { g = m + 1; authGenWrite(g); }
+    return g;
+}
+static bool storeUpToDate(const std::wstring& dir, uint64_t gen, const std::vector<uint8_t>& auth) {
+    SkStoreSig s; if (!storeVerified(dir, &s) || s.gen != gen) return false;
+    uint8_t h[32] = {0}; if (!auth.empty()) skc::sha256(auth.data(), auth.size(), h);
+    if (memcmp(h, s.authHash, 32) != 0) return false;
+    if (auth.empty()) return true;
+    std::vector<uint8_t> cur; return readBytes(dir + L"\\auth.dat", cur, 4096) && cur == auth;
+}
+// register one store (store-init, nas-add, store-move, store-register)
+static bool authSyncDir(const std::wstring& dir) {
+    if (skPeMode()) return false;
+    std::vector<uint8_t> a; pdAuthBytes(a);
+    uint64_t g = authGenCurrent();
+    if (storeUpToDate(dir, g, a)) return true;
+    return storeSign(dir, g, a);
+}
+// stores SnapKit itself set up: the default store, the per-drive map targets, NAS stores (nas.dat), a SNAPSTORE partition on a
+// fixed disk. Used once after the upgrade to sec fix 3 (later stores are registered when they are created).
+static std::wstring storeKey(const std::wstring& d) {
+    std::wstring s = d; while (s.size() > 3 && (s.back() == L'\\' || s.back() == L'/')) s.pop_back();
+    if (s.size() >= 3 && s[1] == L':' && s[2] == L'\\') { std::wstring v = volumeOf(s.substr(0, 3)); if (!v.empty()) s = v + s.substr(3); }
+    return lower(s);
+}
+static bool storeKnown(const std::wstring& d) {
+    if (isUnc(d)) return true;                                       // only shares the admin added with nas-add are listed
+    std::wstring k = storeKey(d);
+    std::wstring def = readDefaultStore(); if (!def.empty() && storeKey(def) == k) return true;
+    for (auto& kv : loadStoreMap()) if (storeKey(kv.second) == k) return true;
+    std::wstring v = volumeOf(d);
+    if (!v.empty() && GetDriveTypeW(v.c_str()) == DRIVE_FIXED) {
+        wchar_t lab[MAX_PATH + 1] = {0};
+        if (GetVolumeInformationW(v.c_str(), lab, MAX_PATH, nullptr, nullptr, nullptr, nullptr, 0) && _wcsicmp(lab, STORE_LABEL) == 0) return true;
+    }
+    return false;
+}
+// keep every registered store current; with knownToo also register the stores SnapKit set up itself (install / upgrade / secure)
+static int authSyncAll(bool knownToo, bool quiet) {
+    if (skPeMode()) return 0;
+    uint8_t k[32]; if (!pcKey(k)) { if (!quiet) epr(L"WARNING: no PC key (machine.key unreadable) - stores could not be registered for the restore system.\n"); return 0; }
+    SecureZeroMemory(k, 32);
+    std::vector<uint8_t> a; pdAuthBytes(a);
+    uint64_t g = authGenCurrent(); int n = 0;
+    for (auto& d : allStores()) {
+        bool reg = storeVerified(d);
+        if (!reg && !(knownToo && storeKnown(d))) { if (!quiet) pr(L"store %ls: not registered for the restore system (run 'snapkit store-register %ls' if it is yours)\n", d.c_str(), d.c_str()); continue; }
+        if (storeUpToDate(d, g, a) || storeSign(d, g, a)) { ++n; if (!quiet) pr(L"store %ls: registered for the restore system\n", d.c_str()); }
+        else if (!quiet) epr(L"WARNING: store %ls could not be registered (error %lu)\n", d.c_str(), GetLastError());
+    }
+    return n;
+}
+// ---- restore password file: Windows = ProgramData copy; WinPE = the registered store with the highest generation
+static bool loadAuth(SkAuth& a) {
+    if (!skPeMode()) { std::wstring pd = pdDir(); if (!pd.empty() && loadAuthFrom(pd + L"\\auth.dat", a)) return true; }
+    uint8_t k[32]; bool key = pcKey(k); SecureZeroMemory(k, 32);
+    if (key) {
+        struct C { std::wstring d; SkStoreSig s; }; std::vector<C> v;
+        for (auto& d : allStores()) { SkStoreSig s; if (storeVerified(d, &s)) v.push_back({d, s}); }
+        std::stable_sort(v.begin(), v.end(), [](const C& x, const C& y) { return x.s.gen > y.s.gen; });
+        if (!v.empty()) {
+            uint64_t top = v[0].s.gen;
+            for (auto& c : v) {                                          // only the newest generation counts, never an older copy
+                if (c.s.gen != top) break;
+                if (isZero(c.s.authHash, 32)) return false;              // newest registered state: no password file
+                std::vector<uint8_t> b; uint8_t h[32];
+                if (!readBytes(c.d + L"\\auth.dat", b, 4096) || b.size() != sizeof(SkAuth)) continue;
+                skc::sha256(b.data(), b.size(), h);
+                if (memcmp(h, c.s.authHash, 32) != 0) continue;            // changed after it was registered: never used
+                memcpy(&a, b.data(), sizeof(a));
+                if (memcmp(a.magic, AUTH_MAGIC, 8) == 0 && a.version == 1) return true;
+            }
+            // the newest registered password file is missing or was changed: fail closed (a password nobody can type)
+            if (!g_peNoted && skEnv(L"SK_GUI") != L"1") { g_peNoted = true; epr(L"WARNING: the restore password file of the snapshot store was changed or is missing - restore is locked here. Start Windows and run SnapKit there.\n"); }
+            memset(&a, 0, sizeof(a)); memcpy(a.magic, AUTH_MAGIC, 8); a.version = 1; a.flags = AF_PASSWORD; a.iters = PBKDF2_ITERS;
+            skc::randomBytes(a.salt, 16); skc::randomBytes(a.verifier, 32);
+            return true;
+        }
+        if (skPeMode() || !v.empty()) return false;
+    }
+    if (!skPeMode()) return loadAuthLegacy(a);
+    // WinPE without a PC key: allStores() already skips removable drives; a copy WITH a password wins
+    bool have = false;
+    for (auto& d : allStores()) { SkAuth t; if (loadAuthFrom(d + L"\\auth.dat", t)) { if (!have || ((t.flags & AF_PASSWORD) && !(a.flags & AF_PASSWORD))) a = t; have = true; } }
+    return have;
+}
+static void saveAuth(const SkAuth& a) {
+    saveAuthLegacy(a);
+    if (skPeMode()) return;
+    uint64_t g = std::max(authGenRead(), maxVerifiedGen()) + 1; authGenWrite(g);
+    std::vector<uint8_t> b((const uint8_t*)&a, (const uint8_t*)&a + sizeof(a));
+    for (auto& d : allStores()) if (storeVerified(d)) storeSign(d, g, b);   // registered stores only (a stick plugged in now is not)
+}
+
+// ---- console / piped line input (text menu). Never the C runtime's buffered stdin: one byte at a time from a pipe, so
+// the next program in the menu gets the next line.
+static bool readLineIn(const wchar_t* prompt, std::wstring& out, bool hidden) {
+    out.clear();
+    HANDLE hi = GetStdHandle(STD_INPUT_HANDLE); DWORD mode = 0;
+    HANDLE ho = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    DWORD w = 0;
+    if (ho != INVALID_HANDLE_VALUE) { if (prompt && *prompt) WriteConsoleW(ho, prompt, (DWORD)wcslen(prompt), &w, nullptr); }
+    else if (prompt && *prompt) fwprintf(stderr, L"%ls", prompt);
+    bool ok = false;
+    if (hi != INVALID_HANDLE_VALUE && GetConsoleMode(hi, &mode)) {
+        DWORD m2 = (mode | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT) & ~(DWORD)(hidden ? ENABLE_ECHO_INPUT : 0);
+        if (!hidden) m2 |= ENABLE_ECHO_INPUT;
+        SetConsoleMode(hi, m2);
+        wchar_t buf[512] = {0}; DWORD n = 0;
+        ok = ReadConsoleW(hi, buf, 511, &n, nullptr) && n > 0;
+        SetConsoleMode(hi, mode);
+        if (ok) out.assign(buf, n);
+        SecureZeroMemory(buf, sizeof(buf));
+        if (hidden && ho != INVALID_HANDLE_VALUE) WriteConsoleW(ho, L"\r\n", 2, &w, nullptr);
+    } else if (hi != INVALID_HANDLE_VALUE) {
+        std::string s; char c; DWORD n = 0; bool any = false;
+        while (s.size() < 2048 && ReadFile(hi, &c, 1, &n, nullptr) && n == 1) { any = true; if (c == '\n') break; s += c; }
+        ok = any;
+        out = fromUtf8(s);
+        if (!s.empty()) SecureZeroMemory(&s[0], s.size());
+    }
+    if (ho != INVALID_HANDLE_VALUE) CloseHandle(ho);
+    while (!out.empty() && (out.back() == L'\r' || out.back() == L'\n')) out.pop_back();
+    return ok;
+}
+static std::wstring trimW(const std::wstring& s) { size_t a = s.find_first_not_of(L" \t"), b = s.find_last_not_of(L" \t"); return a == std::wstring::npos ? L"" : s.substr(a, b - a + 1); }
+// snapkit menu-ask <choice|mode|yn|confirm|drive|folder|pause> : one answer -> one checked token on stdout
+//   choice : R C D N H, a snapshot number (1-6 digits), EMPTY, BAD     mode : F (Enter) A D X, BAD
+//   yn     : Y or N (anything else = N)        confirm : YES or NO (only the word YES, in capitals)   erase : ERASE or NO
+//   number : digits (a snapshot or disk number), EMPTY, BAD
+//   drive  : auto (Enter) or X:, BAD           folder  : EMPTY or a plain path X:\letters digits space _ - . \  , BAD
+//   pause  : waits for Enter.   End of input (Ctrl+Z / closed pipe): EOF
+static int cmdMenuAsk(const std::vector<std::wstring>& a) {
+    std::wstring kind = a.empty() ? L"choice" : lower(a[0]), in;
+    const wchar_t* prompt = kind == L"choice" ? L"Choice: " : kind == L"mode" ? L"Mode: " : kind == L"yn" ? L"(Y/N): " :
+                            kind == L"confirm" ? L"Type YES to continue: " : kind == L"pause" ? L"Press Enter to continue . . . " : L": ";
+    if (a.size() > 1 && !a[1].empty()) prompt = a[1].c_str();
+    if (!readLineIn(prompt, in, false)) { pr(L"EOF\n"); return 0; }
+    std::wstring t = trimW(in), u = t; for (auto& c : u) c = (wchar_t)towupper(c);
+    auto allDigits = [](const std::wstring& s) { if (s.empty() || s.size() > 6) return false; for (wchar_t c : s) if (c < L'0' || c > L'9') return false; return true; };
+    if (kind == L"pause") { pr(L"OK\n"); return 0; }
+    if (kind == L"choice") {
+        if (u.empty()) pr(L"EMPTY\n");
+        else if (u.size() == 1 && wcschr(L"RCDNH", u[0])) pr(L"%lc\n", u[0]);
+        else if (allDigits(u) && _wtoi(u.c_str()) > 0) pr(L"%d\n", _wtoi(u.c_str()));
+        else pr(L"BAD\n");
+        return 0;
+    }
+    if (kind == L"mode") { if (u.empty()) pr(L"F\n"); else if (u.size() == 1 && wcschr(L"FADX", u[0])) pr(L"%lc\n", u[0]); else pr(L"BAD\n"); return 0; }
+    if (kind == L"yn") { pr(u == L"Y" || u == L"YES" ? L"Y\n" : L"N\n"); return 0; }
+    if (kind == L"confirm") { pr(t == L"YES" ? L"YES\n" : L"NO\n"); return 0; }
+    if (kind == L"erase") { pr(t == L"ERASE" ? L"ERASE\n" : L"NO\n"); return 0; }
+    if (kind == L"number") { if (u.empty()) pr(L"EMPTY\n"); else if (allDigits(u)) pr(L"%d\n", _wtoi(u.c_str())); else pr(L"BAD\n"); return 0; }
+    if (kind == L"drive") {
+        if (u.empty() || u == L"AUTO") pr(L"auto\n");
+        else if ((u.size() == 1 || (u.size() == 2 && u[1] == L':')) && u[0] >= L'A' && u[0] <= L'Z') pr(L"%lc:\n", u[0]);
+        else pr(L"BAD\n");
+        return 0;
+    }
+    if (kind == L"folder") {
+        if (t.empty()) { pr(L"EMPTY\n"); return 0; }
+        bool ok = t.size() >= 3 && t.size() <= 200 && iswalpha(t[0]) && t[0] < 128 && t[1] == L':' && t[2] == L'\\' && t.find(L"..") == std::wstring::npos;
+        for (size_t i = 3; ok && i < t.size(); ++i) { wchar_t c = t[i]; if (!((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9') || c == L' ' || c == L'_' || c == L'-' || c == L'.' || c == L'\\')) ok = false; }
+        if (ok) pr(L"%ls\n", t.c_str()); else pr(L"BAD\n");
+        return 0;
+    }
+    epr(L"usage: snapkit menu-ask choice|mode|number|yn|confirm|erase|drive|folder|pause [prompt]\n");
+    return 1;
+}
+
+// ---- technician unlock for the command prompt of the restore system
+static const char* PECMD_DOMAIN = "SNAPKIT-PECMD-1";
+static std::wstring unlockReqPath() { std::wstring pd = pdDirRaw(); if (pd.empty()) pd = L"X:\\ProgramData\\SnapKit"; CreateDirectoryW(pd.substr(0, pd.find_last_of(L'\\')).c_str(), nullptr); CreateDirectoryW(pd.c_str(), nullptr); return pd + L"\\pecmd.req"; }
+// the pending request (reused until it is answered, so the code on the screen stays the same)
+static bool unlockRequest(uint8_t req[19], bool create) {
+    std::vector<uint8_t> b; std::wstring f = unlockReqPath();
+    if (readBytes(f, b, 64) && b.size() == 19 && b[0] == 2) { uint8_t h[32]; skc::sha256(b.data(), 17, h); if (h[0] == b[17] && h[1] == b[18]) { memcpy(req, b.data(), 19); return true; } }
+    if (!create) return false;
+    req[0] = 2; memset(req + 1, 0, 8);
+    SkAuth au; SkStoreSig s;
+    if (loadAuth(au)) memcpy(req + 1, au.installId, 8);
+    else for (auto& d : allStores()) if (storeVerified(d, &s)) { memcpy(req + 1, s.id, 8); break; }
+    if (!skc::randomBytes(req + 9, 8)) return false;
+    uint8_t h[32]; skc::sha256(req, 17, h); req[17] = h[0]; req[18] = h[1];
+    return writeBytes(f, req, 19);
+}
+static bool unlockCheck(const std::wstring& code) {
+    uint8_t req[19]; if (!unlockRequest(req, false)) return false;
+    std::string c; for (wchar_t w : code) { if (w > 127) return false; c += (char)w; }
+    std::vector<uint8_t> sig, pub;
+    if (!skc::base32Dec(c, sig)) return false;
+    if (sig.size() != 64 || !skc::hexDec(SK_RESET_PUBKEY_HEX, pub) || pub.size() != 64) return false;
+    uint8_t h[32]; skc::Sha256 s; s.update(PECMD_DOMAIN, strlen(PECMD_DOMAIN)); s.update(req, 19); s.final(h);
+    if (!skc::ecdsaVerify(pub.data(), h, sig.data())) return false;
+    DeleteFileW(unlockReqPath().c_str());                               // single use
+    return true;
+}
+static std::wstring unlockCodeText(const uint8_t req[19]) { return fromUtf8(skc::group(skc::base32Enc(req, 19))); }
+// snapkit boot-unlock request | apply <code> | gate | status
+//   gate (text menu, option C): restore password set -> asks it; none set -> shows the request code and asks the unlock code.
+//   exit 0 = the command prompt may open, 20 = wrong password, 31 = no valid unlock code, 22 = no request
+static int cmdBootUnlock(const std::vector<std::wstring>& a) {
+    std::wstring sub = a.empty() ? L"gate" : lower(a[0]);
+    SkAuth au; bool pwSet = loadAuth(au) && (au.flags & AF_PASSWORD);
+    if (sub == L"status") { pr(pwSet ? L"Command prompt: restore password\n" : L"Command prompt: technician unlock code\n"); return 0; }
+    if (sub == L"request") {
+        uint8_t req[19]; if (!unlockRequest(req, true)) { epr(L"ERROR: could not make a request code.\n"); return 22; }
+        pr(L"Request code: %ls\n", unlockCodeText(req).c_str());
+        return 0;
+    }
+    if (sub == L"apply") {
+        if (a.size() < 2) { epr(L"usage: snapkit boot-unlock apply <unlock code>\n"); return 1; }
+        uint8_t req[19]; if (!unlockRequest(req, false)) { epr(L"ERROR: no pending request. Run 'snapkit boot-unlock request' first.\n"); return 22; }
+        if (!unlockCheck(a[1])) { epr(L"Unlock code not valid for this request code.\n"); Sleep(1500); return 31; }
+        pr(L"Unlocked.\n"); return 0;
+    }
+    if (sub == L"gate") {
+        auto say = [&](const std::wstring& s) { pr(L"%ls", s.c_str()); };   // stdout = the menu's console
+        int rc = 31;
+        if (pwSet) {
+            rc = 20;
+            for (int t = 0; t < 3 && rc; ++t) {
+                std::wstring pw; uint8_t kek[32];
+                if (!readLineIn(L"SnapKit restore password: ", pw, true)) break;
+                if (checkPw(au, pw, kek)) rc = 0; else say(L"Wrong password.\r\n");
+                SecureZeroMemory(kek, 32); if (!pw.empty()) SecureZeroMemory(&pw[0], pw.size() * sizeof(wchar_t));
+            }
+        } else {
+            uint8_t req[19];
+            if (!unlockRequest(req, true)) rc = 22;
+            else {
+                say(L"\r\n  The command prompt is only for technicians and is locked on this PC.\r\n"
+                    L"  Send this request code to Anis Ansari (anis.ansari1991@gmail.com) or your administrator:\r\n\r\n      " + unlockCodeText(req) + L"\r\n\r\n");
+                for (int t = 0; t < 3 && rc; ++t) {
+                    std::wstring code;
+                    if (!readLineIn(L"  Unlock code (Enter = back): ", code, false) || trimW(code).empty()) break;
+                    if (unlockCheck(code)) rc = 0; else { say(L"  This unlock code is not valid.\r\n"); Sleep(1500); }
+                }
+            }
+        }
+        return rc;
+    }
+    epr(L"usage: snapkit boot-unlock request | apply <code> | gate | status\n");
+    return 1;
+}
+// snapkit pc-key export <file> (setup: into the restore image) | status
+// snapkit store-register <X:|folder>   (admin; asks the restore password when one is set)
+static int cmdPcKey(const std::vector<std::wstring>& a) {
+    std::wstring sub = a.empty() ? L"status" : lower(a[0]);
+    if (sub == L"export") {
+        if (a.size() < 2) { epr(L"usage: snapkit pc-key export <file>\n"); return 1; }
+        if (skPeMode() || !secIsAdmin()) { epr(L"ERROR: run as Administrator on the installed Windows.\n"); return 5; }
+        uint8_t k[32]; if (!pcKey(k)) { epr(L"ERROR: the PC key is not available (machine.key).\n"); return 5; }
+        uint8_t b[40]; memcpy(b, PCKEY_MAGIC, 8); memcpy(b + 8, k, 32); SecureZeroMemory(k, 32);
+        bool ok = writeBytes(a[1], b, 40); SecureZeroMemory(b, 40);
+        if (!ok) { epr(L"ERROR: cannot write %ls (error %lu)\n", a[1].c_str(), GetLastError()); return 4; }
+        pr(L"PC key written for the restore system.\n");
+        return 0;
+    }
+    if (sub == L"status") {
+        uint8_t k[32]; bool key = pcKey(k); SecureZeroMemory(k, 32);
+        pr(L"Mode: %ls\nPC key: %ls\n", skPeMode() ? L"restore system (WinPE)" : L"Windows", key ? L"present" : L"MISSING");
+        if (!skPeMode()) for (auto& d : allStores()) { SkStoreSig s; bool v = storeVerified(d, &s); pr(L"  %ls  %ls\n", d.c_str(), v ? (L"registered (generation " + std::to_wstring(s.gen) + L")").c_str() : L"NOT registered"); }
+        else for (auto& d : allStores()) pr(L"  %ls  registered\n", d.c_str());
+        return key ? 0 : 1;
+    }
+    epr(L"usage: snapkit pc-key export <file> | status\n");
+    return 1;
+}
+static int cmdStoreRegister(const std::wstring& where) {
+    if (skPeMode() || !secIsAdmin()) { epr(L"ERROR: run as Administrator on the installed Windows.\n"); return 5; }
+    if (int rc = requirePassword(L"registering a store")) return rc;
+    std::wstring dir = where;
+    if (dir.size() <= 3 && dir.size() >= 2 && dir[1] == L':') dir = normLetter(dir) + L"\\" + STORE_DIR;
+    else if (isUnc(dir)) dir = nasStoreDir(dir);
+    if (!fileExists(dir + L"\\" + STORE_MARK)) { epr(L"ERROR: %ls is not a SnapKit store.\n", dir.c_str()); return 4; }
+    secStoreAcl(dir, true, true);
+    if (!authSyncDir(dir)) { epr(L"ERROR: could not register %ls (error %lu)\n", dir.c_str(), GetLastError()); return 4; }
+    pr(L"Store %ls registered: the restore system of this PC uses it.\n", dir.c_str());
+    return 0;
 }
 // ---------------------------------------------------------------- 0.5b compression levels (zstd)
 static int levelValue(const std::wstring& name) {
@@ -2953,6 +3356,7 @@ static int cmdVolumes() {
 static void copyStoreSideFiles(const std::wstring& dir) {          // what WinPE needs next to the snapshots
     SkAuth au; if (loadAuth(au)) writeBytes(dir + L"\\auth.dat", &au, sizeof(au));
     if (fileExists(pdDir() + L"\\exclude.txt")) writeLines(dir + L"\\exclude.txt", readLines(pdDir() + L"\\exclude.txt"));
+    authSyncDir(dir);                           // sec fix 3 (H3b): registered for this PC's restore system (store.sig)
 }
 static bool writeMarker(const std::wstring& dir) {
     secStoreMkdir(dir);
@@ -3138,7 +3542,7 @@ static int cmdPassword(const std::wstring& sub) {
         if (!set) { pr(L"NOPASS\n"); return 0; }
         for (int t = 0; t < 3; ++t) {
             std::wstring pw; uint8_t kek[32];
-            if (!readHidden(L"SnapKit restore password: ", pw)) return 20;
+            if (!readLineIn(L"SnapKit restore password: ", pw, true)) return 20;   // sec fix 3: also a piped line (text menu tests)
             if (checkPw(a, pw, kek)) { std::string u = toUtf8(pw); pr(L"hex:%ls\n", fromUtf8(skc::hexEnc((const uint8_t*)u.data(), u.size())).c_str()); return 0; }
             HANDLE ho = CreateFileW(L"CONOUT$", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
             if (ho != INVALID_HANDLE_VALUE) { DWORD w; WriteConsoleW(ho, L"Wrong password.\r\n", 17, &w, nullptr); CloseHandle(ho); }
@@ -3504,6 +3908,7 @@ static int cmdStoreMove(const std::wstring& srcArg, const std::wstring& dstArg) 
         moved.push_back(e.path);
     }
     for (auto f : {L"auth.dat", L"exclude.txt", L"encrypt.on"}) if (fileExists(src + L"\\" + f)) CopyFileW((src + L"\\" + f).c_str(), (dst + L"\\" + f).c_str(), FALSE);
+    authSyncDir(dst);                           // sec fix 3: the new store is registered for the restore system
     // switch: default store and per-drive map entries that pointed to the old store
     std::wstring cs = canonDir(src), cdst = isUnc(dst) ? dst : canonDir(dst);
     std::wstring eff = readDefaultStore();
@@ -9054,7 +9459,7 @@ static bool licFree(const std::wstring& cmd, const std::vector<std::wstring>& a)
     std::wstring s0 = a.empty() ? L"" : lower(a[0]);
     static const wchar_t* freeCmds[] = { L"license", L"licenses", L"about", L"--version", L"help", L"selftest", L"list", L"info", L"stores", L"volumes", L"disks",
         L"diskof", L"checkdisk", L"copy-boot", L"store-init", L"store-plan", L"store-map", L"config", L"exclude", L"retention", L"schedule", L"password",
-        L"reset-request", L"reset-apply", L"secure", L"nas-add", L"nas-list", L"nas-remove", L"audit", L"verify-log", L"space", L"update", L"online" };   // update / online check themselves
+        L"reset-request", L"reset-apply", L"secure", L"menu-ask", L"boot-unlock", L"pc-key", L"store-register", L"nas-add", L"nas-list", L"nas-remove", L"audit", L"verify-log", L"space", L"update", L"online" };   // update / online check themselves
     for (auto* c : freeCmds) if (cmd == c) return true;
     static const wchar_t* offSubs[] = { L"status", L"off", L"remove", L"clear", L"disconnect", L"unpair", L"list" };
     if (cmd == L"agent" || cmd == L"shield" || cmd == L"watch" || cmd == L"rescue" || cmd == L"boot-key" || cmd == L"telegram" || cmd == L"cloud" || cmd == L"console")
@@ -9793,6 +10198,8 @@ L"  snapkit license status [--tsv] | activate <key|file> [--offline] | request |
 L"                                     (15-day trial, then a key for this PC; online activation when there is internet)\n"
 L"  snapkit update check [--tsv] | install --yes [--wait] | auto on|off     (signed automatic updates)\n"
 L"  snapkit secure        (protect / repair SnapKit's folders and every store: SYSTEM + Administrators only)\n"
+L"  snapkit store-register <X:|folder>   (let this PC's restore system use that store)   snapkit pc-key status\n"
+L"  snapkit boot-unlock request | apply <code> | gate   (technician unlock of the restore system's command prompt)\n"
 L"  snapkit store-encrypt on|off       snapkit stores | volumes | disks | info <#> | restore-at-boot | selftest | licenses | about\n\n"
 L"Without --store, snapshots are listed from every store on the PC (hidden SNAPSTORE, marked drives, NAS stores).\n"
 L"A restore password (if set) is needed for restore and delete: --password, SK_PASSWORD, or typed.\n"
@@ -9902,6 +10309,10 @@ static int dispatch(const std::wstring& cmd, std::vector<std::wstring>& poss, co
     // 0.7: licence / trial gate (after the trial: only licence, information, settings and turning things off still run)
     if (cmd != L"create") { int lrc = licGate(cmd, poss); if (lrc) return lrc; }
     if (cmd == L"secure") return cmdSecure();
+    if (cmd == L"menu-ask") return cmdMenuAsk(poss);              // sec fix 3: text menu input (WinPE)
+    if (cmd == L"boot-unlock") return cmdBootUnlock(poss);        // sec fix 3: command prompt gate (WinPE)
+    if (cmd == L"pc-key") return cmdPcKey(poss);                  // sec fix 3: key of the restore system
+    if (cmd == L"store-register") { if (pos.empty()) { usage(); return 1; } return cmdStoreRegister(pos); }
     if (cmd == L"create")  {
         if (poss.empty()) { usage(); return 1; }
         if (poss.size() == 1 && _wcsicmp(poss[0].c_str(), L"auto") == 0) poss = autoDrives();   // drives chosen in setup (daily task)

@@ -6,7 +6,9 @@ rem  SnapKit - Developed by Anis Ansari - anis.ansari1991@gmail.com
 rem  Started by winpeshl.ini / startnet.cmd for the "SnapKit Restore" boot entry, the Rescue USB, the boot hotkey
 rem  and the boot-fail rescue. Opens the simple picture screen (skboot.exe). When it cannot start (missing,
 rem  crashed, no display), the old text menu (restore-menu.cmd) opens instead - so a restore is always possible.
-rem  skboot exit codes: 10 restart, 11 turn off, 12 command prompt (password already checked), anything else -> text menu
+rem  skboot exit codes: 10 restart, 11 turn off, 12 command prompt (skboot opened it only after the restore password or,
+rem  when none is set, a technician unlock code - sec fix 3), anything else -> text menu (whose command prompt has the same gate)
+rem  Runs as "cmd /c" from winpeshl.ini: Ctrl+C here ends the restore system (restart), it never leaves an open prompt.
 rem  Test hooks: SK_BOOTGUI=<exe>, SK_MENU=<script>, SK_REBOOT / SK_POWEROFF=<command>, SK_ONCE=1 (one round only)
 rem ==========================================================================
 set "HERE=%~dp0"

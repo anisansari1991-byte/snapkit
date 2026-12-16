@@ -40,10 +40,15 @@ set OCS=%WinPERoot%\%ARCH%\WinPE_OCs
 if exist "%OCS%\WinPE-FontSupport-WinRE.cab" dism /Image:"%WORK%\mount" /Add-Package /PackagePath:"%OCS%\WinPE-FontSupport-WinRE.cab"
 mkdir "%WORK%\mount\Windows\System32\SnapKitFonts" 2>nul
 for %%f in (segoeui.ttf segoeuib.ttf tahoma.ttf tahomabd.ttf arial.ttf) do if exist "%WINDIR%\Fonts\%%f" copy /y "%WINDIR%\Fonts\%%f" "%WORK%\mount\Windows\System32\SnapKitFonts\" >nul
+rem sec fix 3 (H3a): winpeshl.ini starts the restore screen with "cmd /c", so leaving it (Ctrl+C) restarts the PC instead of
+rem leaving an open SYSTEM command prompt (startnet.cmd runs inside an open "cmd /k" window). The command prompt is only
+rem reachable through the restore password or a technician unlock code. This image has no PC key (it is built for any PC):
+rem setup adds the key of each PC when it installs from it.
 (
- echo wpeinit
- echo restore-start.cmd
-) > "%WORK%\mount\Windows\System32\startnet.cmd"
+ echo [LaunchApps]
+ echo %%SYSTEMROOT%%\System32\wpeinit.exe
+ echo %%SYSTEMROOT%%\System32\cmd.exe, /c %%SYSTEMROOT%%\System32\restore-start.cmd
+) > "%WORK%\mount\Windows\System32\winpeshl.ini"
 dism /Unmount-Image /MountDir:"%WORK%\mount" /Commit || goto :fail
 set MOUNTED=
 mkdir "%HERE%..\dist\%ARCH%" 2>nul

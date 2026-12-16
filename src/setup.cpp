@@ -554,6 +554,15 @@ static bool buildFromWinRE(const wstring& work, const wstring& exeName, wstring&
         for (auto f : ff) if (exists(g_win + L"\\Fonts\\" + f) && CopyFileW((g_win + L"\\Fonts\\" + f).c_str(), (fd + L"\\" + f).c_str(), FALSE)) ++fonts;
         wprintf(L"  Restore screen: picture screen + text menu fallback, %d font file(s) for Arabic.\n", fonts);
     }
+    // sec fix 3 (H3b): this PC's key, so the restore system uses only the stores registered to this PC (store.sig) and never
+    // auth.dat / licence / settings from another drive. Made by the engine itself (from its admin-only machine.key).
+    if (good) {
+        wstring kf = s32 + L"\\snapkit-pc.key", ko;
+        DWORD krc = run(L"\"" + s32 + L"\\snapkit.exe\" pc-key export \"" + kf + L"\"", &ko, false);
+        Payload pk; pk.path = kf;
+        if (krc == 0 && fileSha(kf, pk.sha)) { img.push_back(pk); wprintf(L"  PC key put into the restore image (it only uses snapshot stores registered to this PC).\n"); }
+        else wprintf(L"  ! the PC key could not be made (code %lu) - the restore system will ignore stores on removable drives.\n", krc);
+    }
     std::string ini = "[LaunchApps]\r\n";
     if (exists(s32 + L"\\wpeinit.exe")) ini += "%SYSTEMROOT%\\System32\\wpeinit.exe\r\n";
     ini += "%SYSTEMROOT%\\System32\\cmd.exe, /c %SYSTEMROOT%\\System32\\restore-start.cmd\r\n";
@@ -585,6 +594,27 @@ static bool buildFromWinRE(const wstring& work, const wstring& exeName, wstring&
     if (sdiOut.empty()) { wprintf(L"  ! boot.sdi not found in %ls\\Boot\n", g_win.c_str()); return false; }
     wprintf(L"  Restore system ready.\n");
     return true;
+}
+
+// sec fix 3 (H3b): a ready-made boot.wim (build-winpe.cmd, deploy) gets this PC's key too: mount, add
+// System32\snapkit-pc.key (made by the engine), save. On any failure the image stays as it was (the restore system then
+// ignores stores on removable drives and still restores from the SNAPSTORE partition).
+static void injectPcKey(const wstring& work, const wstring& wim, const wstring& engine) {
+    wstring mnt = work + L"\\mountkey";
+    if (!CreateDirectoryW(mnt.c_str(), nullptr)) { wprintf(L"  ! PC key not added to the restore image (mount folder, error %lu).\n", GetLastError()); return; }
+    wstring dism = L"\"" + g_sys + L"\\dism.exe\"";
+    wprintf(L"  Adding this PC's key to the restore image...\n");
+    g_mounted = mnt;
+    if (run(dism + L" /Mount-Wim /WimFile:\"" + wim + L"\" /Index:1 /MountDir:\"" + mnt + L"\"", nullptr, false) != 0) {
+        g_mounted.clear(); RemoveDirectoryW(mnt.c_str());
+        wprintf(L"  ! PC key not added (the image could not be mounted) - removable drives will be ignored by the restore system.\n"); return;
+    }
+    wstring kf = mnt + L"\\Windows\\System32\\snapkit-pc.key", ko;
+    bool ok = exists(mnt + L"\\Windows\\System32") && run(L"\"" + engine + L"\" pc-key export \"" + kf + L"\"", &ko, false) == 0;
+    DWORD rc = run(dism + L" /Unmount-Wim /MountDir:\"" + mnt + L"\" " + (ok ? L"/Commit" : L"/Discard"), nullptr, false);
+    if (rc == 0) g_mounted.clear();
+    RemoveDirectoryW(mnt.c_str());
+    wprintf(ok && rc == 0 ? L"  PC key added to the restore image.\n" : L"  ! PC key not added to the restore image.\n");
 }
 
 // ---- 0.7 F2: /update [/dir <folder>] - replaces ONLY the program files of an existing installation (engine, window app,
@@ -929,6 +959,7 @@ int wmain(int argc, wchar_t** argv) {
         }
     }
     if (!given && !buildFromWinRE(work, exeName, wim, sdi)) { pauseI(); return finish(3); }
+    if (given) injectPcKey(work, wim, work + L"\\" + exeName);   // sec fix 3: this PC's key into the ready-made image
 
     // ---- 3. install -------------------------------------------------------------------
     wprintf(L"\n[3/4] Installing (partition, boot menu, first snapshot - this can take a while)...\n");

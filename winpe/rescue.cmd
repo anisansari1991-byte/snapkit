@@ -28,9 +28,12 @@ echo.
 if not defined AUTO (
   %SK% list
   echo.
-  set /p SNAP=Snapshot number to put on the new disk - normally the C: one: 
+  for /f "delims=" %%n in ('call %SK% menu-ask number "Snapshot number to put on the new disk - normally the C: one: "') do set "SNAP=%%n"
 )
+rem sec fix 3 (H3c): typed answers are read by the engine (menu-ask), which prints digits only - never cmd syntax
 if "%SNAP%"=="" exit /b 1
+if not defined AUTO for %%v in (BAD EMPTY EOF) do if "!SNAP!"=="%%v" (echo Not a snapshot number. & exit /b 1)
+if defined AUTO for /f "delims=0123456789" %%x in ("!SNAP!") do if not exist "!SNAP!" (echo Not a snapshot number or file. & exit /b 1)
 set SK_SIZE_MB=
 set SK_FILE=
 for /f "tokens=1,* delims==" %%a in ('%SK% info %SNAP%') do set "SK_%%a=%%b"
@@ -41,14 +44,15 @@ if not defined AUTO (
   echo.
   %SK% disks
   echo.
-  set /p DISK=Disk number of the NEW disk - it will be ERASED: 
+  for /f "delims=" %%n in ('call %SK% menu-ask number "Disk number of the NEW disk - it will be ERASED: "') do set "DISK=%%n"
 )
 if "%DISK%"=="" exit /b 1
+for /f "delims=0123456789" %%x in ("!DISK!") do (echo Not a disk number. & exit /b 1)
 %SK% checkdisk %DISK% --need %NEED% || exit /b 3
 if not defined AUTO (
   set OKW=
-  set /p OKW=Type ERASE to wipe disk %DISK% and restore onto it: 
-  if /i not "!OKW!"=="ERASE" (echo Cancelled. & exit /b 1)
+  for /f "delims=" %%y in ('call %SK% menu-ask erase "Type ERASE to wipe the new disk and restore onto it: "') do set "OKW=%%y"
+  if not "!OKW!"=="ERASE" (echo Cancelled. & exit /b 1)
 )
 
 rem --- firmware of this PC: the new disk is laid out for it ---------------
