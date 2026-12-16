@@ -1621,6 +1621,224 @@ static int cmdCertClean() {
     else pr(L"%d of %d cop%ls could not be removed - run \"snapkit cert-clean\" again as Administrator.\n", failed, n, n == 1 ? L"y" : L"ies");
     return failed ? 2 : 0;
 }
+// ---- sec fix 8 (security audit 2026-12-15, H7 + M4): names from a snapshot and links in the destination ----
+// A snapshot is data from outside: a crafted (or damaged) one can hold file names such as "..\..\Windows\x", "C:\x",
+// "name:stream", "CON" or a newline, and the folder SnapKit writes into can hold a junction / symbolic link that a normal
+// user planted (Documents\x -> C:\Windows\System32). SnapKit writes as administrator or SYSTEM, so every write of a file
+// or folder that comes from a snapshot (single-file restore = extract, restore deleted files, data shift, cloud download)
+// goes through SkSafeDir:
+//   - every name is checked with skntfs::safeName (no separators, no ':', no "." / "..", no device names, no control
+//     characters, no trailing dot / space, at most 255 characters); a bad name is REFUSED and reported, never written;
+//   - the target folder the user chose must be a real folder (its final path = the path itself, no link in its path);
+//   - below it, every folder is opened without following links (FILE_FLAG_OPEN_REPARSE_POINT) and a junction, symbolic
+//     link or mount point in the way is refused; files are created with FILE_FLAG_OPEN_REPARSE_POINT too;
+//   - after a folder or file is created, GetFinalPathNameByHandle must still be inside the target folder (a link swapped in
+//     at the last moment): otherwise the new folder / file is removed again and the item refused;
+//   - an existing file is only overwritten (extract) when it is a plain file with one name (no link, no hard link).
+// Paths use the \\?\ form, so device names and long paths cannot be reinterpreted by Windows.
+// Exit code SK_RC_UNSAFE (59): something was refused for one of these reasons; nothing was written outside the target.
+static const int SK_RC_UNSAFE = 59;
+static bool skSafeNameW(const std::wstring& n, std::wstring* why = nullptr) {
+    const char* w = nullptr;
+    bool ok = skntfs::safeName(std::u16string(n.begin(), n.end()), &w);
+    if (!ok && why) *why = fromUtf8(w ? w : "unsafe name");
+    return ok;
+}
+// relative path of safe names joined by '\' (or '/'); empty = the folder itself
+static bool skSafeRel(const std::wstring& rel, std::wstring* why = nullptr) {
+    size_t i = 0;
+    while (i <= rel.size()) {
+        size_t j = rel.find_first_of(L"\\/", i); if (j == std::wstring::npos) j = rel.size();
+        if (j == i && rel.empty()) return true;
+        if (!skSafeNameW(rel.substr(i, j - i), why)) return false;
+        i = j + 1;
+    }
+    return true;
+}
+// a name as it may be shown on screen / in a report: control characters and separators become '?'
+static std::wstring skShowName(const std::wstring& n) {
+    std::wstring r = n;
+    for (auto& c : r) if (c < 0x20 || c == L'\\' || c == L'/') c = L'?';
+    return r;
+}
+static std::wstring skLongPath(const std::wstring& p0) {
+    std::wstring p = p0; for (auto& c : p) if (c == L'/') c = L'\\';
+    if (p.rfind(L"\\\\?\\", 0) == 0) return p;
+    if (p.rfind(L"\\\\", 0) == 0) return L"\\\\?\\UNC\\" + p.substr(2);
+    if (p.size() == 2 && p[1] == L':') p += L"\\";
+    if (p.size() >= 3 && p[1] == L':') return L"\\\\?\\" + p;
+    return p;
+}
+static bool skDeleteByHandle(HANDLE h) {
+    FILE_DISPOSITION_INFO di; di.DeleteFile = TRUE;
+    return SetFileInformationByHandle(h, FileDispositionInfo, &di, sizeof(di)) != 0;
+}
+static bool skNoCaseEq(const std::wstring& a, const std::wstring& b) {
+    return a.size() == b.size() && CompareStringOrdinal(a.c_str(), (int)a.size(), b.c_str(), (int)b.size(), TRUE) == CSTR_EQUAL;
+}
+struct SkSafeDir {
+    std::wstring root;            // full path of the target folder ("C:\" for a drive root, else no trailing '\')
+    std::wstring fin;             // its final path (\\?\C:\x), no trailing '\'
+    DWORD vflag = VOLUME_NAME_DOS;
+    std::wstring why;             // reason of the last refusal / failure
+    bool refused = false;         // the last failure was a security refusal (link in the way, outside, unsafe name)
+    bool existed = false;         // create(): the file existed (and was not overwritten, or was overwritten)
+    DWORD err = 0;                // create() / mkdirs(): Windows error of a plain failure
+
+    std::wstring full(const std::wstring& rel) const { return rel.empty() ? root : (root.back() == L'\\' ? root + rel : root + L"\\" + rel); }
+    std::wstring finalOf(HANDLE h) const {
+        std::vector<wchar_t> b(32768);
+        DWORD n = GetFinalPathNameByHandleW(h, b.data(), (DWORD)b.size(), FILE_NAME_NORMALIZED | vflag);
+        if (!n || n >= b.size()) return L"";
+        std::wstring s(b.data(), n);
+        while (s.size() > 4 && s.back() == L'\\') s.pop_back();
+        return s;
+    }
+    bool under(HANDLE h) const {
+        std::wstring s = finalOf(h);
+        return s.size() > fin.size() + 1 && s[fin.size()] == L'\\' && skNoCaseEq(s.substr(0, fin.size()), fin);
+    }
+    bool fail(bool security, const std::wstring& w, DWORD e = 0) { refused = security; why = w; err = e; return false; }
+    // 1 = ok (folder / file is there and allowed), 0 = missing, -1 = refused / error (why set)
+    int check(const std::wstring& abs, bool wantDir, bool belowRoot, HANDLE* keep = nullptr) {
+        HANDLE h = CreateFileW(skLongPath(abs).c_str(), FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            DWORD e = GetLastError();
+            if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return 0;
+            fail(false, L"cannot open " + abs + L" (error " + std::to_wstring(e) + L")", e); return -1;
+        }
+        FILE_ATTRIBUTE_TAG_INFO ti{};
+        BY_HANDLE_FILE_INFORMATION bi{};
+        int r = 1;
+        if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &ti, sizeof(ti)) || !GetFileInformationByHandle(h, &bi)) { fail(false, L"cannot read " + abs); r = -1; }
+        else if ((ti.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && (IsReparseTagNameSurrogate(ti.ReparseTag) || !wantDir)) {
+            fail(true, abs + L" is a junction / link - SnapKit does not write through links"); r = -1;
+        } else if (wantDir != ((ti.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)) {
+            fail(false, abs + (wantDir ? L" is a file, not a folder" : L" is a folder")); r = -1;
+        } else if (belowRoot && !under(h)) {
+            fail(true, abs + L" leads outside the target folder " + root); r = -1;
+        } else if (!wantDir && bi.nNumberOfLinks > 1) {
+            fail(true, abs + L" has more than one name (hard link) - not overwritten"); r = -1;
+        }
+        if (r == 1 && keep) *keep = h; else CloseHandle(h);
+        return r;
+    }
+    // the target folder: create = make it (and its missing parents) when it does not exist yet
+    bool open(const std::wstring& dir, bool create) {
+        std::wstring d = dir; for (auto& c : d) if (c == L'/') c = L'\\';
+        if (d.size() == 2 && d[1] == L':') d += L"\\";
+        while (d.size() > 3 && d.back() == L'\\') d.pop_back();
+        if (d.rfind(L"\\\\?\\", 0) == 0 && d.rfind(L"\\\\?\\UNC\\", 0) != 0) d = d.substr(4);
+        std::vector<wchar_t> b(32768);
+        DWORD n = GetFullPathNameW(d.c_str(), (DWORD)b.size(), b.data(), nullptr);
+        if (!n || n >= b.size()) return fail(false, L"bad target folder " + dir);
+        root.assign(b.data(), n);
+        while (root.size() > 3 && root.back() == L'\\') root.pop_back();
+        // every existing part of the path must be a real folder (no junction / symbolic link / mount point on the way)
+        size_t start = root.rfind(L"\\\\", 0) == 0 ? root.find(L'\\', root.find(L'\\', 2) + 1) : 2;   // after "C:" or "\\server\share"
+        if (start == std::wstring::npos) start = root.size();
+        for (size_t i = start + 1; i <= root.size(); ++i) {
+            if (i != root.size() && root[i] != L'\\') continue;
+            std::wstring part = root.substr(0, i);
+            if (part.size() <= 3) continue;
+            int c = check(part, true, false);
+            if (c < 0) return false;
+            if (c == 0) {
+                if (!create) return fail(false, L"target folder " + root + L" does not exist");
+                if (!CreateDirectoryW(skLongPath(part).c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
+                    return fail(false, L"cannot create " + part + L" (error " + std::to_wstring(GetLastError()) + L")", GetLastError());
+                if (check(part, true, false) != 1) return false;
+            }
+        }
+        HANDLE h = CreateFileW(skLongPath(root).c_str(), FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return fail(false, L"cannot open the target folder " + root + L" (error " + std::to_wstring(GetLastError()) + L")", GetLastError());
+        vflag = VOLUME_NAME_DOS; fin = finalOf(h);
+        if (fin.empty()) { vflag = VOLUME_NAME_GUID; fin = finalOf(h); }
+        CloseHandle(h);
+        if (fin.empty()) return fail(false, L"cannot resolve the target folder " + root);
+        if (vflag == VOLUME_NAME_DOS) {                 // the folder itself must not be a link to somewhere else
+            std::wstring lp = root;
+            DWORD k = GetLongPathNameW(skLongPath(root).c_str(), b.data(), (DWORD)b.size());
+            if (k && k < b.size()) lp.assign(b.data(), k);
+            lp = skLongPath(lp); while (lp.size() > 4 && lp.back() == L'\\') lp.pop_back();
+            if (!skNoCaseEq(lp, fin)) return fail(true, L"the target folder " + root + L" is a link to " + fin + L" - choose the real folder");
+        }
+        refused = false; why.clear();
+        return true;
+    }
+    // folders below the target (rel = safe names joined by '\'); a link anywhere on the way is refused
+    bool mkdirs(const std::wstring& rel) {
+        if (rel.empty()) return true;
+        std::wstring w;
+        if (!skSafeRel(rel, &w)) return fail(true, L"unsafe name in " + skShowName(rel) + L" (" + w + L")");
+        for (size_t i = 0; i <= rel.size(); ++i) {
+            if (i != rel.size() && rel[i] != L'\\' && rel[i] != L'/') continue;
+            std::wstring abs = full(rel.substr(0, i));
+            int c = check(abs, true, true);
+            if (c < 0) return false;
+            if (c == 0) {
+                if (!CreateDirectoryW(skLongPath(abs).c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
+                    return fail(false, L"cannot create folder " + abs + L" (error " + std::to_wstring(GetLastError()) + L")", GetLastError());
+                if (check(abs, true, true) != 1) { if (refused) RemoveDirectoryW(skLongPath(abs).c_str()); return false; }
+            }
+        }
+        return true;
+    }
+    // a file below the target. overwrite = false: never touch an existing file (existed = true, INVALID_HANDLE_VALUE);
+    // overwrite = true: a plain existing file is truncated and reused. The handle can write and set times / attributes.
+    HANDLE create(const std::wstring& rel, bool overwrite, DWORD attrs = FILE_ATTRIBUTE_NORMAL) {
+        existed = false; refused = false; err = 0; why.clear();
+        std::wstring w;
+        if (rel.empty() || !skSafeRel(rel, &w)) { fail(true, L"unsafe name in " + skShowName(rel) + L" (" + w + L")"); return INVALID_HANDLE_VALUE; }
+        size_t sl = rel.find_last_of(L"\\/");
+        if (sl != std::wstring::npos && !mkdirs(rel.substr(0, sl))) return INVALID_HANDLE_VALUE;
+        std::wstring abs = full(rel), lp = skLongPath(abs);
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (overwrite) {
+                HANDLE h = INVALID_HANDLE_VALUE;
+                int c = check(abs, false, true, &h);
+                if (c < 0) return INVALID_HANDLE_VALUE;
+                if (c == 1) {
+                    CloseHandle(h);
+                    h = CreateFileW(lp.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+                    if (h == INVALID_HANDLE_VALUE) { DWORD e = GetLastError(); fail(false, L"cannot open " + abs + L" (error " + std::to_wstring(e) + L")", e); return INVALID_HANDLE_VALUE; }
+                    BY_HANDLE_FILE_INFORMATION bi{};
+                    if (!GetFileInformationByHandle(h, &bi) || (bi.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) ||
+                        bi.nNumberOfLinks > 1 || !under(h)) {
+                        CloseHandle(h); fail(true, abs + L" changed while SnapKit opened it (link / hard link) - not overwritten"); return INVALID_HANDLE_VALUE;
+                    }
+                    LARGE_INTEGER z{}; SetFilePointerEx(h, z, nullptr, FILE_BEGIN); SetEndOfFile(h);
+                    existed = true;
+                    return h;
+                }
+            }
+            HANDLE h = CreateFileW(lp.c_str(), GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES, 0, nullptr, CREATE_NEW, attrs | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (h == INVALID_HANDLE_VALUE) {
+                DWORD e = GetLastError();
+                if (e == ERROR_FILE_EXISTS || e == ERROR_ALREADY_EXISTS) {
+                    if (overwrite && attempt == 0) continue;          // appeared just now: inspect it like an existing file
+                    existed = true; err = e; why = abs + L" exists"; return INVALID_HANDLE_VALUE;
+                }
+                fail(false, L"cannot create " + abs + L" (error " + std::to_wstring(e) + L")", e); return INVALID_HANDLE_VALUE;
+            }
+            if (!under(h)) {                                   // a link was swapped in on the way: remove what was created
+                skDeleteByHandle(h); CloseHandle(h);
+                fail(true, abs + L" would have been written outside the target folder " + root + L" - removed again");
+                return INVALID_HANDLE_VALUE;
+            }
+            return h;
+        }
+        fail(false, L"cannot create " + abs); return INVALID_HANDLE_VALUE;
+    }
+};
+// a refused item: one line on the console (and the count for exit 59)
+static uint64_t g_unsafeRefused = 0;
+static void skRefuse(const std::wstring& shown, const std::wstring& why) {
+    ++g_unsafeRefused;
+    epr(L"REFUSED %ls: %ls - nothing written there (snapshot may be crafted)\n", skShowName(shown).c_str(), why.c_str());
+}
 
 // ---------------------------------------------------------------- sec fix 3 (audit 2026-12-15 H3): verified stores + boot command-prompt gate
 // (b) WinPE used to take auth.dat from the FIRST volume with a snapkit\snapkit.store marker, so a USB stick with a marker and
@@ -2688,14 +2906,34 @@ static const wchar_t* chainChunk(Chain& c, size_t i, std::vector<uint8_t>& paylo
 class ImageReader : public skntfs::Reader {
 public:
     SkHeader H{};
+    ~ImageReader() { if (raw_ != INVALID_HANDLE_VALUE) CloseHandle(raw_); }
     bool open(const std::wstring& path, std::wstring& err) {
         if (!buildChain(path, c_, err)) return false;
         H = c_.H();
         payload_.resize(H.chunkSize + MAX_STORED_EXTRA);
         zero_.assign(H.chunkSize, 0);
+#if SK_BUILD_IS_TEST
+        // sec fix 8 test hook (TEST builds only, elevated admin): SK_TEST_NTFS_IMAGE=<raw NTFS image file> - the volume inside the
+        // snapshot is read from that file instead (crafted MFT / hostile names that Windows itself cannot create). Header,
+        // seal and chain checks above still ran on the real snapshot.
+        std::wstring t = skEnv(L"SK_TEST_NTFS_IMAGE");
+        if (!t.empty() && secIsAdmin() && !secInPE()) {
+            raw_ = CreateFileW(t.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+            LARGE_INTEGER sz{};
+            if (raw_ == INVALID_HANDLE_VALUE || !GetFileSizeEx(raw_, &sz)) { err = L"(test) SK_TEST_NTFS_IMAGE cannot be opened: " + t; return false; }
+            rawSize_ = (uint64_t)sz.QuadPart;
+            epr(L"(test) SK_TEST_NTFS_IMAGE: the NTFS volume is read from %ls\n", t.c_str());
+        }
+#endif
         return true;
     }
+    uint64_t size() const override { return raw_ != INVALID_HANDLE_VALUE ? rawSize_ : H.volumeBytes; }   // sec fix 8: bounds the NTFS reader
     bool read(uint64_t off, void* buf, size_t len) override {
+        if (raw_ != INVALID_HANDLE_VALUE) {
+            if (off > rawSize_ || len > rawSize_ - off) return false;
+            LARGE_INTEGER p; p.QuadPart = (LONGLONG)off;
+            return SetFilePointerEx(raw_, p, nullptr, FILE_BEGIN) && readAll(raw_, buf, (DWORD)len);
+        }
         uint8_t* out = (uint8_t*)buf;
         while (len) {
             uint64_t idx = off / H.chunkSize, within = off % H.chunkSize;
@@ -2725,6 +2963,7 @@ private:
         return victim->data.data();
     }
     Chain c_;
+    HANDLE raw_ = INVALID_HANDLE_VALUE; uint64_t rawSize_ = 0;   // sec fix 8 test hook
     std::vector<Slot> cache_; uint64_t tick_ = 0;
     std::vector<uint8_t> payload_, zero_;
 };
@@ -4523,66 +4762,106 @@ static int cmdLock(const std::wstring& storeOpt, const std::wstring& sel, bool l
 
 static std::u16string u16of(const std::wstring& w) { return std::u16string(w.begin(), w.end()); }
 static std::wstring wof(const std::u16string& s) { return std::wstring(s.begin(), s.end()); }
+// ---- browse files in a snapshot + single file / folder restore (extract). Replaces orig_05a 1452-1511.
+// sec fix 8 (H7 + M4): names are checked (skntfs::safeName), every write goes through SkSafeDir (no link followed, final path
+// re-checked, nothing written outside the chosen folder), folder depth capped, a damaged / crafted NTFS volume is exit 49.
 static bool openSnapFs(const std::wstring& storeOpt, const std::wstring& sel, ImageReader& ir, skntfs::Volume& v) {
     std::wstring img = pickImage(readStores(storeOpt), sel), err;
     if (!ir.open(img, err)) { epr(L"ERROR: %ls\n", err.c_str()); return false; }
     std::string e8;
-    if (!v.open(&ir, e8)) { epr(L"ERROR: %ls (only NTFS snapshots can be browsed)\n", fromUtf8(e8).c_str()); return false; }
+    if (!v.open(&ir, e8)) {
+        if (e8 == "not an NTFS volume") { epr(L"ERROR: %ls (only NTFS snapshots can be browsed)\n", fromUtf8(e8).c_str()); return false; }
+        if (!g_lastErr) g_lastErr = SK_RC_MALFORMED;      // sec fix 8: the NTFS inside the snapshot is damaged or crafted
+        epr(L"ERROR: the file system inside snapshot %ls is damaged or crafted (%ls) - nothing was read from it.\n", sel.c_str(), fromUtf8(e8).c_str());
+        return false;
+    }
     return true;
 }
 static int cmdFiles(const std::wstring& storeOpt, const std::wstring& sel, const std::wstring& path) {
     ImageReader ir; skntfs::Volume v;
     if (!openSnapFs(storeOpt, sel, ir, v)) return g_lastErr ? g_lastErr : 23;
     uint64_t rec; std::string err;
-    if (!v.lookup(u16of(path), rec, err)) { epr(L"ERROR: %ls: %ls\n", path.c_str(), fromUtf8(err).c_str()); return 24; }
+    if (!v.lookup(u16of(path), rec, err)) { epr(L"ERROR: %ls: %ls\n", skShowName(path).c_str(), fromUtf8(err).c_str()); return 24; }
     skntfs::Entry e; v.info(rec, e);
     std::vector<skntfs::Entry> items;
     if (e.dir) items = v.children(rec);
-    else { size_t p = path.find_last_of(L"\\/"); e.name = u16of(p == std::wstring::npos ? path : path.substr(p + 1)); items.push_back(e); }
-    if (!g_opt.tsv) pr(L"Snapshot %ls  %ls\\%ls\n", sel.c_str(), ir.H.sourceLetter, path.c_str());
+    else { size_t p = path.find_last_of(L"\\/"); e.name = u16of(p == std::wstring::npos ? path : path.substr(p + 1)); e.unsafe = !skntfs::safeName(e.name); items.push_back(e); }
+    if (!g_opt.tsv) pr(L"Snapshot %ls  %ls\\%ls\n", sel.c_str(), ir.H.sourceLetter, skShowName(path).c_str());
     for (auto& it : items) {
-        if (g_opt.tsv) pr(L"%lc\t%llu\t%ls\n", it.dir ? L'D' : L'F', (unsigned long long)it.size, wof(it.name).c_str());
-        else pr(L"  %ls  %14ls  %ls%ls\n", it.dir ? L"<DIR>" : L"     ", it.dir ? L"" : std::to_wstring(it.size).c_str(), wof(it.name).c_str(), it.reparse ? L"  [link/reparse - not extractable]" : L"");
+        std::wstring nm = skShowName(wof(it.name));      // a crafted name cannot break the list (tab / newline) or the console
+        if (g_opt.tsv) pr(L"%lc\t%llu\t%ls%ls\n", it.dir ? L'D' : L'F', (unsigned long long)it.size, nm.c_str(), it.unsafe ? L"\tunsafe" : L"");
+        else pr(L"  %ls  %14ls  %ls%ls\n", it.dir ? L"<DIR>" : L"     ", it.dir ? L"" : std::to_wstring(it.size).c_str(), nm.c_str(),
+                it.unsafe ? L"  [unsafe name - never restored]" : it.reparse ? L"  [link/reparse - not extractable]" : L"");
     }
     if (!g_opt.tsv) pr(L"%zu item(s)\n", items.size());
     return 0;
 }
-struct ExtractStats { uint64_t files = 0, dirs = 0, bytes = 0, skipped = 0; };
-static void extractNode(skntfs::Volume& v, uint64_t rec, const std::wstring& shownPath, const std::wstring& dest, ExtractStats& st) {
+struct ExtractStats { uint64_t files = 0, dirs = 0, bytes = 0, skipped = 0, refused = 0; };
+static void extractNode(skntfs::Volume& v, uint64_t rec, const std::wstring& shownPath, SkSafeDir& sd, const std::wstring& rel, ExtractStats& st, int depth) {
     skntfs::Entry e;
     if (!v.info(rec, e)) return;
+    if (depth > 256) { epr(L"SKIPPED %ls: folders nested deeper than 256 levels\n", skShowName(shownPath).c_str()); ++st.skipped; return; }
     if (e.dir) {
-        if (e.reparse) { epr(L"SKIPPED %ls: junction / folder link\n", shownPath.c_str()); ++st.skipped; return; }
-        mkdirs(dest); ++st.dirs;
-        for (auto& c : v.children(rec)) extractNode(v, c.rec, shownPath + L"\\" + wof(c.name), dest + L"\\" + wof(c.name), st);
+        if (e.reparse) { epr(L"SKIPPED %ls: junction / folder link\n", skShowName(shownPath).c_str()); ++st.skipped; return; }
+        if (!sd.mkdirs(rel)) {
+            if (sd.refused) { skRefuse(shownPath, sd.why); ++st.refused; } else { epr(L"SKIPPED %ls: %ls\n", skShowName(shownPath).c_str(), sd.why.c_str()); ++st.skipped; }
+            return;
+        }
+        ++st.dirs;
+        for (auto& c : v.children(rec)) {
+            std::wstring nm = wof(c.name), sp = shownPath + L"\\" + nm;
+            std::wstring why;
+            if (c.unsafe || !skSafeNameW(nm, &why)) { skRefuse(sp, L"unsafe name (" + (why.empty() ? std::wstring(L"not a valid Windows name") : why) + L")"); ++st.refused; continue; }
+            extractNode(v, c.rec, sp, sd, rel.empty() ? nm : rel + L"\\" + nm, st, depth + 1);
+        }
         return;
     }
-    HANDLE h = CreateFileW(dest.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) { epr(L"SKIPPED %ls: cannot create %ls (error %lu)\n", shownPath.c_str(), dest.c_str(), GetLastError()); ++st.skipped; return; }
+    if (e.reparse) { epr(L"SKIPPED %ls: unsupported: reparse point (symbolic link, junction, WOF-compressed or deduplicated file)\n", skShowName(shownPath).c_str()); ++st.skipped; return; }
+    HANDLE h = sd.create(rel, true);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (sd.refused) { skRefuse(shownPath, sd.why); ++st.refused; }
+        else { epr(L"SKIPPED %ls: %ls\n", skShowName(shownPath).c_str(), sd.why.c_str()); ++st.skipped; }
+        return;
+    }
     std::string err; uint64_t n = 0;
     bool ok = v.readFile(rec, [&](const uint8_t* p, size_t len) { n += len; return len == 0 || writeAll(h, p, (DWORD)len); }, err);
+    if (!ok) skDeleteByHandle(h);
     CloseHandle(h);
-    if (!ok) { DeleteFileW(dest.c_str()); epr(L"SKIPPED %ls: %ls\n", shownPath.c_str(), fromUtf8(err).c_str()); ++st.skipped; return; }
+    if (!ok) { epr(L"SKIPPED %ls: %ls\n", skShowName(shownPath).c_str(), fromUtf8(err).c_str()); ++st.skipped; return; }
     ++st.files; st.bytes += n;
 }
 static int cmdExtract(const std::wstring& storeOpt, const std::wstring& sel, const std::wstring& path, const std::wstring& dest) {
     ImageReader ir; skntfs::Volume v;
     if (!openSnapFs(storeOpt, sel, ir, v)) return g_lastErr ? g_lastErr : 23;
     uint64_t rec; std::string err;
-    if (!v.lookup(u16of(path), rec, err)) { epr(L"ERROR: %ls: %ls\n", path.c_str(), fromUtf8(err).c_str()); return 24; }
-    std::wstring d = dest; while (d.size() > 3 && (d.back() == L'\\' || d.back() == L'/')) d.pop_back();
-    mkdirs(d);
+    if (!v.lookup(u16of(path), rec, err)) { epr(L"ERROR: %ls: %ls\n", skShowName(path).c_str(), fromUtf8(err).c_str()); return 24; }
     std::wstring name = path; while (!name.empty() && (name.back() == L'\\' || name.back() == L'/')) name.pop_back();
     size_t p = name.find_last_of(L"\\/"); if (p != std::wstring::npos) name = name.substr(p + 1);
+    bool whole = rec == skntfs::Volume::ROOT || name.empty() || name == L".";
+    std::wstring why;
+    if (!whole && !skSafeNameW(name, &why)) { skRefuse(path, L"unsafe name (" + why + L")"); return SK_RC_UNSAFE; }
+    SkSafeDir sd;
+    if (!sd.open(dest, true)) {
+        epr(L"ERROR: target folder: %ls\n", sd.why.c_str());
+        return sd.refused ? SK_RC_UNSAFE : 24;
+    }
     ExtractStats st;
-    if (rec == skntfs::Volume::ROOT || name.empty()) { for (auto& c : v.children(rec)) extractNode(v, c.rec, wof(c.name), d + L"\\" + wof(c.name), st); }
-    else extractNode(v, rec, path, d + L"\\" + name, st);
-    pr(L"Extracted %llu file(s), %llu folder(s), %ls into %ls%ls\n", (unsigned long long)st.files, (unsigned long long)st.dirs,
-       gb(st.bytes).c_str(), d.c_str(), st.skipped ? L"" : L"");
+    if (whole) {
+        for (auto& c : v.children(rec)) {
+            std::wstring nm = wof(c.name);
+            if (c.unsafe || !skSafeNameW(nm, &why)) { skRefuse(nm, L"unsafe name (" + (why.empty() ? std::wstring(L"not a valid Windows name") : why) + L")"); ++st.refused; continue; }
+            extractNode(v, c.rec, nm, sd, nm, st, 1);
+        }
+    } else extractNode(v, rec, path, sd, name, st, 0);
+    pr(L"Extracted %llu file(s), %llu folder(s), %ls into %ls\n", (unsigned long long)st.files, (unsigned long long)st.dirs, gb(st.bytes).c_str(), sd.root.c_str());
+    if (st.refused) {
+        pr(L"%llu item(s) REFUSED for safety (unsafe name, or a link in the target folder) - nothing was written outside %ls.\n", (unsigned long long)st.refused, sd.root.c_str());
+        if (st.skipped) pr(L"%llu item(s) skipped (unsupported type, see messages above).\n", (unsigned long long)st.skipped);
+        return SK_RC_UNSAFE;
+    }
     if (st.skipped) { pr(L"%llu item(s) skipped (unsupported type, see messages above).\n", (unsigned long long)st.skipped); return 24; }
     return 0;
 }
-
 static int runProcess(const std::wstring& cmdline, std::string* output = nullptr) {
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     HANDLE rd = nullptr, wr = nullptr;
@@ -5359,7 +5638,9 @@ static bool auditWrite(const std::wstring&, const std::wstring&, const std::wstr
 // content of files whose size and time are equal). NTFS system files ($MFT ...) and System Volume Information are left out.
 // "live" as the second side compares a snapshot with the drive as it is now (used by "restore deleted files only").
 #if SKF_DIFF
-struct DiffEnt { std::wstring path; uint64_t size = 0, mtime = 0; bool dir = false; uint64_t rec = 0; };
+// sec fix 8 (H7): unsafe = a name in this path is not a safe Windows name (crafted snapshot). Its path is built from the shown
+// form (separators / control characters -> '?'), so it can never collide with a real path, and it is never written.
+struct DiffEnt { std::wstring path; uint64_t size = 0, mtime = 0; bool dir = false, unsafe = false; uint64_t rec = 0; };
 typedef std::map<std::wstring, DiffEnt> DiffMap;    // key = lower-case path
 static bool diffSkipName(const std::wstring& parent, const std::wstring& name) {
     if (parent.empty() && (name.empty() || name[0] == L'$')) return true;                  // NTFS metadata at the root
@@ -5371,9 +5652,10 @@ static void diffWalkSnap(skntfs::Volume& v, uint64_t rec, const std::wstring& pr
     for (auto& c : v.children(rec)) {
         std::wstring nm = wof(c.name);
         if (diffSkipName(prefix, nm)) continue;
-        DiffEnt e; e.path = prefix.empty() ? nm : prefix + L"\\" + nm; e.dir = c.dir; e.size = c.size; e.mtime = c.mtime; e.rec = c.rec;
+        if (c.unsafe) nm = skShowName(nm) + L" [unsafe name]";
+        DiffEnt e; e.path = prefix.empty() ? nm : prefix + L"\\" + nm; e.dir = c.dir; e.size = c.size; e.mtime = c.mtime; e.rec = c.rec; e.unsafe = c.unsafe;
         out[lower(e.path)] = e;
-        if (c.dir && !c.reparse) diffWalkSnap(v, c.rec, e.path, out, depth + 1);
+        if (c.dir && !c.reparse && !c.unsafe) diffWalkSnap(v, c.rec, e.path, out, depth + 1);
     }
 }
 static void diffWalkLive(const std::wstring& root, const std::wstring& prefix, DiffMap& out, int depth) {
@@ -5418,6 +5700,8 @@ static uint64_t hashLiveFile(const std::wstring& path, bool& ok) {
     CloseHandle(h);
     uint64_t r = XXH64_digest(st); XXH64_freeState(st); return r;
 }
+// sec fix 8: a path that starts with = + - @ (a crafted name) would run as a formula when the CSV is opened in Excel
+static std::wstring csvQName(const std::wstring& s) { return csvQ((!s.empty() && wcschr(L"=+-@", s[0])) ? L"'" + s : s); }
 struct DiffRow { wchar_t kind; const DiffEnt* a; const DiffEnt* b; };   // kind: A added, D deleted, M changed
 struct DiffSide { ImageReader ir; skntfs::Volume v; bool live = false; std::wstring liveRoot, title; DiffMap m; };
 static bool diffOpen(const std::wstring& storeOpt, const std::wstring& sel, DiffSide& s, const std::wstring& liveRootIfLive) {
@@ -5498,7 +5782,7 @@ static int cmdDiff(const std::wstring& storeOpt, const std::vector<std::wstring>
     for (auto& r : rows) {
         const DiffEnt* e = r.a ? r.a : r.b;
         std::wstring os = r.a && !r.a->dir ? std::to_wstring(r.a->size) : L"", ns = r.b && !r.b->dir ? std::to_wstring(r.b->size) : L"";
-        if (csv) out += std::wstring(diffWord(r.kind)) + L"," + (e->dir ? L"folder" : L"file") + L"," + csvQ(e->path) + L"," + os + L"," + ns + L"," +
+        if (csv) out += std::wstring(diffWord(r.kind)) + L"," + (e->dir ? L"folder" : L"file") + L"," + csvQName(e->path) + L"," + os + L"," + ns + L"," +
                         (r.a ? ftIso(r.a->mtime) : L"") + L"," + (r.b ? ftIso(r.b->mtime) : L"") + L"\r\n";
         else if (g_opt.tsv) out += std::wstring(1, r.kind) + L"\t" + (e->dir ? L"D" : L"F") + L"\t" + e->path + L"\t" + os + L"\t" + ns + L"\r\n";
         else out += std::wstring(1, r.kind) + L"  " + e->path + (e->dir ? L"\\" : L"") +
@@ -5524,19 +5808,25 @@ static int cmdDiff(const std::wstring&, const std::vector<std::wstring>&) { retu
 // --changed-to <folder>: the snapshot's version of every CHANGED file is also copied, into that folder (same sub-paths),
 // never over the live file. --preview lists what would be done and writes nothing.
 #if SKF_RESTDEL
-struct RdStats { uint64_t files = 0, dirs = 0, bytes = 0, skipped = 0, existed = 0; };
-static bool rdCopyFile(skntfs::Volume& v, const DiffEnt& e, const std::wstring& dest, RdStats& st) {
-    HANDLE h = CreateFileW(dest.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+struct RdStats { uint64_t files = 0, dirs = 0, bytes = 0, skipped = 0, existed = 0, refused = 0; };
+// sec fix 8 (H7 + M4): written through SkSafeDir: rel = path below the target root, never through a junction / link,
+// final path re-checked, CREATE_NEW (an existing file is never touched)
+static bool rdCopyFile(skntfs::Volume& v, const DiffEnt& e, SkSafeDir& sd, const std::wstring& rel, RdStats& st) {
+    std::wstring dest = sd.full(rel);
+    if (e.unsafe) { skRefuse(e.path, L"unsafe name"); ++st.refused; return false; }
+    HANDLE h = sd.create(rel, false);
     if (h == INVALID_HANDLE_VALUE) {
-        if (GetLastError() == ERROR_FILE_EXISTS || GetLastError() == ERROR_ALREADY_EXISTS) { ++st.existed; epr(L"KEPT (exists now, not overwritten): %ls\n", dest.c_str()); }
-        else { ++st.skipped; epr(L"SKIPPED %ls: cannot create (error %lu)\n", dest.c_str(), GetLastError()); }
+        if (sd.existed) { ++st.existed; epr(L"KEPT (exists now, not overwritten): %ls\n", dest.c_str()); }
+        else if (sd.refused) { skRefuse(e.path, sd.why); ++st.refused; }
+        else { ++st.skipped; epr(L"SKIPPED %ls: %ls\n", dest.c_str(), sd.why.c_str()); }
         return false;
     }
     std::string err; uint64_t n = 0;
     bool ok = v.readFile(e.rec, [&](const uint8_t* p, size_t len) { n += len; return len == 0 || writeAll(h, p, (DWORD)len); }, err);
     if (ok && e.mtime) { FILETIME ft; ft.dwLowDateTime = (DWORD)e.mtime; ft.dwHighDateTime = (DWORD)(e.mtime >> 32); SetFileTime(h, nullptr, nullptr, &ft); }
+    if (!ok) skDeleteByHandle(h);
     CloseHandle(h);
-    if (!ok) { DeleteFileW(dest.c_str()); ++st.skipped; epr(L"SKIPPED %ls: %ls\n", e.path.c_str(), fromUtf8(err).c_str()); return false; }
+    if (!ok) { ++st.skipped; epr(L"SKIPPED %ls: %ls\n", e.path.c_str(), fromUtf8(err).c_str()); return false; }
     ++st.files; st.bytes += n;
     return true;
 }
@@ -5575,18 +5865,23 @@ static int cmdRestoreDeleted(const std::wstring& storeOpt, const std::vector<std
         if (wcsncmp(ans, L"YES", 3) != 0) { pr(L"Cancelled.\n"); return 1; }
     }
     RdStats st;
+    SkSafeDir sdLive, sdChanged;                   // sec fix 8: the drive root, and the --changed-to folder
+    if (!sdLive.open(live + L"\\", false)) { epr(L"ERROR: %ls\n", sdLive.why.c_str()); return sdLive.refused ? SK_RC_UNSAFE : 7; }
+    if (!changed.empty() && !sdChanged.open(g_opt.changedTo, true)) { epr(L"ERROR: --changed-to: %ls\n", sdChanged.why.c_str()); return sdChanged.refused ? SK_RC_UNSAFE : 24; }
     for (auto* e : missing) {                      // sorted by path: a folder comes before its contents
-        std::wstring dest = live + L"\\" + e->path;
-        if (e->dir) { if (CreateDirectoryW(dest.c_str(), nullptr)) ++st.dirs; else if (GetLastError() != ERROR_ALREADY_EXISTS) { ++st.skipped; epr(L"SKIPPED folder %ls (error %lu)\n", dest.c_str(), GetLastError()); } }
-        else { size_t p = dest.find_last_of(L'\\'); if (p != std::wstring::npos) mkdirs(dest.substr(0, p)); rdCopyFile(A->v, *e, dest, st); }
+        if (e->unsafe) { skRefuse(e->path, L"unsafe name"); ++st.refused; continue; }
+        if (e->dir) {
+            std::wstring dest = sdLive.full(e->path);
+            bool had = sdLive.check(dest, true, true) == 1;
+            if (sdLive.mkdirs(e->path)) { if (!had) ++st.dirs; }
+            else if (sdLive.refused) { skRefuse(e->path, sdLive.why); ++st.refused; }
+            else { ++st.skipped; epr(L"SKIPPED folder %ls (%ls)\n", dest.c_str(), sdLive.why.c_str()); }
+        } else rdCopyFile(A->v, *e, sdLive, e->path, st);
     }
-    for (auto* e : changed) {
-        std::wstring dest = g_opt.changedTo + L"\\" + e->path;
-        size_t p = dest.find_last_of(L'\\'); if (p != std::wstring::npos) mkdirs(dest.substr(0, p));
-        rdCopyFile(A->v, *e, dest, st);
-    }
+    for (auto* e : changed) rdCopyFile(A->v, *e, sdChanged, e->path, st);
     pr(L"Copied back %llu file(s) (%ls) and %llu folder(s).%ls\n", (unsigned long long)st.files, gb(st.bytes).c_str(), (unsigned long long)st.dirs,
        st.existed ? (L" " + std::to_wstring(st.existed) + L" file(s) existed again and were kept.").c_str() : L"");
+    if (st.refused) { pr(L"%llu item(s) REFUSED for safety (unsafe name, or a junction / link on the way) - nothing was written outside %ls.\n", (unsigned long long)st.refused, live.c_str()); return SK_RC_UNSAFE; }
     if (st.skipped) { pr(L"%llu item(s) could not be copied (see above).\n", (unsigned long long)st.skipped); return 24; }
     return 0;
 }
@@ -7537,11 +7832,26 @@ static std::wstring dsJoin(const std::wstring& a, const std::wstring& b) {
     return (a.back() == L'\\' ? a : a + L"\\") + b;
 }
 static bool dsIsDir(const std::wstring& abs) { DWORD a = GetFileAttributesW(dsLong(abs).c_str()); return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY); }
-static void dsMkdirs(const std::wstring& abs) {
-    if (dsIsDir(abs)) return;
-    size_t p = abs.find_last_of(L'\\');
-    if (p != std::wstring::npos && p > 2) dsMkdirs(abs.substr(0, p));
-    CreateDirectoryW(dsLong(abs).c_str(), nullptr);
+// sec fix 8 (H7 + M4): every folder / file data shift writes is below the current safe target g_dsSd (the new user's
+// profile, or the target Windows drive for Tally data) and goes through SkSafeDir: no junction / link in the way (the new
+// user may have planted one in their own profile), final path re-checked, names checked.
+static SkSafeDir* g_dsSd = nullptr;
+static bool dsRel(const SkSafeDir& sd, const std::wstring& abs, std::wstring& rel) {
+    const std::wstring& r = sd.root;
+    if (skNoCaseEq(abs, r)) { rel.clear(); return true; }
+    size_t n = r.back() == L'\\' ? r.size() : r.size() + 1;
+    if (abs.size() <= n || !skNoCaseEq(abs.substr(0, r.size()), r) || (r.back() != L'\\' && abs[r.size()] != L'\\')) return false;
+    rel = abs.substr(n); return true;
+}
+static bool dsMkdirs(const std::wstring& abs) {
+    std::wstring rel;
+    if (!g_dsSd || !dsRel(*g_dsSd, abs, rel)) return false;
+    return g_dsSd->mkdirs(rel);
+}
+static bool dsSrcRelOk(const std::wstring& rel) {   // a source path (from the old Windows' registry) never climbs with ".."
+    size_t i = 0;
+    while (i <= rel.size()) { size_t j = rel.find_first_of(L"\\/", i); if (j == std::wstring::npos) j = rel.size(); if (rel.compare(i, j - i, L"..") == 0 && j - i == 2) return false; i = j + 1; }
+    return true;
 }
 static bool dsDirEmpty(const std::wstring& abs) {
     WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW(dsLong(abs + L"\\*").c_str(), &fd);
@@ -7552,7 +7862,7 @@ static bool dsDirEmpty(const std::wstring& abs) {
 }
 
 // ---- source: an old Windows drive / folder, or a snapshot read with the built-in NTFS reader (nothing mounted)
-struct DsEnt { std::wstring name; bool dir = false, reparse = false; uint64_t size = 0, mtime = 0, ctime = 0; DWORD attr = 0; uint64_t rec = 0; };
+struct DsEnt { std::wstring name; bool dir = false, reparse = false, unsafe = false; uint64_t size = 0, mtime = 0, ctime = 0; DWORD attr = 0; uint64_t rec = 0; };
 struct DsSrc {
     std::wstring title; bool snapshot = false;
     virtual ~DsSrc() {}
@@ -7584,6 +7894,7 @@ struct DsFolderSrc : DsSrc {
     std::wstring root;   // "E:" or "D:\old-pc" (no trailing backslash)
     std::wstring abs(const std::wstring& rel) { return rel.empty() ? root + L"\\" : root + L"\\" + rel; }
     bool stat(const std::wstring& rel, DsEnt& e) override {
+        if (!dsSrcRelOk(rel)) return false;
         WIN32_FILE_ATTRIBUTE_DATA a; if (!GetFileAttributesExW(dsLong(abs(rel)).c_str(), GetFileExInfoStandard, &a)) return false;
         size_t p = rel.find_last_of(L'\\'); e.name = p == std::wstring::npos ? rel : rel.substr(p + 1);
         e.attr = a.dwFileAttributes; e.dir = (a.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
@@ -7594,11 +7905,12 @@ struct DsFolderSrc : DsSrc {
         return true;
     }
     bool list(const std::wstring& rel, std::vector<DsEnt>& out) override {
+        if (!dsSrcRelOk(rel)) return false;
         WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW(dsLong(dsJoin(abs(rel), L"*")).c_str(), &fd);
         if (h == INVALID_HANDLE_VALUE) return false;
         do {
             std::wstring n = fd.cFileName; if (n == L"." || n == L"..") continue;
-            DsEnt e; e.name = n; e.attr = fd.dwFileAttributes; e.dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            DsEnt e; e.name = n; e.unsafe = !skSafeNameW(n); e.attr = fd.dwFileAttributes; e.dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
             e.reparse = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
             e.size = e.dir ? 0 : ((uint64_t)fd.nFileSizeHigh << 32 | fd.nFileSizeLow);
             e.mtime = (uint64_t)fd.ftLastWriteTime.dwHighDateTime << 32 | fd.ftLastWriteTime.dwLowDateTime;
@@ -7618,6 +7930,7 @@ struct DsFolderSrc : DsSrc {
         return true;
     }
     bool read(const std::wstring& rel, const DsEnt&, const std::function<bool(const uint8_t*, size_t)>& sink, std::wstring& err) override {
+        if (!dsSrcRelOk(rel)) { err = L"'..' in the path"; return false; }
         HANDLE h = CreateFileW(dsLong(abs(rel)).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                                FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
         if (h == INVALID_HANDLE_VALUE) { err = L"cannot open (error " + std::to_wstring(GetLastError()) + L")"; return false; }
@@ -7643,7 +7956,7 @@ struct DsSnapSrc : DsSrc {
     bool list(const std::wstring& rel, std::vector<DsEnt>& out) override {
         uint64_t rec; if (!find(rel, rec)) return false;
         for (auto& c : v.children(rec)) {
-            DsEnt e; e.name = wof(c.name); e.dir = c.dir; e.reparse = c.reparse; e.size = c.size; e.mtime = e.ctime = c.mtime; e.rec = c.rec;
+            DsEnt e; e.name = wof(c.name); e.unsafe = c.unsafe; e.dir = c.dir; e.reparse = c.reparse; e.size = c.size; e.mtime = e.ctime = c.mtime; e.rec = c.rec;
             if (e.name == L"." || e.name == L"..") continue;
             out.push_back(e);
         }
@@ -7659,7 +7972,7 @@ struct DsSnapSrc : DsSrc {
 };
 
 // ---- copy engine (dry run = same walk, nothing written)
-struct DsStats { uint64_t files = 0, bytes = 0, same = 0, newer = 0, renamed = 0, failed = 0, dirs = 0, links = 0, side = 0; };
+struct DsStats { uint64_t files = 0, bytes = 0, same = 0, newer = 0, renamed = 0, failed = 0, dirs = 0, links = 0, side = 0, refused = 0; };
 struct DsCtx {
     DsSrc* src = nullptr; bool dry = true; DsStats st;
     std::vector<std::wstring> detail;          // one line per kept / renamed / failed item (report file)
@@ -7682,8 +7995,14 @@ static std::wstring dsAltCandidate(const std::wstring& dst, int i) {   // "a\b\n
     return dst.substr(0, dot) + (i == 1 ? L" (old PC)" : L" (old PC " + std::to_wstring(i) + L")") + dst.substr(dot);
 }
 static bool dsWriteFile(DsCtx& c, const std::wstring& rel, const DsEnt& e, const std::wstring& dst) {
-    HANDLE h = CreateFileW(dsLong(dst).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) { ++c.st.failed; dsNote(c, L"FAILED   " + dst + L"  (cannot create, error " + std::to_wstring(GetLastError()) + L")"); return false; }
+    std::wstring tr;
+    if (!g_dsSd || !dsRel(*g_dsSd, dst, tr)) { ++c.st.refused; dsNote(c, L"REFUSED  " + skShowName(dst) + L"  (outside the target folder)"); return false; }
+    HANDLE h = g_dsSd->create(tr, false);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (g_dsSd->refused) { ++c.st.refused; dsNote(c, L"REFUSED  " + skShowName(dst) + L"  (" + g_dsSd->why + L")"); }
+        else { ++c.st.failed; dsNote(c, L"FAILED   " + dst + L"  (cannot create: " + g_dsSd->why + L")"); }
+        return false;
+    }
     std::wstring err; uint64_t n = 0;
     bool ok = c.src->read(rel, e, [&](const uint8_t* p, size_t len) { n += len; return len == 0 || writeAll(h, p, (DWORD)len); }, err);
     if (ok) {
@@ -7691,10 +8010,11 @@ static bool dsWriteFile(DsCtx& c, const std::wstring& rel, const DsEnt& e, const
         cr.dwLowDateTime = (DWORD)e.ctime; cr.dwHighDateTime = (DWORD)(e.ctime >> 32);
         SetFileTime(h, e.ctime ? &cr : nullptr, nullptr, e.mtime ? &m : nullptr);
     }
-    CloseHandle(h);
-    if (!ok) { DeleteFileW(dsLong(dst).c_str()); ++c.st.failed; dsNote(c, L"FAILED   " + rel + L"  (" + err + L")"); return false; }
     DWORD keep = e.attr & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE);
-    if (keep) SetFileAttributesW(dsLong(dst).c_str(), keep);
+    if (ok && keep) { FILE_BASIC_INFO bi{}; bi.FileAttributes = keep; SetFileInformationByHandle(h, FileBasicInfo, &bi, sizeof(bi)); }   // by handle, not by path
+    if (!ok) skDeleteByHandle(h);
+    CloseHandle(h);
+    if (!ok) { ++c.st.failed; dsNote(c, L"FAILED   " + rel + L"  (" + err + L")"); return false; }
     c.st.bytes += n; ++c.st.files;
     return true;
 }
@@ -7732,8 +8052,17 @@ static void dsTree(DsCtx& c, const std::wstring& rel, const std::wstring& dst, i
     if (depth > 48) return;
     std::vector<DsEnt> items;
     if (!c.src->list(rel, items)) { ++c.st.failed; dsNote(c, L"FAILED   " + rel + L"  (folder cannot be read)"); return; }
-    if (!c.dry && !dsIsDir(dst)) { dsMkdirs(dst); if (!dsIsDir(dst)) { ++c.st.failed; dsNote(c, L"FAILED   " + dst + L"  (folder cannot be created)"); return; } ++c.st.dirs; }
+    if (!c.dry) {
+        bool had = dsIsDir(dst);
+        if (!dsMkdirs(dst)) {
+            if (g_dsSd && g_dsSd->refused) { ++c.st.refused; dsNote(c, L"REFUSED  " + skShowName(dst) + L"  (" + g_dsSd->why + L")"); }
+            else { ++c.st.failed; dsNote(c, L"FAILED   " + dst + L"  (folder cannot be created" + (g_dsSd ? L": " + g_dsSd->why : std::wstring()) + L")"); }
+            return;
+        }
+        if (!had) ++c.st.dirs;
+    }
     for (auto& e : items) {
+        if (e.unsafe) { ++c.st.refused; dsNote(c, L"REFUSED  " + rel + L"\\" + skShowName(e.name) + L"  (unsafe name in the source - not copied)"); continue; }
         if (dsSkipName(c, e)) continue;
         std::wstring r = dsJoin(rel, e.name), d = dsJoin(dst, e.name);
         if (e.reparse) { ++c.st.links; continue; }   // junctions like "My Music" inside Documents: the real folder is copied on its own
@@ -7923,7 +8252,11 @@ static std::vector<std::wstring> dsTallyData(DsSrc& s, const std::wstring& sysLe
     static const wchar_t* HOMES[] = { L"TallyPrime", L"Tally.ERP9", L"Tally", L"Program Files\\TallyPrime", L"Program Files\\Tally.ERP9",
         L"Program Files (x86)\\TallyPrime", L"Program Files (x86)\\Tally.ERP9", L"Users\\Public\\TallyPrime", L"Users\\Public\\Tally.ERP9" };
     std::vector<std::wstring> out; std::set<std::wstring> seen;
-    auto add = [&](const std::wstring& rel) { if (s.isDir(rel) && seen.insert(lower(rel)).second) out.push_back(rel); };
+    auto add = [&](const std::wstring& rel) {
+        std::wstring why;
+        if (!skSafeRel(rel, &why)) { notes.push_back(L"Tally data folder " + skShowName(rel) + L" refused: unsafe path (" + why + L") - check tally.ini."); return; }   // sec fix 8
+        if (s.isDir(rel) && seen.insert(lower(rel)).second) out.push_back(rel);
+    };
     for (auto h : HOMES) {
         if (!s.isDir(h)) continue;
         std::wstring ini = std::wstring(h) + L"\\tally.ini", tmp;
@@ -7950,12 +8283,14 @@ static std::vector<std::wstring> dsTallyData(DsSrc& s, const std::wstring& sysLe
 // a profile / company SnapKit copied itself has "<folder>.snapkit-datashift" next to it: a second run adds to it instead of saving it aside
 static const wchar_t* DS_MARK = L".snapkit-datashift";
 static void dsMark(const std::wstring& dir) {
-    HANDLE h = CreateFileW(dsLong(dir + DS_MARK).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_HIDDEN, nullptr);
+    std::wstring tr; if (!g_dsSd || !dsRel(*g_dsSd, dir + DS_MARK, tr)) return;
+    HANDLE h = g_dsSd->create(tr, true, FILE_ATTRIBUTE_HIDDEN);
     if (h != INVALID_HANDLE_VALUE) { const char* t = "Copied here by SnapKit data shift - Developed by Anis Ansari\r\n"; writeAll(h, t, (DWORD)strlen(t)); CloseHandle(h); }
 }
 static bool dsWriteReport(const std::wstring& path, const std::wstring& text) {
-    dsMkdirs(dirOf(path));
-    HANDLE h = CreateFileW(dsLong(path).c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    SkSafeDir sd; size_t sl = path.find_last_of(L"\\/");     // sec fix 8: no link in the report's folder, final path checked
+    if (sl == std::wstring::npos || !sd.open(path.substr(0, sl), true)) return false;
+    HANDLE h = sd.create(path.substr(sl + 1), true);
     if (h == INVALID_HANDLE_VALUE) return false;
     std::wstring t; for (wchar_t ch : text) { if (ch == L'\n') t += L"\r\n"; else t += ch; }
     std::string u = "\xEF\xBB\xBF" + toUtf8(t); bool ok = writeAll(h, u.data(), (DWORD)u.size());
@@ -8152,12 +8487,21 @@ static int cmdDatashift(const std::wstring& srcArg, const std::wstring& storeOpt
                      c.st.newer ? (L", " + std::to_wstring(c.st.newer) + L" newer kept").c_str() : L"",
                      c.st.renamed ? (L", " + std::to_wstring(c.st.renamed) + L" saved as (old PC)").c_str() : L"",
                      c.st.failed ? (L", " + std::to_wstring(c.st.failed) + L" FAILED").c_str() : L"");
+            if (c.st.refused && wcslen(b) > 0 && wcslen(b) < 800) swprintf(b + wcslen(b) - 1, 200, L", %llu REFUSED (unsafe name / link)\n", (unsigned long long)c.st.refused);
             out(b);
             all.files += c.st.files; all.bytes += c.st.bytes; all.same += c.st.same; all.newer += c.st.newer; all.renamed += c.st.renamed; all.failed += c.st.failed;
+            all.refused += c.st.refused;
             for (auto& d : c.detail) det.push_back(d);
         };
         for (auto& u : users) {
             out(L"\nUser " + u.name + L" -> " + u.newName + L"  (" + u.newProfile + L")\n");
+            SkSafeDir sdU;                               // sec fix 8: everything for this user stays inside the new profile
+            if (!sdU.open(u.newProfile, false)) {
+                ++all.refused; det.push_back(L"REFUSED  " + u.newProfile + L"  (" + sdU.why + L")");
+                out(L"  REFUSED: " + sdU.why + L" - nothing copied for this user.\n");
+                g_dsSd = nullptr; continue;
+            }
+            g_dsSd = &sdU;
             std::wstring t2; HwFileReg nt; bool haveNt = dsOpenHive(S, u.rel + L"\\NTUSER.DAT", nt, t2);
             for (auto& f : DS_FOLDERS) {
                 std::wstring outside, rel = dsShellRel(haveNt ? &nt : nullptr, f, outside);
@@ -8189,6 +8533,7 @@ static int cmdDatashift(const std::wstring& srcArg, const std::wstring& storeOpt
                         dsFile(c, p.substr(3), e, dd + L"\\" + e.name);
                         out(L"  Outlook .pst " + p + L" -> " + dd + L"\n");
                         all.files += c.st.files; all.bytes += c.st.bytes; all.same += c.st.same; all.newer += c.st.newer; all.renamed += c.st.renamed; all.failed += c.st.failed;
+                        all.refused += c.st.refused;
                         for (auto& d : c.detail) det.push_back(d);
                     } else if (dry) notes.push_back(L"Outlook data file " + p + L" is not on the old Windows drive - copy it yourself.");
                 }
@@ -8227,13 +8572,19 @@ static int cmdDatashift(const std::wstring& srcArg, const std::wstring& storeOpt
         }
         if (!tally.empty()) {
             out(L"\nTally data (companies are copied whole; an existing company folder is never mixed)\n");
+            SkSafeDir sdT;                               // sec fix 8: Tally data stays inside the target Windows drive / folder
+            bool sdTok = sdT.open(toRoot, false);
+            g_dsSd = sdTok ? &sdT : nullptr;
+            if (!sdTok) { ++all.refused; det.push_back(L"REFUSED  " + toRoot + L"  (" + sdT.why + L")"); out(L"  REFUSED: " + sdT.why + L"\n"); }
             for (auto& t : tally) {
+                if (!sdTok) break;
                 std::vector<DsEnt> kids; S.list(t, kids);
                 std::wstring dstData = toRoot + L"\\" + t;
                 for (auto& k : kids) {
                     if (k.reparse) continue;
+                    if (k.unsafe) { ++all.refused; det.push_back(L"REFUSED  " + t + L"\\" + skShowName(k.name) + L"  (unsafe name in the source - not copied)"); continue; }
                     if (!k.dir) { DsCtx c; c.src = &S; c.dry = dry; if (!dry) dsMkdirs(dstData); dsFile(c, t + L"\\" + k.name, k, dstData + L"\\" + k.name);
-                        all.files += c.st.files; all.bytes += c.st.bytes; all.same += c.st.same; all.newer += c.st.newer; all.renamed += c.st.renamed; all.failed += c.st.failed; for (auto& d : c.detail) det.push_back(d); continue; }
+                        all.files += c.st.files; all.bytes += c.st.bytes; all.same += c.st.same; all.newer += c.st.newer; all.renamed += c.st.renamed; all.failed += c.st.failed; all.refused += c.st.refused; for (auto& d : c.detail) det.push_back(d); continue; }
                     std::wstring dst = dstData + L"\\" + k.name;
                     if (dsIsDir(dst) && !dsDirEmpty(dst) && !fileExists(dst + DS_MARK)) {
                         std::wstring side = toRoot + L"\\SnapKit Data Shift\\Tally\\" + t + L"\\" + k.name;
@@ -8244,12 +8595,14 @@ static int cmdDatashift(const std::wstring& srcArg, const std::wstring& storeOpt
             }
             if (dry) notes.push_back(L"Tally itself is a program: install TallyPrime / Tally.ERP 9 again and activate the licence; its data folder is " + toRoot + L"\\" + tally[0] + L".");
         }
+        g_dsSd = nullptr;
         total = all;
         detail = det;
         wchar_t b[512];
         swprintf(b, 512, L"\n%ls: %llu file(s) %ls to copy, %llu already there, %llu newer kept, %llu saved as \"(old PC)\", %llu failed.\n", dry ? L"Plan" : L"Done",
                  (unsigned long long)all.files, gb(all.bytes).c_str(), (unsigned long long)all.same, (unsigned long long)all.newer, (unsigned long long)all.renamed, (unsigned long long)all.failed);
         out(b);
+        if (all.refused) { swprintf(b, 512, L"%llu item(s) REFUSED for safety (unsafe name in the source, or a junction / link in the target) - nothing written outside the target.\n", (unsigned long long)all.refused); out(b); }
         if (dry) {
             if (!users.empty() && !g_opt.noAppdata)
                 notes.push_back(L"Chrome / Edge saved passwords and cookies are locked to the old Windows user and usually do not open on a new Windows: turn on browser sync, or export the passwords on the old PC if it still starts. Firefox passwords move with its profile.");
@@ -8258,8 +8611,8 @@ static int cmdDatashift(const std::wstring& srcArg, const std::wstring& storeOpt
         }
     }
     size_t shown = 0;
-    if (!detail.empty()) { pr(L"\nKept / renamed / failed:\n"); for (auto& d : detail) { if (shown++ < 40) pr(L"  %ls\n", d.c_str()); } if (detail.size() > 40) pr(L"  ... %zu more in the report\n", detail.size() - 40); }
-    rep += L"\nKept / renamed / failed (" + std::to_wstring(detail.size()) + L"):\n"; for (auto& d : detail) rep += L"  " + d + L"\n";
+    if (!detail.empty()) { pr(L"\nKept / renamed / failed / refused:\n"); for (auto& d : detail) { if (shown++ < 40) pr(L"  %ls\n", d.c_str()); } if (detail.size() > 40) pr(L"  ... %zu more in the report\n", detail.size() - 40); }
+    rep += L"\nKept / renamed / failed / refused (" + std::to_wstring(detail.size()) + L"):\n"; for (auto& d : detail) rep += L"  " + d + L"\n";
     if (g_opt.dryRun) {
         pr(L"\nDry run - nothing was copied.\n");
         if (!g_opt.outFile.empty()) dsWriteReport(g_opt.outFile, rep + L"\nDry run - nothing was copied.\n");
@@ -8269,7 +8622,7 @@ static int cmdDatashift(const std::wstring& srcArg, const std::wstring& storeOpt
     if (rp.empty()) rp = users.empty() ? toRoot + L"\\SnapKit Data Shift\\SnapKit data shift report.txt" : users[0].newProfile + L"\\Desktop\\SnapKit data shift report.txt";
     if (dsWriteReport(rp, rep)) pr(L"Report: %ls\n", rp.c_str()); else epr(L"WARNING: report %ls could not be written.\n", rp.c_str());
     pr(L"Next: install your programs again - snapkit datashift %ls --list-apps (free ones: --winget).\n", srcArg.c_str());
-    return total.failed ? 53 : 0;
+    return total.refused ? SK_RC_UNSAFE : total.failed ? 53 : 0;
 }
 #else
 static int cmdDatashift(const std::wstring&, const std::wstring&, bool) { return 1; }
@@ -9134,6 +9487,10 @@ static int cmdCloud(const std::vector<std::wstring>& a, const std::wstring& stor
             const ClFile& x = f[chain[j]];
             std::wstring have;
             if (clLocalHas(x.snapId, &have)) { pr(L"Already in the local store: %ls\n", have.c_str()); if (j == 0) finalPath = have; continue; }
+            // sec fix 8 (H7): the Drive file id becomes part of a file name: only Google's id characters are accepted
+            bool idOk = !x.id.empty() && x.id.size() <= 200;
+            for (char ch : x.id) if (!(isalnum((unsigned char)ch) || ch == '-' || ch == '_')) idOk = false;
+            if (!idOk) { epr(L"ERROR: cloud copy has an invalid file id - refused (nothing written).\n"); rc = SK_RC_UNSAFE; break; }
             std::wstring dir = resolveStoreDir(storeOpt, fromUtf8(x.drive));
             std::wstring part = dir + L"\\" + fromUtf8(x.id) + L".skc.part";
             HANDLE h = CreateFileW(part.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, 0, nullptr);
@@ -9157,7 +9514,14 @@ static int cmdCloud(const std::vector<std::wstring>& a, const std::wstring& stor
             ClHeader CH; std::wstring tmp = dir + L"\\" + fromUtf8(x.id) + L".cloudtmp";
             rc = clDecrypt(part, tmp, k, CH, why);
             if (rc) { epr(L"ERROR: %ls\n", why.c_str()); if (rc == 65) DeleteFileW(part.c_str()); break; }
-            std::wstring name = CH.fileName; if (name.empty() || name.find(L'\\') != std::wstring::npos || name.find(L'/') != std::wstring::npos) name = fromUtf8(x.id) + L".ski";
+            // sec fix 8 (H7): the snapshot's file name from the cloud header must be a safe plain name ending in .ski (no "..",
+            // no drive / stream ':', no device name); anything else is stored under the Drive id instead
+            CH.fileName[127] = 0;
+            std::wstring name = CH.fileName;
+            if (!skSafeNameW(name) || name.size() < 5 || _wcsicmp(name.c_str() + name.size() - 4, L".ski") != 0) {
+                if (!name.empty()) epr(L"WARNING: the cloud copy's file name \"%ls\" is not a safe snapshot name - stored as %ls.ski\n", skShowName(name).c_str(), fromUtf8(x.id).c_str());
+                name = fromUtf8(x.id) + L".ski";
+            }
             std::wstring dst = dir + L"\\" + name;
             if (fileExists(dst)) { dst = dir + L"\\" + name.substr(0, name.rfind(L'.')) + L"-cloud.ski"; }
             if (!MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) { epr(L"ERROR: cannot place %ls\n", dst.c_str()); DeleteFileW(tmp.c_str()); rc = 9; break; }

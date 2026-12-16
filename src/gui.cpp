@@ -85,6 +85,8 @@ enum Str {
     S_UPD_ERR, S_UPD_REFUSED, S_UPD_NOTES, S_UPD_CONFIRM, S_UPD_PRESS,
     // sec fix 5 (H2): sealed snapshots
     S_SEAL_OLD, S_SEAL_OTHER, S_SEAL_BAD, S_SEAL_ASK, S_SEAL_WHY_OLD, S_SEAL_WHY_OTHER, S_SEAL_BAD_MSG, S_SEAL_NEED, S_SEAL_FAIL,
+    // sec fix 8 (H7 + M4): unsafe names in a snapshot / links in the target folder
+    S_UNSAFE_ITEM, S_UNSAFE_MSG,
     S_COUNT
 };
 struct StrRow { Str id; const wchar_t* en; const wchar_t* ar; };
@@ -475,6 +477,9 @@ static const StrRow STRINGS[] = {
     {S_SEAL_NEED, L"This snapshot is not sealed by this PC. Select it in the list and press Verify: SnapKit will ask you whether to trust it.",
                   L"هذه اللقطة غير مختومة من هذا الجهاز. اخترها في القائمة واضغط تحقق: سيسألك SnapKit هل تثق بها."},
     {S_SEAL_FAIL, L"The snapshot could not be sealed (code %d). Details are in the log below.", L"تعذّر ختم اللقطة (الرمز %d). التفاصيل في السجل أدناه."},
+    {S_UNSAFE_ITEM, L"Unsafe name - skipped", L"اسم غير آمن - تم تخطيه"},
+    {S_UNSAFE_MSG, L"Some items were NOT restored for your safety: their names are not valid Windows names, or a shortcut-folder (junction / link) was in the way. Nothing was written outside the folder you chose.\n\nThe snapshot may be damaged or crafted. The other files were restored normally.\n\nSnapKit - Developed by Anis Ansari",
+                   L"لم تتم استعادة بعض العناصر حفاظاً على أمانك: أسماؤها غير صالحة في Windows، أو كان في الطريق مجلد اختصار (رابط). لم يُكتب أي شيء خارج المجلد الذي اخترته.\n\nقد تكون اللقطة تالفة أو معدّلة عمداً. تمت استعادة باقي الملفات بشكل طبيعي.\n\nSnapKit - تطوير أنيس أنصاري - Developed by Anis Ansari"},
 };
 static int g_lang = 0;                       // 0 English, 1 Arabic
 static const wchar_t* T(Str id) {
@@ -1882,7 +1887,7 @@ static void actBrowse() {
     EnvList env;
     if (g_rows[r].enc && !passwordEnv(g_main, env)) return;
     if (!ensureTrusted(r, env) || r >= (int)g_rows.size()) return;            // sec fix 5
-    struct Item { bool dir; std::wstring name; unsigned long long size; };
+    struct Item { bool dir; std::wstring name; unsigned long long size; bool unsafe; };
     std::vector<Item> items;
     DlgState st; int W = 640, H = 480;
     HWND d = newDialog(g_main, std::wstring(T(S_BROWSE)) + L" - " + T(S_SNAPSHOT) + L" " + num, W, H, &st);
@@ -1902,11 +1907,11 @@ static void actBrowse() {
         SetCursor(old);
         items.clear(); ListView_DeleteAllItems(st.list);
         if (rc) { msg(d, F(S_FAILED, rc) + L"\n" + o, MB_ICONERROR); return; }
-        for (auto& l : splitLines(o)) { auto f = splitTab(l); if (f.size() >= 3) items.push_back({f[0] == L"D", f[2], _wcstoui64(f[1].c_str(), nullptr, 10)}); }
+        for (auto& l : splitLines(o)) { auto f = splitTab(l); if (f.size() >= 3) items.push_back({f[0] == L"D", f[2], _wcstoui64(f[1].c_str(), nullptr, 10), f.size() >= 4 && f[3] == L"unsafe"}); }
         for (size_t i = 0; i < items.size(); ++i) {
             LVITEMW it{}; it.mask = LVIF_TEXT; it.iItem = (int)i; it.pszText = (LPWSTR)items[i].name.c_str();
             int idx = (int)SendMessageW(st.list, LVM_INSERTITEMW, 0, (LPARAM)&it);
-            std::wstring t = items[i].dir ? T(S_FOLDER) : T(S_FILE), s = items[i].dir ? L"" : sizeText(items[i].size);
+            std::wstring t = items[i].unsafe ? T(S_UNSAFE_ITEM) : items[i].dir ? T(S_FOLDER) : T(S_FILE), s = items[i].dir ? L"" : sizeText(items[i].size);
             LVITEMW s1{}; s1.iSubItem = 1; s1.pszText = (LPWSTR)t.c_str(); SendMessageW(st.list, LVM_SETITEMTEXTW, idx, (LPARAM)&s1);
             LVITEMW s2{}; s2.iSubItem = 2; s2.pszText = (LPWSTR)s.c_str(); SendMessageW(st.list, LVM_SETITEMTEXTW, idx, (LPARAM)&s2);
         }
@@ -1915,6 +1920,7 @@ static void actBrowse() {
     st.onCommand = [&](HWND h, int id) {
         int sel = ListView_GetNextItem(st.list, -1, LVNI_SELECTED);
         if (id == 300) { size_t p = path.find_last_of(L'\\'); path = p == std::wstring::npos ? L"" : path.substr(0, p); load(); return false; }
+        if ((id == 301 || id == 299 || id == 302) && sel >= 0 && items[sel].unsafe) { msg(h, T(S_UNSAFE_MSG), MB_ICONWARNING); return false; }   // sec fix 8
         if (id == 301 || id == 299) { if (sel >= 0 && items[sel].dir) { path = path.empty() ? items[sel].name : path + L"\\" + items[sel].name; load(); } return false; }
         if (id == 302) {
             std::wstring item = sel >= 0 ? (path.empty() ? items[sel].name : path + L"\\" + items[sel].name) : (path.empty() ? L"\\" : path);
@@ -1927,7 +1933,8 @@ static void actBrowse() {
             int rc = runEngine(L"extract " + num + L" " + quoteArg(item) + L" " + quoteArg(dest), o, env);
             SetCursor(old);
             appendLog(o);
-            msg(h, (rc ? F(S_FAILED, rc) : std::wstring(T(S_EXTRACTED))) + L"\n\n" + o, rc ? MB_ICONWARNING : MB_ICONINFORMATION);
+            if (rc == 59) msg(h, std::wstring(T(S_UNSAFE_MSG)) + L"\n\n" + o, MB_ICONWARNING);   // sec fix 8
+            else msg(h, (rc ? F(S_FAILED, rc) : std::wstring(T(S_EXTRACTED))) + L"\n\n" + o, rc ? MB_ICONWARNING : MB_ICONINFORMATION);
             return false;
         }
         return true;
@@ -2117,6 +2124,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if ((int)w == 0 && g_jobArgs.compare(0, 14, L"cloud download") == 0 && !g_selftest) msg(h, T(S_CL_DL_DONE), MB_ICONINFORMATION);
         if ((int)w == 46 && !g_selftest) msg(h, T(S_SEAL_NEED), MB_ICONWARNING);                         // sec fix 5
         if ((int)w == 47 && !g_selftest) msg(h, F(S_SEAL_BAD_MSG, L""), MB_ICONERROR);
+        if ((int)w == 59 && !g_selftest) msg(h, T(S_UNSAFE_MSG), MB_ICONWARNING);                        // sec fix 8
         if (!g_selftest && !licCodeText((int)w).empty() && msg(h, licCodeText((int)w) + L"\n\n" + T(S_LIC_OPEN), MB_YESNO | MB_ICONWARNING) == IDYES) actLicense();
         return 0;
     case WM_APP_START: refresh(); return 0;

@@ -64,6 +64,9 @@ jobs:
         if: steps.select.outputs.full == '1' || contains(format(',{0},', steps.select.outputs.only), ',sec4_keys,')
         timeout-minutes: 20
         run: bash tests/build/release-key-check.sh
+      - name: NTFS reader unit test (Linux, AddressSanitizer + UBSan, crafted + fuzzed images - sec fix 8)
+        timeout-minutes: 10
+        run: bash tests/unit/ntfs_test.sh
       - name: PDF writer unit test (Linux, poppler pdftotext)
         timeout-minutes: 10
         run: sudo apt-get install -y poppler-utils fonts-dejavu-core && sh tests/unit/pdf_test.sh

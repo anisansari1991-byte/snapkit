@@ -15,6 +15,11 @@
 #                                                  changed-test rule below adds sec5_hdrauth -> build + smoke + sec6 + sec5
 #                                                  sec fix 7 (H5 certificate trust) -> tsec7_cert + t07_online (update
 #                                                  signature checks still work; /update now also runs cert-clean)
+#                                                  sec fix 8 (H7 + M4 NTFS reader bounds + safe names / no writes through
+#                                                  links) -> tsec8_ntfs (normal extract / restore-deleted / data shift checks
+#                                                  are inside it; the core extract tests need the core sections, not run).
+#                                                  The Linux NTFS reader unit test (tests/unit/ntfs_test.sh, ASan + UBSan,
+#                                                  crafted + fuzzed images) runs in the build job on every push.
 #   "vss fix" (VSS snapshot-set fixes)          -> tests/tvss_*.ps1 + t06_clone (+ build + smoke)
 #   changed tests/t05b_X.ps1 / t05c_X / t06_X / tsecN_X -> that test
 #   nothing matched                             -> build + Windows smoke check only

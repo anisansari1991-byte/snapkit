@@ -177,6 +177,11 @@ Built one feature at a time; each one has its own CI tests (`tests/t05b_<feature
 - **Single file / folder restore**: `snapkit files <#> [path]`, `snapkit extract <#> <path> <dest>`. Own read-only NTFS
   reader (MFT scan, resident and non-resident data, fragmented and sparse files). NTFS-compressed, EFS, reparse points
   (links, WOF/dedup files) are reported as unsupported and skipped.
+  Safety (sec fix 8): a file name from a snapshot that is not a valid Windows name (`..`, `C:\x`, `name:stream`, `CON`,
+  control characters, trailing dot / space ...) is never written - it is shown as "unsafe name" and refused. Restore,
+  restore deleted files, data shift and cloud download never write through a junction / symbolic link / hard link and
+  re-check every new file's real location, so nothing lands outside the folder you chose. Exit code **59** = some items
+  were refused for this reason (the rest was restored); a damaged or crafted file system inside a snapshot = exit 49.
 - **Label and lock**: `snapkit label <#> "text"`, `snapkit lock|unlock <#>`. Locked snapshots are never removed by
   rotation or `delete` (and are read-only on disk).
 - `create --novss`: snapshot a data drive by locking it instead of VSS (WinPE, 32-bit engine on 64-bit Windows).
