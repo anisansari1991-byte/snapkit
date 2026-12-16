@@ -54,9 +54,17 @@ bool ecdsaVerify(const uint8_t pub[64], const uint8_t hash[32], const uint8_t si
 bool ecdsaSign(const uint8_t priv[96], const uint8_t hash[32], uint8_t sig[64]);
 bool ecdsaGenerate(uint8_t priv[96]);
 
-// DPAPI, local-machine scope (any admin process on this Windows can unprotect; not usable from WinPE)
+// DPAPI, local-machine scope + a per-PC entropy key kept in an admin-only folder (sec fix 1). Not usable from WinPE.
+// dpapiProtect writes "SKP2"|blob when the entropy provider gives a key, else the old raw form.
+// dpapiUnprotect reads both (raw = written by SnapKit 0.3 - 0.7). *Raw = machine scope, no entropy (machine.key itself).
+typedef bool (*DpapiEntropyFn)(std::vector<uint8_t>& key32, bool create);
+void dpapiSetEntropy(DpapiEntropyFn f);
 bool dpapiProtect(const std::vector<uint8_t>& in, std::vector<uint8_t>& out);
 bool dpapiUnprotect(const std::vector<uint8_t>& in, std::vector<uint8_t>& out);
+bool dpapiProtectRaw(const std::vector<uint8_t>& in, std::vector<uint8_t>& out);
+bool dpapiUnprotectRaw(const std::vector<uint8_t>& in, std::vector<uint8_t>& out);
+bool dpapiIsNew(const std::vector<uint8_t>& blob);
+bool dpapiIsRaw(const std::vector<uint8_t>& blob);
 #endif
 
 } // namespace skc

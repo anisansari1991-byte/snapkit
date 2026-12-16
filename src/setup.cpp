@@ -326,6 +326,8 @@ static int doUpdate(wstring dir) {
         }
         run(L"\"" + dir + (g_os64 ? L"\\snapkit64.exe" : L"\\snapkit32.exe") + L"\" online task on", nullptr, false);   // daily light check (licence + updates)
     }
+    // sec fix 1: an update from 0.7 or older locks %ProgramData%\SnapKit + every store and re-wraps old secrets now
+    run(L"\"" + dir + (g_os64 ? L"\\snapkit64.exe" : L"\\snapkit32.exe") + L"\" secure", nullptr, false);
     wprintf(L"SnapKit is updated to %ls (%zu files). Snapshots, settings and the licence were not touched.\n"
             L"SnapKit - Developed by Anis Ansari - anis.ansari1991@gmail.com\n", SETUP_VER, done.size());
     return 0;

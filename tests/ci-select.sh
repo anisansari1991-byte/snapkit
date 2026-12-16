@@ -4,7 +4,8 @@
 #   [full] in any pushed commit message         -> whole suite
 #   [test:a,b] tag                              -> those tests (t05b_a / t05c_a / t06_a ... names)
 #   "0.5b|0.5c|0.6 feature N[ fix|test fix]: "  -> that feature's test file
-#   changed tests/t05b_X.ps1 / t05c_X / t06_X   -> that test
+#   "sec fix N: " (security fixes)              -> tests/tsecN_*.ps1
+#   changed tests/t05b_X.ps1 / t05c_X / t06_X / tsecN_X -> that test
 #   nothing matched                             -> build + Windows smoke check only
 # workflow_dispatch: input full=true -> whole suite; input only=a,b -> those tests.
 # MSGS is the HEAD commit message only (github.event.head_commit.message).
@@ -15,6 +16,7 @@ T05B_NUM=(x zstd exclude incremental gfs verify background storemap move nas hea
 read -ra T05C <<< "$(list T05C)"
 read -ra T06 <<< "$(list T06)"
 read -ra T07 <<< "$(list T07)"
+read -ra TSEC <<< "$(list TSEC)"   # security fixes: sec1_acl, ... ("sec fix N: " in the head commit -> every secN_* test)
 full=0; names=""
 add() { for n in "$@"; do [ -n "$n" ] && case " $names " in *" $n "*) ;; *) names="$names $n";; esac; done; }
 if [ "$EVENT" = "workflow_dispatch" ]; then
@@ -32,9 +34,13 @@ else
       0.7)  add "${T07[$((n-1))]}";;
     esac
   done < <(echo "$MSGS" | grep -oiE '(^|[^0-9.])(0\.5b|0\.5c|0\.6|0\.7) feature [0-9]+' | sed -E 's/^[^0-9]*//; s/ feature / /I')
+  for n in $(echo "$MSGS" | grep -oiE '(^|[^a-z])sec fix [0-9]+' | grep -oE '[0-9]+$'); do
+    for t in "${TSEC[@]}"; do case "$t" in sec${n}_*) add "$t";; esac; done
+  done
   # test files changed by the head commit only (not the whole push range)
   if git cat-file -e "$AFTER~1^{commit}" 2>/dev/null; then
     add $(git diff --name-only "$AFTER~1" "$AFTER" | sed -nE 's#^tests/t0(5b|5c|6|7)_([A-Za-z0-9-]+)\.ps1$#\2#p')
+    add $(git diff --name-only "$AFTER~1" "$AFTER" | sed -nE 's#^tests/t(sec[0-9]+_[A-Za-z0-9-]+)\.ps1$#\1#p')
   fi
 fi
 names=$(echo $names | tr ' ' ',')

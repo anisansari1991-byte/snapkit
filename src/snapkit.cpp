@@ -370,6 +370,9 @@ static bool fileExists(const std::wstring& p) { return GetFileAttributesW(p.c_st
 static std::wstring pdDir();
 static bool readBytes(const std::wstring& path, std::vector<uint8_t>& out, size_t maxLen = 1 << 20);
 static bool writeBytes(const std::wstring& path, const void* p, size_t n);
+static void secStoreMkdir(const std::wstring& dir);                         // sec fix 1 (SEC_acl.cpp)
+static int secStoreAcl(const std::wstring& dir, bool full, bool quiet);
+static bool secMkdir(const std::wstring& dir);
 
 // ---------------------------------------------------------------- 0.5b: small config files in %ProgramData%\SnapKit (UTF-8)
 static std::wstring trim(std::wstring s) {
@@ -566,7 +569,8 @@ static std::wstring resolveStoreDir(const std::wstring& opt, const std::wstring&
         root = opt;
         if (root.size() <= 3 && root.size() >= 2 && root[1] == L':') root = normLetter(root) + L"\\" + STORE_DIR;   // "E:" -> E:\snapkit
     }
-    CreateDirectoryW(root.c_str(), nullptr);
+    secStoreMkdir(root);
+    secStoreAcl(root, false, true);             // sec fix 1 (C2): every store SYSTEM + Administrators only, shield or not
     return root;
 }
 // stores used for reading (list / verify / restore / delete): all of them when auto
@@ -767,7 +771,7 @@ struct SkAuth {
 #pragma pack(pop)
 static_assert(sizeof(SkAuth) == 512, "auth size");
 
-static std::wstring pdDir() {
+static std::wstring pdDirRaw() {
     wchar_t pd[MAX_PATH] = {0};
     if (!GetEnvironmentVariableW(L"ProgramData", pd, MAX_PATH)) return L"";
     return std::wstring(pd) + L"\\SnapKit";
@@ -780,15 +784,6 @@ static bool readBytes(const std::wstring& path, std::vector<uint8_t>& out, size_
     out.resize((size_t)sz.QuadPart);
     bool ok = out.empty() || readAll(h, out.data(), (DWORD)out.size());
     CloseHandle(h);
-    return ok;
-}
-static bool writeBytes(const std::wstring& path, const void* p, size_t n) {
-    std::wstring tmp = path + L".tmp";
-    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    bool ok = writeAll(h, p, (DWORD)n); FlushFileBuffers(h); CloseHandle(h);
-    if (ok) ok = MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
-    if (!ok) DeleteFileW(tmp.c_str());
     return ok;
 }
 static bool loadAuthFrom(const std::wstring& path, SkAuth& a) {
@@ -985,6 +980,461 @@ static bool unlockImage(const SkHeader& H, uint8_t dk[32], std::wstring& why) {
     SecureZeroMemory(mk, 32);
     if (!ok) why = L"the key block of this snapshot is damaged";
     return ok;
+}
+
+// ---------------------------------------------------------------- sec fix 1 (audit 2026-12-15 C1 + C2): protected folders + secrets bound to this PC
+// %ProgramData%\SnapKit, %ProgramData%\SnapKitLicense and every snapshot store (hidden SNAPSTORE, second disk, USB, NAS
+// folder) are owned by Administrators and carry a PROTECTED DACL: SYSTEM + Administrators full control, nobody else
+// (no Users / Authenticated Users / Everyone). Nothing else needs them: the window app is requireAdministrator, every
+// scheduled task runs as SYSTEM, and the boot restore screen / Rescue USB / hwfix run as SYSTEM in WinPE.
+// - every engine start: quick check of the ProgramData folders (owner + DACL); wrong -> repaired (whole tree)
+// - first start after an upgrade (no security.v1 marker) and "snapkit secure" (install + update): ProgramData + every
+//   store + SNAPSTORE boot files, then old secrets re-wrapped
+// - a folder pre-created by a normal user (squat): ownership taken, everything locked, every item that a non-admin
+//   account owns is moved to a quarantine-<time> folder (SnapKit never reads it), links inside are removed (never followed)
+// - config writes: random temp name created with CREATE_NEW next to the file, then renamed over it (no predictable .tmp)
+// - secrets: "SKP2" DPAPI blobs with a per-PC entropy key (machine.key, admin-only folder); old blobs still open
+#include <lm.h>
+static std::wstring pdDirRaw();
+static const wchar_t* SEC_ACE_SYBA = L"(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+static std::wstring g_secLog;                       // what the start check did (shown by "snapkit secure")
+static bool secInPE() {
+    HKEY k; if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\MiniNT", 0, KEY_READ, &k) == ERROR_SUCCESS) { RegCloseKey(k); return true; }
+    return false;
+}
+static bool secSidIs(PSID s, WELL_KNOWN_SID_TYPE t) {
+    BYTE b[SECURITY_MAX_SID_SIZE]; DWORD n = sizeof(b);
+    return s && IsValidSid(s) && CreateWellKnownSid(t, nullptr, b, &n) && EqualSid(s, (PSID)b);
+}
+static bool secIsAdmin() {                         // elevated administrator or SYSTEM
+    static int c = -1; if (c >= 0) return c == 1;
+    BYTE b[SECURITY_MAX_SID_SIZE]; DWORD n = sizeof(b); BOOL m = FALSE;
+    c = (CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, b, &n) && CheckTokenMembership(nullptr, (PSID)b, &m) && m) ? 1 : 0;
+    if (!c) { n = sizeof(b); m = FALSE; c = (CreateWellKnownSid(WinLocalSystemSid, nullptr, b, &n) && CheckTokenMembership(nullptr, (PSID)b, &m) && m) ? 1 : 0; }
+    return c == 1;
+}
+// SeTakeOwnership + SeRestore (+ SeBackup) only while a folder is being repaired; afterwards each one is put back
+// exactly as it was (other parts of SnapKit switch SeBackup / SeRestore on for their own work)
+static void secPrivs(bool on) {
+    static int depth = 0; static TOKEN_PRIVILEGES saved[3]; static bool have[3];
+    if (on && depth++ > 0) return;
+    if (!on && (depth == 0 || --depth > 0)) return;
+    HANDLE t; if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &t)) return;
+    const wchar_t* names[3] = {SE_TAKE_OWNERSHIP_NAME, SE_RESTORE_NAME, SE_BACKUP_NAME};
+    for (int i = 0; i < 3; ++i) {
+        if (on) {
+            TOKEN_PRIVILEGES tp{}; tp.PrivilegeCount = 1; have[i] = false;
+            if (!LookupPrivilegeValueW(nullptr, names[i], &tp.Privileges[0].Luid)) continue;
+            tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED; DWORD len = sizeof(saved[i]);
+            have[i] = AdjustTokenPrivileges(t, FALSE, &tp, sizeof(saved[i]), &saved[i], &len) && GetLastError() == ERROR_SUCCESS;
+        } else if (have[i] && saved[i].PrivilegeCount) AdjustTokenPrivileges(t, FALSE, &saved[i], 0, nullptr, nullptr);
+    }
+    CloseHandle(t);
+}
+// owner that may own SnapKit files: SYSTEM, Administrators, TrustedInstaller, or an account in the local Administrators group
+static bool secTrustedOwner(PSID o) {
+    if (!o || !IsValidSid(o)) return false;
+    if (secSidIs(o, WinLocalSystemSid) || secSidIs(o, WinBuiltinAdministratorsSid)) return true;
+    PSID ti = nullptr;
+    if (ConvertStringSidToSidW(L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", &ti)) { bool e = EqualSid(o, ti) != 0; LocalFree(ti); if (e) return true; }
+    static std::vector<std::vector<BYTE>> admins; static bool loaded = false;
+    if (!loaded) {
+        loaded = true;
+        BYTE ba[SECURITY_MAX_SID_SIZE]; DWORD n = sizeof(ba); wchar_t name[256], dom[256]; DWORD nn = 256, dn = 256; SID_NAME_USE use;
+        if (CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, ba, &n) && LookupAccountSidW(nullptr, ba, name, &nn, dom, &dn, &use)) {
+            LOCALGROUP_MEMBERS_INFO_0* buf = nullptr; DWORD rd = 0, tot = 0;
+            if (NetLocalGroupGetMembers(nullptr, name, 0, (LPBYTE*)&buf, MAX_PREFERRED_LENGTH, &rd, &tot, nullptr) == NERR_Success && buf) {
+                for (DWORD i = 0; i < rd; ++i) if (buf[i].lgrmi0_sid && IsValidSid(buf[i].lgrmi0_sid)) {
+                    DWORD l = GetLengthSid(buf[i].lgrmi0_sid); admins.emplace_back((BYTE*)buf[i].lgrmi0_sid, (BYTE*)buf[i].lgrmi0_sid + l);
+                }
+                NetApiBufferFree(buf);
+            }
+        }
+    }
+    for (auto& a : admins) if (EqualSid(o, (PSID)a.data())) return true;
+    // an account that is an administrator through a group (for example a domain admin): ask Windows, nested groups included
+    static std::map<std::wstring, bool> cache;
+    LPWSTR ss = nullptr; if (!ConvertSidToStringSidW(o, &ss)) return false;
+    std::wstring key = ss; LocalFree(ss);
+    auto it = cache.find(key); if (it != cache.end()) return it->second;
+    bool adm = false;
+    wchar_t name[256], dom[256], ba[256], bd[256]; DWORD nn = 256, dn = 256, bn = 256, bdn = 256; SID_NAME_USE use, u2;
+    BYTE bsid[SECURITY_MAX_SID_SIZE]; DWORD bs = sizeof(bsid);
+    if (LookupAccountSidW(nullptr, o, name, &nn, dom, &dn, &use) && use == SidTypeUser &&
+        CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, bsid, &bs) && LookupAccountSidW(nullptr, bsid, ba, &bn, bd, &bdn, &u2)) {
+        std::wstring acct = std::wstring(dom) + L"\\" + name;
+        LOCALGROUP_USERS_INFO_0* g = nullptr; DWORD rd = 0, tot = 0;
+        if (NetUserGetLocalGroups(nullptr, acct.c_str(), 0, LG_INCLUDE_INDIRECT, (LPBYTE*)&g, MAX_PREFERRED_LENGTH, &rd, &tot) == NERR_Success && g) {
+            for (DWORD i = 0; i < rd; ++i) if (g[i].lgrui0_name && _wcsicmp(g[i].lgrui0_name, ba) == 0) adm = true;
+            NetApiBufferFree(g);
+        }
+    }
+    cache[key] = adm;
+    return adm;
+}
+static std::wstring secSidStr(PSID s) { LPWSTR p = nullptr; std::wstring r; if (s && ConvertSidToStringSidW(s, &p)) { r = p; LocalFree(p); } return r; }
+// security descriptor of an open handle (owner + DACL)
+static bool secGetSd(HANDLE h, std::vector<BYTE>& sd) {
+    DWORD need = 0; sd.assign(512, 0);
+    if (GetKernelObjectSecurity(h, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, sd.data(), (DWORD)sd.size(), &need)) return true;
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || !need) return false;
+    sd.assign(need, 0);
+    return GetKernelObjectSecurity(h, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, sd.data(), (DWORD)sd.size(), &need) != 0;
+}
+static PSID secOwnerOf(std::vector<BYTE>& sd) { PSID o = nullptr; BOOL d = FALSE; return GetSecurityDescriptorOwner(sd.data(), &o, &d) ? o : nullptr; }
+// protected, and every allow entry is SYSTEM / Administrators (or the NAS account that owns a network store)
+static bool secDaclOk(std::vector<BYTE>& sd, PSID extra) {
+    SECURITY_DESCRIPTOR_CONTROL c = 0; DWORD rev = 0;
+    if (!GetSecurityDescriptorControl(sd.data(), &c, &rev) || !(c & SE_DACL_PROTECTED)) return false;
+    BOOL present = FALSE, def = FALSE; PACL d = nullptr;
+    if (!GetSecurityDescriptorDacl(sd.data(), &present, &d, &def) || !present || !d) return false;
+    for (DWORD i = 0; i < d->AceCount; ++i) {
+        ACE_HEADER* h = nullptr; if (!GetAce(d, i, (LPVOID*)&h)) return false;
+        if (h->AceType == ACCESS_DENIED_ACE_TYPE) continue;
+        if (h->AceType != ACCESS_ALLOWED_ACE_TYPE) return false;
+        PSID s = (PSID)&((ACCESS_ALLOWED_ACE*)h)->SidStart;
+        if (!(secSidIs(s, WinLocalSystemSid) || secSidIs(s, WinBuiltinAdministratorsSid) || (extra && EqualSid(s, extra)))) return false;
+    }
+    return true;
+}
+static HANDLE secOpen(const std::wstring& p, DWORD access) {   // never follows a link
+    return CreateFileW(p.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                       FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+}
+// low-level set (no automatic propagation through the tree, so a planted junction is never followed)
+static bool secSet(HANDLE h, const std::wstring& sddl, bool setOwner, bool prot) {
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) return false;
+    SECURITY_INFORMATION si = DACL_SECURITY_INFORMATION | (setOwner ? OWNER_SECURITY_INFORMATION : 0);
+    BOOL ok = SetKernelObjectSecurity(h, si | (prot ? PROTECTED_DACL_SECURITY_INFORMATION : UNPROTECTED_DACL_SECURITY_INFORMATION), sd);
+    if (!ok && GetLastError() == ERROR_INVALID_PARAMETER) ok = SetKernelObjectSecurity(h, si, sd);
+    LocalFree(sd);
+    return ok != 0;
+}
+struct SecStats { int items = 0, links = 0, untrusted = 0, quarantined = 0, failed = 0; };
+static std::wstring secStamp() { SYSTEMTIME t; GetLocalTime(&t); wchar_t b[32]; swprintf(b, 32, L"%04u%02u%02u-%02u%02u%02u", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond); return b; }
+// lock every item under dir: owner Administrators (local disks), entries inherited from the locked parent only.
+// Links (junction / symlink) planted inside are deleted, never followed. Items a non-admin owns go to quarantine (if given).
+static void secLockTree(const std::wstring& dir, int depth, bool setOwner, const std::wstring& extraAce, const std::wstring& quarantine, SecStats& st) {
+    if (depth > 16) return;
+    WIN32_FIND_DATAW fd; HANDLE f = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (f == INVALID_HANDLE_VALUE) return;
+    std::vector<WIN32_FIND_DATAW> items;
+    do { if (wcscmp(fd.cFileName, L".") && wcscmp(fd.cFileName, L"..")) items.push_back(fd); } while (FindNextFileW(f, &fd));
+    FindClose(f);
+    for (auto& it : items) {
+        std::wstring p = dir + L"\\" + it.cFileName;
+        HANDLE h = secOpen(p, READ_CONTROL | WRITE_DAC | WRITE_OWNER | DELETE);
+        if (h == INVALID_HANDLE_VALUE) { ++st.failed; continue; }
+        ++st.items;
+        BY_HANDLE_FILE_INFORMATION bi{}; GetFileInformationByHandle(h, &bi);
+        bool isDir = (bi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        if ((bi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && (it.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT || it.dwReserved0 == IO_REPARSE_TAG_SYMLINK)) {
+            FILE_DISPOSITION_INFO di{TRUE};                     // delete the link itself (the target is not touched)
+            if (!SetFileInformationByHandle(h, FileDispositionInfo, &di, sizeof(di))) ++st.failed;
+            CloseHandle(h); ++st.links; continue;
+        }
+        std::vector<BYTE> sd; bool trusted = secGetSd(h, sd) && secTrustedOwner(secOwnerOf(sd));
+        std::wstring sddl = std::wstring(setOwner ? L"O:BA" : L"") + (isDir ? L"D:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)" : L"D:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)");
+        if (!extraAce.empty()) sddl += isDir ? L"(A;OICIID;FA;;;" + extraAce + L")" : L"(A;ID;FA;;;" + extraAce + L")";
+        if (!secSet(h, sddl, setOwner, false)) ++st.failed;
+        CloseHandle(h);
+        bool isLinkDir = (bi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;   // other reparse kinds (dedup, cloud files): ACL only
+        if (isDir && !isLinkDir) secLockTree(p, depth + 1, setOwner, extraAce, quarantine, st);
+        if (!trusted) {
+            ++st.untrusted;
+            bool isQ = depth == 0 && _wcsnicmp(it.cFileName, L"quarantine-", 11) == 0;
+            if (!quarantine.empty() && !isQ) {
+                CreateDirectoryW(quarantine.c_str(), nullptr);        // inside the locked folder: inherits SYSTEM + Administrators only
+                std::wstring to = quarantine + L"\\" + it.cFileName;
+                for (int i = 2; fileExists(to) && i < 1000; ++i) to = quarantine + L"\\" + std::to_wstring(i) + L"-" + it.cFileName;
+                if (MoveFileExW(p.c_str(), to.c_str(), 0)) ++st.quarantined; else ++st.failed;
+            }
+        }
+    }
+}
+// the folder itself: owner Administrators + protected DACL. Refuses a folder that is a link.
+static bool secLockRoot(const std::wstring& dir, bool setOwner, const std::wstring& extraAce) {
+    HANDLE h = secOpen(dir, READ_CONTROL | WRITE_DAC | WRITE_OWNER);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION bi{}; GetFileInformationByHandle(h, &bi);
+    if (!(bi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (bi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) { CloseHandle(h); SetLastError(ERROR_REPARSE_TAG_MISMATCH); return false; }
+    std::wstring sddl = std::wstring(setOwner ? L"O:BA" : L"") + L"D:P" + SEC_ACE_SYBA + (extraAce.empty() ? L"" : L"(A;OICI;FA;;;" + extraAce + L")");
+    bool ok = secSet(h, sddl, setOwner, true);
+    CloseHandle(h);
+    return ok;
+}
+// second way for the folder itself (used only if the low-level set above did not leave it protected; by then the
+// links inside were already removed, so the propagation this API does cannot be led out of the folder)
+static bool secLockRootHigh(const std::wstring& dir) {
+    HANDLE h = secOpen(dir, READ_CONTROL | WRITE_DAC | WRITE_OWNER);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    PSECURITY_DESCRIPTOR sd = nullptr; bool ok = false;
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW((std::wstring(L"O:BAD:P") + SEC_ACE_SYBA).c_str(), SDDL_REVISION_1, &sd, nullptr)) {
+        PSID o = nullptr; BOOL d = FALSE; PACL dacl = nullptr; BOOL pr_ = FALSE;
+        GetSecurityDescriptorOwner(sd, &o, &d); GetSecurityDescriptorDacl(sd, &pr_, &dacl, &d);
+        ok = SetSecurityInfo(h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, o, nullptr, dacl, nullptr) == ERROR_SUCCESS;
+        LocalFree(sd);
+    }
+    CloseHandle(h);
+    return ok;
+}
+// 0 = already protected, 1 = repaired now, -1 = cannot open, -2 = is a link, -3 = owner or DACL still wrong after repair
+static int secCheckDir(const std::wstring& dir, bool* ownerOk = nullptr) {
+    HANDLE h = secOpen(dir, READ_CONTROL);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    BY_HANDLE_FILE_INFORMATION bi{}; GetFileInformationByHandle(h, &bi);
+    std::vector<BYTE> sd; bool got = secGetSd(h, sd); CloseHandle(h);
+    if (bi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) return -2;
+    bool oo = got && secTrustedOwner(secOwnerOf(sd));
+    if (ownerOk) *ownerOk = oo;
+    return got && oo && secDaclOk(sd, nullptr) ? 0 : -3;
+}
+static void secLogLine(const std::wstring& l) {
+    g_secLog += l + L"\n";
+    std::wstring pd = pdDirRaw(); if (pd.empty()) return;
+    HANDLE h = CreateFileW((pd + L"\\security.log").c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    std::string s = toUtf8(secStamp() + L" " + l) + "\r\n"; DWORD w; WriteFile(h, s.data(), (DWORD)s.size(), &w, nullptr); CloseHandle(h);
+}
+// create a folder that is protected from the first moment (no window where it inherits ProgramData's "Users: create")
+static bool secMkdir(const std::wstring& dir) {
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, FALSE};
+    std::wstring sddl = std::wstring(L"D:P") + SEC_ACE_SYBA;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sa.lpSecurityDescriptor, nullptr)) return CreateDirectoryW(dir.c_str(), nullptr) != 0;
+    BOOL ok = CreateDirectoryW(dir.c_str(), &sa); DWORD e = GetLastError();
+    LocalFree(sa.lpSecurityDescriptor); SetLastError(e);
+    return ok != 0;
+}
+// ProgramData folder (SnapKit or SnapKitLicense): create protected, or check and repair. full = repair the whole tree anyway.
+static int secEnsureDir(const std::wstring& dir, bool quarantine, bool full) {
+    if (secMkdir(dir)) return 0;
+    if (GetLastError() != ERROR_ALREADY_EXISTS) return -1;
+    bool ownerOk = true; int c = secCheckDir(dir, &ownerOk);
+    if (c == 0 && !full) return 0;
+    if (c == -2) {                                   // the folder itself was replaced by a link (pre-install squat): remove the link, start clean
+        RemoveDirectoryW(dir.c_str());
+        secLogLine(L"WARNING: " + dir + L" was a link made by someone else - removed, folder created again");
+        return secMkdir(dir) ? 1 : -2;
+    }
+    secPrivs(true);
+    bool ok = secLockRoot(dir, true, L"");
+    SecStats st;
+    if (ok) secLockTree(dir, 0, true, L"", quarantine ? dir + L"\\quarantine-" + secStamp() : L"", st);
+    int after = secCheckDir(dir);
+    if (after != 0 && after != -2) { secLockRootHigh(dir); after = secCheckDir(dir); }
+    secPrivs(false);
+    if (c != 0 || st.untrusted || st.links || st.failed)
+        secLogLine(dir + L": " + (c == 0 ? L"re-checked" : ownerOk ? L"open permissions repaired" : L"owned by a non-admin account (squat) - ownership taken") +
+                   L", " + std::to_wstring(st.items) + L" item(s) locked, " + std::to_wstring(st.quarantined) + L" moved to quarantine, " +
+                   std::to_wstring(st.links) + L" link(s) removed" + (st.failed ? L", " + std::to_wstring(st.failed) + L" FAILED" : L""));
+    return after == 0 ? 1 : -3;
+}
+static bool secStartDone = false;
+static void secStartup(bool full);
+static std::wstring pdDir() {
+    std::wstring p = pdDirRaw();
+    if (!secStartDone && !p.empty()) secStartup(false);
+    return p;
+}
+
+// ---- secrets: per-PC entropy key (machine.key) for the "SKP2" DPAPI form (see sk_crypto.cpp)
+static std::wstring secRandHex(int bytes) {
+    std::vector<uint8_t> r(bytes); if (!skc::randomBytes(r.data(), r.size())) { LARGE_INTEGER q; QueryPerformanceCounter(&q); memcpy(r.data(), &q, std::min<size_t>(8, r.size())); }
+    std::wstring s; wchar_t b[3]; for (auto c : r) { swprintf(b, 3, L"%02x", c); s += b; } return s;
+}
+// temp file next to the target: random name, CREATE_NEW (fails if anything already has that name), never a link
+static HANDLE secCreateTemp(const std::wstring& path, std::wstring& tmp) {
+    for (int i = 0; i < 8; ++i) {
+        tmp = path + L"." + secRandHex(8) + L".sktmp";
+        HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (h != INVALID_HANDLE_VALUE || GetLastError() != ERROR_FILE_EXISTS) return h;
+    }
+    return INVALID_HANDLE_VALUE;
+}
+static bool writeBytes(const std::wstring& path, const void* p, size_t n) {
+    std::wstring tmp; HANDLE h = secCreateTemp(path, tmp);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    bool ok = writeAll(h, p, (DWORD)n); FlushFileBuffers(h); CloseHandle(h);
+    if (ok) ok = MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    if (!ok) DeleteFileW(tmp.c_str());
+    return ok;
+}
+static bool secEntropy(std::vector<uint8_t>& out, bool create) {
+    static std::vector<uint8_t> cache;
+    if (cache.size() == 32) { out = cache; return true; }
+    std::wstring pd = pdDirRaw(); if (pd.empty() || secInPE()) return false;
+    std::wstring f = pd + L"\\machine.key";
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        std::vector<uint8_t> blob, plain;
+        if (readBytes(f, blob, 4096)) {
+            if (skc::dpapiUnprotectRaw(blob, plain) && plain.size() == 32) { cache = plain; out = plain; SecureZeroMemory(plain.data(), plain.size()); return true; }
+            return false;                               // there but unreadable: never replace it (that would orphan every secret)
+        }
+        if (!create || fileExists(f)) return false;
+        plain.assign(32, 0);
+        if (!skc::randomBytes(plain.data(), 32) || !skc::dpapiProtectRaw(plain, blob)) return false;
+        SecureZeroMemory(plain.data(), 32);
+        std::wstring tmp; HANDLE h = secCreateTemp(f, tmp);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        bool ok = writeAll(h, blob.data(), (DWORD)blob.size()); FlushFileBuffers(h); CloseHandle(h);
+        if (!ok || !MoveFileExW(tmp.c_str(), f.c_str(), MOVEFILE_WRITE_THROUGH)) DeleteFileW(tmp.c_str());   // no replace: another SnapKit made it first -> read theirs
+    }
+    return false;
+}
+// re-wrap secrets written by SnapKit 0.3 - 0.7 (raw machine DPAPI) in the SKP2 form. Plain text never touches the disk.
+static int secMigrateDir(const std::wstring& dir, int depth) {
+    if (depth > 2) return 0;
+    int n = 0; WIN32_FIND_DATAW fd; HANDLE f = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    std::vector<WIN32_FIND_DATAW> items;
+    do { if (wcscmp(fd.cFileName, L".") && wcscmp(fd.cFileName, L"..")) items.push_back(fd); } while (FindNextFileW(f, &fd));
+    FindClose(f);
+    for (auto& it : items) {
+        std::wstring p = dir + L"\\" + it.cFileName;
+        if (it.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+        if (it.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (_wcsnicmp(it.cFileName, L"quarantine-", 11) && _wcsicmp(it.cFileName, L"update")) n += secMigrateDir(p, depth + 1);
+            continue;
+        }
+        if (depth == 0 && _wcsicmp(it.cFileName, L"machine.key") == 0) continue;
+        if (it.nFileSizeHigh || it.nFileSizeLow < 24 || it.nFileSizeLow > (1u << 20)) continue;
+        HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        std::vector<uint8_t> head(20); DWORD rd = 0; ReadFile(h, head.data(), 20, &rd, nullptr); CloseHandle(h);
+        head.resize(rd); head.push_back(0);                    // dpapiIsRaw wants > 20 bytes
+        if (rd != 20 || !skc::dpapiIsRaw(head)) continue;
+        std::vector<uint8_t> blob, plain, nb;
+        if (!readBytes(p, blob, 1u << 20) || !skc::dpapiUnprotectRaw(blob, plain)) continue;
+        bool ok = skc::dpapiProtect(plain, nb) && skc::dpapiIsNew(nb) && writeBytes(p, nb.data(), nb.size());
+        SecureZeroMemory(plain.data(), plain.size());
+        if (ok) ++n;
+    }
+    return n;
+}
+static std::wstring secLanDir() { wchar_t b[MAX_PATH] = {0}; return GetEnvironmentVariableW(L"SK_LAN_DIR", b, MAX_PATH) ? std::wstring(b) : L""; }
+static int secMigrateSecrets() {
+    std::wstring pd = pdDirRaw(); if (pd.empty() || secInPE() || !secIsAdmin()) return 0;
+    std::vector<uint8_t> e; if (!secEntropy(e, true)) return 0;
+    SecureZeroMemory(e.data(), e.size());
+    int n = secMigrateDir(pd, 0);
+    std::wstring ld = secLanDir(); if (!ld.empty() && _wcsicmp(ld.c_str(), pd.c_str())) n += secMigrateDir(ld, 1);
+    if (n) secLogLine(std::to_wstring(n) + L" secret file(s) from an older SnapKit re-wrapped (DPAPI + per-PC key)");
+    return n;
+}
+
+// ---- snapshot stores (C2): always protected, whatever the ransomware shield setting is
+// 0 = protected, 1 = this file system keeps no permissions (FAT / exFAT), 2 = could not protect it
+static std::wstring g_secWarned;
+static int secStoreAcl(const std::wstring& dir, bool full, bool quiet) {
+    if (!secIsAdmin() || dir.empty()) return 2;
+    bool unc = isUnc(dir);
+    std::wstring root = unc ? shareRoot(dir) + L"\\" : L"";
+    if (!unc) { wchar_t vp[MAX_PATH] = {0}; if (GetVolumePathNameW(dir.c_str(), vp, MAX_PATH)) root = vp; }
+    DWORD fl = 0; wchar_t fsn[64] = {0};
+    if (!root.empty() && GetVolumeInformationW(root.c_str(), nullptr, 0, nullptr, nullptr, &fl, fsn, 64) && !(fl & FS_PERSISTENT_ACLS)) {
+        if (!quiet && g_secWarned.find(L"|" + lower(dir)) == std::wstring::npos) {
+            g_secWarned += L"|" + lower(dir);
+            epr(L"WARNING: %ls is %ls, which cannot keep Windows permissions - any user of this PC can read snapshots there. Turn on encryption for it (snapkit store-encrypt on).\n", dir.c_str(), fsn);
+        }
+        return 1;
+    }
+    HANDLE h = secOpen(dir, READ_CONTROL);
+    if (h == INVALID_HANDLE_VALUE) return 2;
+    BY_HANDLE_FILE_INFORMATION bi{}; GetFileInformationByHandle(h, &bi);
+    std::vector<BYTE> sd; bool got = secGetSd(h, sd); CloseHandle(h);
+    if (bi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) { if (!quiet) epr(L"ERROR: store folder %ls is a link - refused.\n", dir.c_str()); return 2; }
+    PSID owner = got ? secOwnerOf(sd) : nullptr;
+    // NAS: the share account owns the folder and must keep access; SYSTEM / Administrators mean little on a NAS, so that
+    // account gets the third entry and the owner is left alone. Local disks: owner Administrators.
+    std::wstring extra = unc ? secSidStr(owner) : L"";
+    std::vector<BYTE> own(owner ? GetLengthSid(owner) : 0); if (owner) memcpy(own.data(), owner, own.size());
+    bool ok0 = got && (unc || secTrustedOwner(owner)) && secDaclOk(sd, unc && owner ? (PSID)own.data() : nullptr);
+    if (ok0 && !full) return 0;
+    if (unc) {
+        if (extra.empty()) { if (!quiet) epr(L"WARNING: cannot read who owns %ls - permissions left as they are. Limit the NAS share to one account.\n", dir.c_str()); return 2; }
+        HANDLE hw = secOpen(dir, READ_CONTROL | WRITE_DAC);
+        std::vector<BYTE> old; bool haveOld = hw != INVALID_HANDLE_VALUE && secGetSd(hw, old);
+        bool set = haveOld && secSet(hw, std::wstring(L"D:P") + SEC_ACE_SYBA + L"(A;OICI;FA;;;" + extra + L")", false, true);
+        // probe: SnapKit (through the NAS account) must still be able to write; otherwise put the old permissions back
+        bool probe = false;
+        if (set) { std::wstring t; HANDLE ph = secCreateTemp(dir + L"\\probe", t); if (ph != INVALID_HANDLE_VALUE) { CloseHandle(ph); probe = DeleteFileW(t.c_str()) != 0; } }
+        if (set && !probe) { SetKernelObjectSecurity(hw, DACL_SECURITY_INFORMATION, old.data()); set = false; }
+        if (hw != INVALID_HANDLE_VALUE) CloseHandle(hw);
+        if (!set) { if (!quiet) epr(L"WARNING: the NAS does not accept SnapKit's permissions on %ls - limit the share itself to one account (the one SnapKit uses).\n", dir.c_str()); return 2; }
+        SecStats st; secLockTree(dir, 0, false, extra, L"", st);
+        return 0;
+    }
+    secPrivs(true);
+    bool ok = secLockRoot(dir, true, L"");
+    SecStats st; if (ok) secLockTree(dir, 0, true, L"", L"", st);
+    if (ok) { HANDLE hc = secOpen(dir, READ_CONTROL); std::vector<BYTE> sd2; bool g2 = hc != INVALID_HANDLE_VALUE && secGetSd(hc, sd2); if (hc != INVALID_HANDLE_VALUE) CloseHandle(hc);
+              if (!(g2 && secTrustedOwner(secOwnerOf(sd2)) && secDaclOk(sd2, nullptr))) ok = secLockRootHigh(dir); }
+    secPrivs(false);
+    if (!ok) { if (!quiet) epr(L"WARNING: could not protect store %ls (error %lu).\n", dir.c_str(), GetLastError()); return 2; }
+    if (!ok0 || st.untrusted || st.links)
+        secLogLine(L"store " + dir + L": protected (SYSTEM + Administrators only), " + std::to_wstring(st.items) + L" item(s) locked" +
+                   (st.untrusted ? L", " + std::to_wstring(st.untrusted) + L" item(s) made by a non-admin account" : L"") +
+                   (st.links ? L", " + std::to_wstring(st.links) + L" link(s) removed" : L""));
+    return 0;
+}
+// a store folder: created protected on local disks, then checked / repaired
+static void secStoreMkdir(const std::wstring& dir) {
+    if (!isUnc(dir)) { if (!secMkdir(dir) && GetLastError() != ERROR_ALREADY_EXISTS) CreateDirectoryW(dir.c_str(), nullptr); }
+    else CreateDirectoryW(dir.c_str(), nullptr);
+}
+static std::wstring licDirPersistRaw() { std::wstring p = pdDirRaw(); return p.empty() ? L"" : p.substr(0, p.size() - 7) + L"SnapKitLicense"; }
+static std::vector<std::wstring> allStores();
+static std::wstring findStoreRoot();
+static int secAllStores(bool quiet, int* failed) {
+    int n = 0; if (failed) *failed = 0;
+    for (auto& d : allStores()) { int r = secStoreAcl(d, true, quiet); if (r == 0) ++n; else if (r == 2 && failed) ++*failed; }
+    std::wstring sr = findStoreRoot();               // hidden SNAPSTORE partition: the restore system (boot.wim) runs as SYSTEM, so lock it too
+    if (!sr.empty()) for (const wchar_t* sub : {L"sources", L"boot"}) if (fileExists(sr + sub)) secStoreAcl(sr + sub, true, true);
+    return n;
+}
+// every engine start (pdDir() first call). full: whole check (install / update / "snapkit secure")
+static void secStartup(bool full) {
+    secStartDone = true;
+    std::wstring pd = pdDirRaw();
+    if (pd.empty() || secInPE() || !secIsAdmin()) return;
+    bool marker = fileExists(pd + L"\\security.v1");
+    bool first = full || !marker;
+    int r = secEnsureDir(pd, true, first);
+    if (r < 0) {
+        epr(L"ERROR: %ls cannot be protected (only SYSTEM + Administrators may open it). SnapKit stops so no secret is written there.\n", pd.c_str());
+        ExitProcess(5);
+    }
+    std::wstring ld = licDirPersistRaw();
+    if (!ld.empty() && fileExists(ld)) { secEnsureDir(ld, false, first); SetFileAttributesW(ld.c_str(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM); }
+    secMigrateSecrets();
+    if (first) {
+        int failed = 0; secAllStores(!full, &failed);
+        if (!marker) { const char t[] = "SnapKit sec fix 1: folders protected, secrets re-wrapped\r\n"; writeBytes(pd + L"\\security.v1", t, sizeof(t) - 1); }
+    }
+}
+// snapkit secure : protect / repair everything now (setup and updates run it; harmless to run any time)
+static int cmdSecure() {
+    if (!secIsAdmin()) { epr(L"ERROR: run as Administrator.\n"); return 5; }
+    if (secInPE()) { pr(L"WinPE: nothing to do (stores are opened as SYSTEM).\n"); return 0; }
+    std::wstring pd = pdDirRaw();
+    int r = secEnsureDir(pd, true, true);
+    pr(L"%ls: %ls\n", pd.c_str(), r >= 0 ? L"protected (SYSTEM + Administrators only)" : L"COULD NOT BE PROTECTED");
+    std::wstring ld = licDirPersistRaw();
+    if (fileExists(ld)) { int l = secEnsureDir(ld, false, true); SetFileAttributesW(ld.c_str(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM); pr(L"%ls: %ls\n", ld.c_str(), l >= 0 ? L"protected" : L"COULD NOT BE PROTECTED"); if (l < 0) r = l; }
+    int m = secMigrateSecrets(); if (m) pr(L"%d older secret file(s) re-wrapped.\n", m);
+    int failed = 0; int fs1 = 0;
+    for (auto& d : allStores()) {
+        int s = secStoreAcl(d, true, false);
+        pr(L"store %ls: %ls\n", d.c_str(), s == 0 ? L"protected (SYSTEM + Administrators only)" : s == 1 ? L"FAT/exFAT - no permissions possible, use encryption" : L"COULD NOT BE PROTECTED");
+        if (s == 2) ++failed;
+        if (s == 1) ++fs1;
+    }
+    std::wstring sr = findStoreRoot();
+    if (!sr.empty()) for (const wchar_t* sub : {L"sources", L"boot"}) if (fileExists(sr + sub)) secStoreAcl(sr + sub, true, true);
+    const char t[] = "SnapKit sec fix 1: folders protected, secrets re-wrapped\r\n"; writeBytes(pd + L"\\security.v1", t, sizeof(t) - 1);
+    if (!g_secLog.empty()) pr(L"%ls", g_secLog.c_str());
+    return (r < 0 || failed) ? 2 : 0;
 }
 // ---------------------------------------------------------------- 0.5b compression levels (zstd)
 static int levelValue(const std::wstring& name) {
@@ -2505,7 +2955,8 @@ static void copyStoreSideFiles(const std::wstring& dir) {          // what WinPE
     if (fileExists(pdDir() + L"\\exclude.txt")) writeLines(dir + L"\\exclude.txt", readLines(pdDir() + L"\\exclude.txt"));
 }
 static bool writeMarker(const std::wstring& dir) {
-    CreateDirectoryW(dir.c_str(), nullptr);
+    secStoreMkdir(dir);
+    secStoreAcl(dir, true, false);              // sec fix 1 (C2): store-init, nas-add, store-move
     const char txt[] = "SnapKit snapshot store. Do not delete this folder.\r\n";
     return writeBytes(dir + L"\\" + STORE_MARK, txt, sizeof(txt) - 1);
 }
@@ -4422,14 +4873,7 @@ static int shieldRun(int forSeconds) {
     if (mx) { ReleaseMutex(mx); CloseHandle(mx); }
     return 0;
 }
-static bool protectStoreAcl(const std::wstring& dir) {
-    PSECURITY_DESCRIPTOR sd = nullptr;
-    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", SDDL_REVISION_1, &sd, nullptr)) return false;
-    BOOL present = FALSE, def = FALSE; PACL dacl = nullptr; GetSecurityDescriptorDacl(sd, &present, &dacl, &def);
-    DWORD rc = SetNamedSecurityInfoW((LPWSTR)dir.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, dacl, nullptr);
-    LocalFree(sd);
-    return rc == ERROR_SUCCESS;
-}
+static bool protectStoreAcl(const std::wstring& dir) { return secStoreAcl(dir, true, true) == 0; }   // sec fix 1: same lock for every store
 static bool shieldRunning() { HANDLE m = OpenMutexW(SYNCHRONIZE, FALSE, L"Global\\SnapKitShield"); if (m) { CloseHandle(m); return true; } return false; }
 static int cmdShield(const std::vector<std::wstring>& a) {
     std::wstring sub = a.empty() ? L"status" : lower(a[0]);
@@ -8498,7 +8942,7 @@ static LicStatus licEval(bool writeBack = true) {
         if (st.ki.diskChanged && !licInPE()) {                  // disk-only change (clone / new disk): keep working, log once per disk
             std::wstring flag = licDirPersist() + L"\\disk-" + fromUtf8(skc::hexEnc(m.disk, 4)) + licTag() + L".seen";
             if (!fileExists(flag)) {
-                CreateDirectoryW(licDirPersist().c_str(), nullptr); writeBytes(flag, "1", 1);
+                secMkdir(licDirPersist()); writeBytes(flag, "1", 1);
                 appendLog(L"license.log", nowText() + L"  Windows disk changed (motherboard unchanged) - licence still valid, serial " + std::to_wstring(st.ki.key.serial));
                 auditWrite(L"license", L"ok", L"disk changed, same motherboard - licence kept");
             }
@@ -8553,7 +8997,7 @@ static LicStatus licEval(bool writeBack = true) {
         if (licSeal(t, sealed)) {
             CreateDirectoryW(pdDir().c_str(), nullptr);
             std::wstring pdir = licDirPersist();
-            CreateDirectoryW(pdir.c_str(), nullptr); SetFileAttributesW(pdir.c_str(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+            secMkdir(pdir); SetFileAttributesW(pdir.c_str(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
             auto p = licTrialPaths(false);
             for (auto& x : p) licWriteHidden(x, sealed.data(), sealed.size());
             licRegSet(L"T", sealed);
@@ -8607,7 +9051,7 @@ static bool licFree(const std::wstring& cmd, const std::vector<std::wstring>& a)
     std::wstring s0 = a.empty() ? L"" : lower(a[0]);
     static const wchar_t* freeCmds[] = { L"license", L"licenses", L"about", L"--version", L"help", L"selftest", L"list", L"info", L"stores", L"volumes", L"disks",
         L"diskof", L"checkdisk", L"copy-boot", L"store-init", L"store-plan", L"store-map", L"config", L"exclude", L"retention", L"schedule", L"password",
-        L"reset-request", L"reset-apply", L"nas-add", L"nas-list", L"nas-remove", L"audit", L"verify-log", L"space", L"update", L"online" };   // update / online check themselves
+        L"reset-request", L"reset-apply", L"secure", L"nas-add", L"nas-list", L"nas-remove", L"audit", L"verify-log", L"space", L"update", L"online" };   // update / online check themselves
     for (auto* c : freeCmds) if (cmd == c) return true;
     static const wchar_t* offSubs[] = { L"status", L"off", L"remove", L"clear", L"disconnect", L"unpair", L"list" };
     if (cmd == L"agent" || cmd == L"shield" || cmd == L"watch" || cmd == L"rescue" || cmd == L"boot-key" || cmd == L"telegram" || cmd == L"cloud" || cmd == L"console")
@@ -8689,7 +9133,7 @@ static int cmdLicense(const std::vector<std::wstring>& a) {
         // 0.7 F2: ask the activation server first (one key = one PC); no server / no internet -> offline activation as before
         int orc = onlActivate(clean, ki.key.serial, offlineOnly);
         if (orc == 88 || orc == 89) { auditWrite(L"license-activate", L"fail(" + std::to_wstring(orc) + L")", L"refused by the activation server"); return orc; }
-        std::wstring dir = licDirPersist(); CreateDirectoryW(dir.c_str(), nullptr); SetFileAttributesW(dir.c_str(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+        std::wstring dir = licDirPersist(); secMkdir(dir); SetFileAttributesW(dir.c_str(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
         bool ok = writeBytes(dir + L"\\license" + licTag() + L".txt", clean.data(), clean.size());
         ok = licRegSet(L"K", std::vector<uint8_t>(clean.begin(), clean.end())) || ok;
         for (auto& s : licLocalStores()) licWriteHidden(s + licStoreKeyName(m), clean.data(), clean.size());   // WinPE boot restore reads this copy
@@ -8843,14 +9287,14 @@ static std::map<std::wstring, std::wstring> onlLoad() {
 static void onlSave(const std::map<std::wstring, std::wstring>& m) {
     std::vector<std::wstring> v{L"# SnapKit online activation state - Developed by Anis Ansari - anis.ansari1991@gmail.com"};
     for (auto& kv : m) v.push_back(kv.first + L"=" + kv.second);
-    CreateDirectoryW(licDirPersist().c_str(), nullptr); SetFileAttributesW(licDirPersist().c_str(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+    secMkdir(licDirPersist()); SetFileAttributesW(licDirPersist().c_str(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
     writeLines(onlStatePath(), v);
 }
 static std::string onlInstId() {                                // random id of this installation (sent with every call)
     std::wstring p = licDirPersist() + L"\\inst" + licTag() + L".txt"; std::vector<uint8_t> b;
     if (readBytes(p, b, 64) && b.size() >= 32) { std::string s(b.begin(), b.begin() + 32); bool ok = true; for (char c : s) if (!isxdigit((unsigned char)c)) ok = false; if (ok) return s; }
     uint8_t r[16]; skc::randomBytes(r, 16); std::string s = onlHex(r, 16);
-    CreateDirectoryW(licDirPersist().c_str(), nullptr); writeBytes(p, s.data(), s.size());
+    secMkdir(licDirPersist()); writeBytes(p, s.data(), s.size());
     return s;
 }
 // ---- signed answers
@@ -8900,7 +9344,7 @@ static int onlBlockKind(uint32_t serial) {
 }
 static void onlBlockWrite(const OnAns& a) {
     std::string t = a.token + "\n" + a.sig + "\n";
-    CreateDirectoryW(licDirPersist().c_str(), nullptr);
+    secMkdir(licDirPersist());
     for (auto& p : onlBlockPaths()) licWriteHidden(p, t.data(), t.size());
     licRegSet(L"B", std::vector<uint8_t>(t.begin(), t.end()));
 }
@@ -9345,6 +9789,7 @@ L"  snapkit audit [N] [--tsv] | verify | export <file> [--csv]   (who / when / w
 L"  snapkit license status [--tsv] | activate <key|file> [--offline] | request | remove | machine | online | check [--force]\n"
 L"                                     (15-day trial, then a key for this PC; online activation when there is internet)\n"
 L"  snapkit update check [--tsv] | install --yes [--wait] | auto on|off     (signed automatic updates)\n"
+L"  snapkit secure        (protect / repair SnapKit's folders and every store: SYSTEM + Administrators only)\n"
 L"  snapkit store-encrypt on|off       snapkit stores | volumes | disks | info <#> | restore-at-boot | selftest | licenses | about\n\n"
 L"Without --store, snapshots are listed from every store on the PC (hidden SNAPSTORE, marked drives, NAS stores).\n"
 L"A restore password (if set) is needed for restore and delete: --password, SK_PASSWORD, or typed.\n"
@@ -9364,6 +9809,8 @@ int wmain(int argc, wchar_t** argv) {
     if (!loadNtdll()) { epr(L"ERROR: ntdll functions missing\n"); return 1; }
     if (argc < 2) { usage(); return 1; }
     std::wstring cmd = argv[1], pos, store, target, desc, passArg;
+    skc::dpapiSetEntropy(secEntropy);           // sec fix 1: new secrets = DPAPI + per-PC key from the admin-only folder
+    secStartup(false);                          // sec fix 1: ProgramData folders protected / repaired, old secrets re-wrapped
     std::vector<std::wstring> poss;
     int keep = -1;                 // -1 = not given: the retention setting decides (GFS by default)
     bool yes = false, isDefault = false, usb = false, fixedOk = false, havePass = false; uint64_t need = 0;
@@ -9445,6 +9892,7 @@ static int dispatch(const std::wstring& cmd, std::vector<std::wstring>& poss, co
     auto arg = [&](size_t i) { return i < poss.size() ? poss[i] : std::wstring(); };
     // 0.7: licence / trial gate (after the trial: only licence, information, settings and turning things off still run)
     if (cmd != L"create") { int lrc = licGate(cmd, poss); if (lrc) return lrc; }
+    if (cmd == L"secure") return cmdSecure();
     if (cmd == L"create")  {
         if (poss.empty()) { usage(); return 1; }
         if (poss.size() == 1 && _wcsicmp(poss[0].c_str(), L"auto") == 0) poss = autoDrives();   // drives chosen in setup (daily task)

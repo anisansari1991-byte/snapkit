@@ -105,6 +105,9 @@ if /i "%MODE%"=="cross" (
   "%ProgramFiles%\SnapKit\%EXE%" store-plan %PROTECT% --init --apply || echo WARNING: cross-store plan could not be applied - every drive uses the hidden store.
 )
 
+rem sec fix 1 (C1 + C2): %ProgramData%\SnapKit, the licence folder and every store (hidden SNAPSTORE included) -> SYSTEM + Administrators only
+"%ProgramFiles%\SnapKit\%EXE%" secure >nul || echo WARNING: SnapKit could not protect all of its folders - run "snapkit secure" as Administrator.
+
 rem --- 6. "Apps and Features" entry -------------------------------------------
 set ARP=HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SnapKit
 reg add "%ARP%" /f /v DisplayName /d "SnapKit - Snapshot and Restore" >nul

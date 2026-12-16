@@ -269,17 +269,55 @@ bool ecdsaGenerate(uint8_t priv[96]) {
 }
 
 // ---------------------------------------------------------------- DPAPI
-bool dpapiProtect(const std::vector<uint8_t>& in, std::vector<uint8_t>& out) {
-    DATA_BLOB i{(DWORD)in.size(), (BYTE*)in.data()}, o{0, nullptr};
-    if (!CryptProtectData(&i, L"SnapKit recovery key", nullptr, nullptr, nullptr, CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN, &o)) return false;
+// sec fix 1 (C1): machine-scope DPAPI alone lets ANY program on the PC unwrap a blob. New blobs are
+//   "SKP2" | CryptProtectData(machine scope, entropy = 32-byte per-PC key)
+// and the per-PC key lives in %ProgramData%\SnapKit\machine.key, a folder only SYSTEM + Administrators can open.
+// The engine supplies that key through dpapiSetEntropy(). Old blobs (raw machine DPAPI, no entropy) are still read,
+// so nothing written by 0.3-0.7 is lost; the engine re-wraps them in the new form at start.
+static DpapiEntropyFn g_dpEnt = nullptr;
+static const uint8_t SKP2[4] = {'S', 'K', 'P', '2'};
+void dpapiSetEntropy(DpapiEntropyFn f) { g_dpEnt = f; }
+static bool dpProt(const uint8_t* p, size_t n, const std::vector<uint8_t>* ent, std::vector<uint8_t>& out) {
+    DATA_BLOB i{(DWORD)n, (BYTE*)p}, o{0, nullptr}, e{0, nullptr};
+    if (ent) { e.cbData = (DWORD)ent->size(); e.pbData = (BYTE*)ent->data(); }
+    if (!CryptProtectData(&i, L"SnapKit secret", ent ? &e : nullptr, nullptr, nullptr, CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN, &o)) return false;
     out.assign(o.pbData, o.pbData + o.cbData); LocalFree(o.pbData);
     return true;
 }
-bool dpapiUnprotect(const std::vector<uint8_t>& in, std::vector<uint8_t>& out) {
-    DATA_BLOB i{(DWORD)in.size(), (BYTE*)in.data()}, o{0, nullptr};
-    if (!CryptUnprotectData(&i, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &o)) return false;
+static bool dpUnprot(const uint8_t* p, size_t n, const std::vector<uint8_t>* ent, std::vector<uint8_t>& out) {
+    DATA_BLOB i{(DWORD)n, (BYTE*)p}, o{0, nullptr}, e{0, nullptr};
+    if (ent) { e.cbData = (DWORD)ent->size(); e.pbData = (BYTE*)ent->data(); }
+    if (!CryptUnprotectData(&i, nullptr, ent ? &e : nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &o)) return false;
     out.assign(o.pbData, o.pbData + o.cbData); SecureZeroMemory(o.pbData, o.cbData); LocalFree(o.pbData);
     return true;
+}
+bool dpapiProtectRaw(const std::vector<uint8_t>& in, std::vector<uint8_t>& out) { return dpProt(in.data(), in.size(), nullptr, out); }
+bool dpapiUnprotectRaw(const std::vector<uint8_t>& in, std::vector<uint8_t>& out) { return dpUnprot(in.data(), in.size(), nullptr, out); }
+bool dpapiIsNew(const std::vector<uint8_t>& blob) { return blob.size() > 4 && memcmp(blob.data(), SKP2, 4) == 0; }
+bool dpapiIsRaw(const std::vector<uint8_t>& blob) {        // DPAPI blob header: version 1 + provider {df9d8cd0-1501-11d1-8c7a-00c04fc297eb}
+    static const uint8_t h[20] = {1, 0, 0, 0, 0xd0, 0x8c, 0x9d, 0xdf, 0x01, 0x15, 0xd1, 0x11, 0x8c, 0x7a, 0x00, 0xc0, 0x4f, 0xc2, 0x97, 0xeb};
+    return blob.size() > 20 && memcmp(blob.data(), h, 20) == 0;
+}
+bool dpapiProtect(const std::vector<uint8_t>& in, std::vector<uint8_t>& out) {
+    std::vector<uint8_t> ent, b;
+    if (g_dpEnt && g_dpEnt(ent, true) && ent.size() == 32) {
+        bool ok = dpProt(in.data(), in.size(), &ent, b);
+        SecureZeroMemory(ent.data(), ent.size());
+        if (!ok) return false;
+        out.assign(SKP2, SKP2 + 4); out.insert(out.end(), b.begin(), b.end());
+        return true;
+    }
+    return dpProt(in.data(), in.size(), nullptr, out);          // no per-PC key (WinPE / not elevated): old form
+}
+bool dpapiUnprotect(const std::vector<uint8_t>& in, std::vector<uint8_t>& out) {
+    if (dpapiIsNew(in)) {
+        std::vector<uint8_t> ent;
+        if (!g_dpEnt || !g_dpEnt(ent, false) || ent.size() != 32) return false;
+        bool ok = dpUnprot(in.data() + 4, in.size() - 4, &ent, out);
+        SecureZeroMemory(ent.data(), ent.size());
+        return ok;
+    }
+    return dpUnprot(in.data(), in.size(), nullptr, out);         // written by SnapKit 0.3 - 0.7 (machine scope only)
 }
 #endif
 
