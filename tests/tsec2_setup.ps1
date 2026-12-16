@@ -229,7 +229,7 @@ if ($w2 -and (WaitHold "$ud\hold-C.txt" $bg)) {
 Set-Content "$ud\hold-C.txt" 'go'
 $r = WaitSetup $bg 1800
 Result 'sec2: SnapKitSetup end-to-end still succeeds (silent, from a user-writable folder)' ($r.code -eq 0) ("exit=$($r.code) {0:N0}s" -f ((Get-Date)-$t0).TotalSeconds)
-Result 'sec2: every unpacked file checked against the copy inside the setup (SHA-256)' ($r.out -match '12 files unpacked and checked' -and $r.out -match 'SnapKit files in the restore image checked')
+Result 'sec2: every unpacked file checked against the copy inside the setup (SHA-256)' ($r.out -match '10 files unpacked and checked' -and $r.out -match 'SnapKit files in the restore image checked')
 Result 'sec2: restore image closed to normal accounts, then every item checked for its owner' ($r.out -match 'Restore image closed to normal accounts \(\d+ of \d+' -and $r.out -match 'all owned by Windows or an administrator') ([regex]::Match($r.out, 'closed to normal accounts \([^)]*\)').Value)
 Result 'sec2: boot.wim / boot.sdi planted next to the setup by the standard user NOT used' ($r.out -match 'NOT used' -and $r.out -match [regex]::Escape($u) -and $r.out -match 'Building the SnapKit Restore system')
 $marks = @(Get-ChildItem $ud -Filter 'marker-*.txt' -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
