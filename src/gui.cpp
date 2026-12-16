@@ -83,6 +83,8 @@ enum Str {
     S_LIC_ST_DUP, S_LIC_ST_BLOCKED, S_LIC_ON_OK, S_LIC_ON_PENDING, S_LIC_T_STOP, S_LIC_OK_ONLINE,
     S_UPDATES, S_UPD_TITLE, S_UPD_CURRENT, S_UPD_INFO, S_UPD_CHECK, S_UPD_INSTALL, S_UPD_AUTO, S_UPD_UPTODATE, S_UPD_AVAIL, S_UPD_NONE,
     S_UPD_ERR, S_UPD_REFUSED, S_UPD_NOTES, S_UPD_CONFIRM, S_UPD_PRESS,
+    // sec fix 5 (H2): sealed snapshots
+    S_SEAL_OLD, S_SEAL_OTHER, S_SEAL_BAD, S_SEAL_ASK, S_SEAL_WHY_OLD, S_SEAL_WHY_OTHER, S_SEAL_BAD_MSG, S_SEAL_NEED, S_SEAL_FAIL,
     S_COUNT
 };
 struct StrRow { Str id; const wchar_t* en; const wchar_t* ar; };
@@ -460,6 +462,19 @@ static const StrRow STRINGS[] = {
     {S_UPD_NOTES, L"What is new:", L"ما الجديد:"},
     {S_UPD_CONFIRM, L"Download and install SnapKit %ls now? Snapshots, settings and licence are kept.", L"هل تريد تنزيل SnapKit %ls وتثبيته الآن؟ تبقى اللقطات والإعدادات والترخيص."},
     {S_UPD_PRESS, L"Press \"Check for updates\".", L"اضغط \"البحث عن تحديثات\"."},
+    // sec fix 5 (H2)
+    {S_SEAL_OLD, L"Not sealed (older format)", L"غير مختومة (تنسيق أقدم)"},
+    {S_SEAL_OTHER, L"Not sealed (other PC)", L"غير مختومة (جهاز آخر)"},
+    {S_SEAL_BAD, L"CHANGED - do not use", L"تم تغييرها - لا تستخدمها"},
+    {S_SEAL_ASK, L"Snapshot %ls has no seal from this PC (%ls). SnapKit cannot prove that nobody changed it.\n\nTrust it only if this disk was always in safe hands. SnapKit then checks every part of it again and seals it for this PC.\n\nTrust this snapshot?",
+                 L"اللقطة %ls لا تحمل ختم هذا الجهاز (%ls). لا يستطيع SnapKit إثبات أن أحداً لم يغيّرها.\n\nثق بها فقط إذا كان هذا القرص دائماً في أيدٍ أمينة. بعد ذلك يفحص SnapKit كل أجزائها مرة أخرى ويختمها لهذا الجهاز.\n\nهل تثق بهذه اللقطة؟"},
+    {S_SEAL_WHY_OLD, L"made by an older SnapKit", L"أُنشئت بإصدار أقدم من SnapKit"},
+    {S_SEAL_WHY_OTHER, L"made on another PC", L"أُنشئت على جهاز آخر"},
+    {S_SEAL_BAD_MSG, L"Snapshot %ls was changed outside SnapKit. It will not be used.\n\nTake a new snapshot and keep the snapshot disk away from untrusted PCs.",
+                     L"تم تغيير اللقطة %ls خارج SnapKit. لن يتم استخدامها.\n\nالتقط لقطة جديدة وأبعد قرص اللقطات عن الأجهزة غير الموثوقة."},
+    {S_SEAL_NEED, L"This snapshot is not sealed by this PC. Select it in the list and press Verify: SnapKit will ask you whether to trust it.",
+                  L"هذه اللقطة غير مختومة من هذا الجهاز. اخترها في القائمة واضغط تحقق: سيسألك SnapKit هل تثق بها."},
+    {S_SEAL_FAIL, L"The snapshot could not be sealed (code %d). Details are in the log below.", L"تعذّر ختم اللقطة (الرمز %d). التفاصيل في السجل أدناه."},
 };
 static int g_lang = 0;                       // 0 English, 1 Arabic
 static const wchar_t* T(Str id) {
@@ -581,7 +596,7 @@ static LicInfo g_lic;
 static void licRefresh();
 static HFONT g_font, g_mono;
 static bool g_busy = false, g_selftest = false;
-struct Row { std::wstring num, date, drive, label, path; unsigned long long size = 0; bool locked = false, enc = false, complete = true; std::wstring kind, parent; };
+struct Row { std::wstring num, date, drive, label, path; unsigned long long size = 0; bool locked = false, enc = false, complete = true; std::wstring kind, parent, seal; };
 static std::vector<Row> g_rows;
 static const UINT WM_APP_LOG = WM_APP + 1, WM_APP_DONE = WM_APP + 2, WM_APP_START = WM_APP + 3, WM_APP_STATUS = WM_APP + 4, WM_APP_CODE = WM_APP + 5;
 
@@ -620,6 +635,10 @@ static void fillList() {
         if (r.locked) st += T(S_LOCKED);
         if (r.enc) { if (!st.empty()) st += L", "; st += T(S_ENCRYPTED); }
         if (!r.complete) { if (!st.empty()) st += L", "; st += T(S_INCOMPLETE); }
+        if (r.seal == L"old" || r.seal == L"other" || r.seal == L"bad") {     // sec fix 5
+            if (!st.empty()) st += L", ";
+            st += T(r.seal == L"old" ? S_SEAL_OLD : r.seal == L"other" ? S_SEAL_OTHER : S_SEAL_BAD);
+        }
         std::wstring sz = sizeText(r.size), ty = typeText(r);
         const std::wstring* cols[] = { &r.date, &r.drive, &sz, &ty, &r.label, &st };
         for (int c = 0; c < 6; ++c) {
@@ -641,6 +660,7 @@ static void refresh() {
         Row r; r.num = f[0]; r.date = f[1]; r.drive = f[2]; r.size = _wcstoui64(f[3].c_str(), nullptr, 10); r.label = f[4];
         r.locked = f[5] == L"1"; r.enc = f[6] == L"1"; r.complete = f[7] == L"1"; r.path = f[8];
         if (f.size() >= 11) { r.kind = f[9]; r.parent = f[10]; }
+        if (f.size() >= 15) r.seal = f[14];        // sec fix 5: ok | old | other | bad | pw
         g_rows.push_back(r);
     }
     fillList();
@@ -901,6 +921,26 @@ static bool passwordEnv(HWND owner, EnvList& env) {
     return false;
 }
 
+// sec fix 5 (H2): a snapshot without this PC's seal (older format / other PC) is used only after the user trusts it here;
+// trusting runs "snapkit trust <#> --yes" (checks every chunk again, then seals it and its parents for this PC).
+// A changed snapshot ("bad") is refused. env: the restore password env when the caller already asked for it.
+static bool ensureTrusted(int r, EnvList& env) {
+    if (r < 0 || r >= (int)g_rows.size()) return false;
+    std::wstring num = g_rows[r].num, seal = g_rows[r].seal;
+    if (seal == L"bad") { msg(g_main, F(S_SEAL_BAD_MSG, num.c_str()), MB_ICONERROR); return false; }
+    if (seal != L"old" && seal != L"other") return true;             // ok, pw (encrypted: checked with its key), or an older engine
+    std::wstring q = F(S_SEAL_ASK, num.c_str(), T(seal == L"old" ? S_SEAL_WHY_OLD : S_SEAL_WHY_OTHER)) + L"\n\n" + T(S_FOOTER);
+    if (msg(g_main, q, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return false;
+    if (env.empty() && !passwordEnv(g_main, env)) return false;
+    std::wstring o; HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
+    int rc = runEngine(L"trust " + num + L" --yes", o, env); SetCursor(old);
+    appendLog(L"> snapkit trust " + num + L" --yes"); appendLog(o);
+    if (rc == 47) { msg(g_main, F(S_SEAL_BAD_MSG, num.c_str()), MB_ICONERROR); refresh(); return false; }
+    if (rc != 0) { msg(g_main, F(S_SEAL_FAIL, rc), MB_ICONERROR); return false; }
+    refresh();
+    return true;
+}
+
 // ---------------------------------------------------------------- background jobs
 struct Job { std::wstring args; EnvList env; };
 static std::wstring g_jobArgs;
@@ -978,7 +1018,7 @@ static void actCreate() {
     if (bg) args += L" --background";
     startJob(args);
 }
-static void actVerify() { int r; if (!needSel(r)) return; startJob(L"verify " + g_rows[r].num); }
+static void actVerify() { int r; if (!needSel(r)) return; std::wstring num = g_rows[r].num; EnvList env; if (!ensureTrusted(r, env)) return; startJob(L"verify " + num, env); }
 // 0.5c restore dialog: (A) full restore (delta engine; "write every part" = --full) or (B) restore deleted files only
 struct RestoreUi { HWND d = nullptr, full = nullptr, all = nullptr, del = nullptr, chg = nullptr, chgPath = nullptr; bool allChunks = false, deletedOnly = false; std::wstring changedTo; };
 static HWND buildRestoreDialog(DlgState& st, RestoreUi& ui, const std::wstring& confirm) {
@@ -1008,7 +1048,7 @@ static HWND buildRestoreDialog(DlgState& st, RestoreUi& ui, const std::wstring& 
 static void restoreDeletedFlow(const std::wstring& num, const EnvList& env, const std::wstring& extra);
 static void actRestore() {
     int r; if (!needSel(r)) return;
-    const Row& row = g_rows[r];
+    const Row row = g_rows[r];                     // a copy: trusting (sec fix 5) refreshes the list
     wchar_t win[MAX_PATH]; GetWindowsDirectoryW(win, MAX_PATH);
     bool windowsDrive = !row.drive.empty() && towupper(row.drive[0]) == towupper(win[0]);
     DlgState st0; RestoreUi ui;
@@ -1016,6 +1056,7 @@ static void actRestore() {
     if (runModal(g_main, ui.d, st0) != IDOK) return;
     EnvList env;
     if (!passwordEnv(g_main, env)) return;
+    if (!ensureTrusted(r, env)) return;            // sec fix 5
     if (ui.deletedOnly) {          // (B) works from running Windows on every drive, also the Windows drive
         restoreDeletedFlow(row.num, env, ui.changedTo.empty() ? L"" : L" --changed-to " + quoteArg(ui.changedTo));
         return;
@@ -1552,6 +1593,7 @@ static void showDiff(DiffUi& ui, const std::wstring& tsv) {
 }
 static void actDiff() {
     int r; if (!needSel(r)) return;
+    { EnvList e0; if (!ensureTrusted(r, e0)) return; }   // sec fix 5
     std::wstring older;
     for (int i = r - 1; i >= 0; --i) if (g_rows[i].drive == g_rows[r].drive) { older = g_rows[i].num; break; }
     std::vector<std::wstring> v;
@@ -1839,6 +1881,7 @@ static void actBrowse() {
     std::wstring num = g_rows[r].num, path;
     EnvList env;
     if (g_rows[r].enc && !passwordEnv(g_main, env)) return;
+    if (!ensureTrusted(r, env) || r >= (int)g_rows.size()) return;            // sec fix 5
     struct Item { bool dir; std::wstring name; unsigned long long size; };
     std::vector<Item> items;
     DlgState st; int W = 640, H = 480;
@@ -2072,6 +2115,8 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         refresh();
         setStatus((int)w == 0 ? T(S_DONE) : F(S_FAILED, (int)w));
         if ((int)w == 0 && g_jobArgs.compare(0, 14, L"cloud download") == 0 && !g_selftest) msg(h, T(S_CL_DL_DONE), MB_ICONINFORMATION);
+        if ((int)w == 46 && !g_selftest) msg(h, T(S_SEAL_NEED), MB_ICONWARNING);                         // sec fix 5
+        if ((int)w == 47 && !g_selftest) msg(h, F(S_SEAL_BAD_MSG, L""), MB_ICONERROR);
         if (!g_selftest && !licCodeText((int)w).empty() && msg(h, licCodeText((int)w) + L"\n\n" + T(S_LIC_OPEN), MB_YESNO | MB_ICONWARNING) == IDYES) actLicense();
         return 0;
     case WM_APP_START: refresh(); return 0;

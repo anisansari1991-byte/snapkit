@@ -9,6 +9,8 @@ rem read by the engine (snapkit menu-ask), which prints only a checked token: a 
 rem E:, or a plain folder path (letters, digits, space _ - . \). Anything else is refused ("Not a valid choice").
 rem sec fix 3 (H3a): the command prompt (C) needs the restore password or, when none is set, a technician unlock code
 rem (snapkit boot-unlock gate). Test hooks: SK_ENGINE=<engine exe>, SK_REBOOT=<command>.
+rem sec fix 5 (audit H2): before a restore the snapshot's seal is checked (snapkit trust-check). A snapshot changed outside
+rem SnapKit is refused; one without this PC's seal (older SnapKit / another PC) is used only after the user types YES.
 set "SK=snapkit.exe"
 if defined SK_ENGINE set "SK=%SK_ENGINE%"
 set "RB=wpeutil reboot"
@@ -57,13 +59,15 @@ if "%MODE%"=="D" goto deleted
 set SKX=
 if "%MODE%"=="A" set SKX=--full
 call :pwgate || goto menu
+call :sealgate || goto menu
 echo.
 echo   ALL DATA ON THE DRIVE OF SNAPSHOT %CH% WILL BE REPLACED.
 set OKR=
 for /f "delims=" %%y in ('call "%SK%" menu-ask confirm') do set "OKR=%%y"
 if not "%OKR%"=="YES" (echo   Cancelled. & set SK_PASSWORD=& call :waitkey & goto menu)
-call "%SK%" restore %CH% --target auto %SKX% --yes
+call "%SK%" restore %CH% --target auto %SKX% %SKT% --yes
 set SK_PASSWORD=
+set SKT=
 echo.
 call :waitkey
 set RBQ=
@@ -74,11 +78,13 @@ goto menu
 rem ---- (B) restore deleted files only: preview, then copy back only what is missing (never overwrites)
 :deleted
 call :pwgate || goto menu
-call "%SK%" restore-deleted %CH% --preview
+call :sealgate || goto menu
+call "%SK%" restore-deleted %CH% --preview %SKT%
 set OKD=
 for /f "delims=" %%y in ('call "%SK%" menu-ask yn "Copy these files back to their places? Y or N: "') do set "OKD=%%y"
-if "%OKD%"=="Y" call "%SK%" restore-deleted %CH% --yes
+if "%OKD%"=="Y" call "%SK%" restore-deleted %CH% %SKT% --yes
 set SK_PASSWORD=
+set SKT=
 call :waitkey
 goto menu
 
@@ -121,6 +127,24 @@ exit /b 0
 rem ---- wait for Enter (read by the engine, one line)
 :waitkey
 call "%SK%" menu-ask pause >nul
+exit /b 0
+
+rem ---- sec fix 5 (H2): seal gate for snapshot %CH%. 0 = go on (SKT=--trust-unverified when the user confirmed), 1 = stop
+:sealgate
+set SKT=
+call "%SK%" trust-check %CH% >nul
+if errorlevel 48 exit /b 0
+if errorlevel 47 (echo   Snapshot %CH% was CHANGED outside SnapKit. It will not be used - choose another snapshot. & call :waitkey & exit /b 1)
+if errorlevel 46 goto sealask
+exit /b 0
+:sealask
+echo.
+echo   Snapshot %CH% has NO SEAL from this PC (made by an older SnapKit or on another PC).
+echo   SnapKit cannot prove that nobody changed it. Use it only if this disk was always in safe hands.
+set OKT=
+for /f "delims=" %%y in ('call "%SK%" menu-ask confirm') do set "OKT=%%y"
+if not "%OKT%"=="YES" (echo   Cancelled. & call :waitkey & exit /b 1)
+set SKT=--trust-unverified
 exit /b 0
 
 rem ---- restore password gate: sets SK_PASSWORD=hex:... for snapkit.exe (needed to open encrypted snapshots)

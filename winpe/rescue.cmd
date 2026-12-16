@@ -38,6 +38,24 @@ set SK_SIZE_MB=
 set SK_FILE=
 for /f "tokens=1,* delims==" %%a in ('%SK% info %SNAP%') do set "SK_%%a=%%b"
 if not defined SK_SIZE_MB (echo Snapshot %SNAP% not found. & exit /b 2)
+rem sec fix 5 (audit H2): a changed snapshot is refused; one without this PC's seal only after YES (or SK_TRUST_UNVERIFIED=1,
+rem set by the boot screen after its own confirmation)
+%SK% trust-check "%SK_FILE%" >nul
+if errorlevel 48 goto sealok
+if errorlevel 47 (echo Snapshot %SNAP% was CHANGED outside SnapKit - it will not be used. & exit /b 47)
+if errorlevel 46 goto sealask
+goto sealok
+:sealask
+if "%SK_TRUST_UNVERIFIED%"=="1" goto sealok
+if defined AUTO (echo Snapshot %SNAP% has no seal from this PC - not used in /auto mode. & exit /b 46)
+echo.
+echo Snapshot %SNAP% has NO SEAL from this PC (made by an older SnapKit or on another PC).
+echo SnapKit cannot prove that nobody changed it. Use it only if this disk was always in safe hands.
+set OKT=
+for /f "delims=" %%y in ('call %SK% menu-ask confirm') do set "OKT=%%y"
+if not "!OKT!"=="YES" (echo Cancelled. & exit /b 1)
+set SK_TRUST_UNVERIFIED=1
+:sealok
 set /a NEED=SK_SIZE_MB+400
 echo Snapshot: %SK_LETTER% %SK_DATE%  (drive size %SK_SIZE_MB% MB)
 if not defined AUTO (

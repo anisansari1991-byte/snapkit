@@ -7,6 +7,9 @@
 #   "sec fix N: " (security fixes)              -> tests/tsecN_*.ps1
 #                                                  sec fix 4 (H4 release key check) -> tsec4_keys: also the Linux build-script
 #                                                  check tests/build/release-key-check.sh + dummy-key release build (workflow)
+#                                                  sec fix 5 (H2 sealed snapshot header + index) -> tsec5_hdrauth
+#                                                  (old-format test files t05b_zstd / t05c_delta changed with it in an
+#                                                  earlier commit of the same push, so they are not selected)
 #   "vss fix" (VSS snapshot-set fixes)          -> tests/tvss_*.ps1 + t06_clone (+ build + smoke)
 #   changed tests/t05b_X.ps1 / t05c_X / t06_X / tsecN_X -> that test
 #   nothing matched                             -> build + Windows smoke check only
@@ -14,7 +17,9 @@
 # MSGS is the HEAD commit message only (github.event.head_commit.message).
 # usage: ci-select.sh  (reads EVENT, MSGS, BEFORE, AFTER, IN_FULL, IN_ONLY from the environment)
 cd "$(dirname "$0")/.."
-list() { grep -E "^\\\$$1 = @\(" tests/run-tests.ps1 | head -1 | sed -E "s/.*@\((.*)\).*/\1/; s/'//g; s/,/ /g"; }
+# names = the text between "@(" and the FIRST ")" (sec fix 5: the comment after the list has brackets too; the old greedy
+# match took words of the comment as test names and ended the last name with ")")
+list() { grep -E "^\\\$$1 = @\(" tests/run-tests.ps1 | head -1 | sed -E "s/^[^(]*@\(([^)]*)\).*/\1/; s/'//g; s/,/ /g"; }
 T05B_NUM=(x zstd exclude incremental gfs verify background storemap move nas health)   # 0.5b F1..F10 (PLAN.md table)
 read -ra T05C <<< "$(list T05C)"
 read -ra T06 <<< "$(list T06)"

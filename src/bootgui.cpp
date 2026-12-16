@@ -58,7 +58,8 @@ enum S {
     T_HW_TITLE, T_HW_TEXT, T_HW_NONE, T_HW_DRV, T_HW_CHECK, T_HW_FIX, T_PROG_HW, T_DONE_HW,
     T_RS_TITLE, T_RS_TEXT, T_RS_SNAP, T_RS_DISK, T_RS_TYPE, T_RS_START, T_RS_TYPE_ERR, T_PROG_RS, T_DONE_RS, T_NO_DISKS,
     T_DISK_EMPTY, T_DISK_DATA, T_SELECT_ONE, T_LOCKED, T_NO_ARABIC, T_MONTHS, T_FAIL_LIC,
-    T_UL_TITLE, T_UL_TEXT, T_UL_CODE, T_UL_WRONG, T_UL_NOREQ, T_UL_OPEN, T_COUNT_
+    T_UL_TITLE, T_UL_TEXT, T_UL_CODE, T_UL_WRONG, T_UL_NOREQ, T_UL_OPEN,
+    T_TR_TITLE, T_TR_TEXT, T_TR_OLD, T_TR_OTHER, T_TR_GO, T_NOT_SEALED, T_FAIL_SEAL, T_FAIL_UNSEALED, T_COUNT_
 };
 struct Row { S id; const wchar_t* en; const wchar_t* ar; };
 static const Row STR[] = {
@@ -172,6 +173,16 @@ static const Row STR[] = {
     {T_UL_WRONG, L"This unlock code is not valid. Check it and try again.", L"رمز فتح القفل غير صالح. تحقق منه وحاول مرة أخرى."},
     {T_UL_NOREQ, L"No request code could be made (code %d).", L"تعذر إنشاء رمز الطلب (الرمز %d)."},
     {T_UL_OPEN, L"Unlock", L"فتح القفل"},
+    // sec fix 5 (H2): snapshots without this PC's seal
+    {T_TR_TITLE, L"This snapshot is not sealed", L"هذه اللقطة غير مختومة"},
+    {T_TR_TEXT, L"The snapshot of drive %ls from %ls has no seal from this PC (%ls). SnapKit cannot prove that nobody changed it.\n\nUse it only if this disk was always in safe hands.",
+                L"لقطة القرص %ls بتاريخ %ls لا تحمل ختم هذا الجهاز (%ls). لا يستطيع SnapKit إثبات أن أحداً لم يغيّرها.\n\nاستخدمها فقط إذا كان هذا القرص دائماً في أيدٍ أمينة."},
+    {T_TR_OLD, L"made by an older SnapKit", L"أُنشئت بإصدار أقدم من SnapKit"},
+    {T_TR_OTHER, L"made on another PC", L"أُنشئت على جهاز آخر"},
+    {T_TR_GO, L"Use it anyway", L"استخدمها رغم ذلك"},
+    {T_NOT_SEALED, L"not sealed", L"غير مختومة"},
+    {T_FAIL_SEAL, L"This snapshot was changed outside SnapKit. It will not be used. Choose another snapshot.", L"تم تغيير هذه اللقطة خارج SnapKit. لن يتم استخدامها. اختر لقطة أخرى."},
+    {T_FAIL_UNSEALED, L"This snapshot is not sealed by this PC and was not confirmed.", L"هذه اللقطة غير مختومة من هذا الجهاز ولم يتم تأكيدها."},
 };
 static int g_lang = 0;
 static const wchar_t* T(S id) { for (auto& r : STR) if (r.id == id) return g_lang ? r.ar : r.en; return L"?"; }
@@ -335,15 +346,15 @@ static int runEngine(const std::wstring& args, std::wstring& out, const EnvList&
 }
 
 // ---------------------------------------------------------------- state
-enum Screen { SC_HOME, SC_PASSWORD, SC_PICK, SC_CONFIRM, SC_PROGRESS, SC_DONE, SC_FAIL, SC_FILES, SC_DELPREVIEW, SC_COPY, SC_HWFIX, SC_RESCUE, SC_UNLOCK, SC_COUNT };
-static const wchar_t* SCREEN_NAME[] = { L"home", L"password", L"pick", L"confirm", L"progress", L"done", L"fail", L"files", L"delpreview", L"copy", L"hwfix", L"rescue", L"unlock" };
+enum Screen { SC_HOME, SC_PASSWORD, SC_PICK, SC_CONFIRM, SC_PROGRESS, SC_DONE, SC_FAIL, SC_FILES, SC_DELPREVIEW, SC_COPY, SC_HWFIX, SC_RESCUE, SC_UNLOCK, SC_TRUST, SC_COUNT };
+static const wchar_t* SCREEN_NAME[] = { L"home", L"password", L"pick", L"confirm", L"progress", L"done", L"fail", L"files", L"delpreview", L"copy", L"hwfix", L"rescue", L"unlock", L"trust" };
 enum Flow { FL_NONE, FL_RESTORE, FL_FILES, FL_HWFIX, FL_RESCUE, FL_CMD };
 enum {
     ID_TITLE = 1001, ID_SUB, ID_CREDIT, ID_LANG, ID_RESTART, ID_SHUTDOWN, ID_CMD,
     ID_BIG_RESTORE = 1101, ID_BIG_FILES, ID_BIG_HWFIX, ID_BIG_RESCUE,
     ID_LIST = 1201, ID_NEXT, ID_BACK, ID_EDIT, ID_INFO, ID_BAR, ID_PCT, ID_LIST2, ID_OPT1, ID_OPT2, ID_CHECK, ID_DETAILS, ID_REFRESH, ID_LABEL1, ID_LABEL2, ID_WARN, ID_REQ
 };
-struct Snap { std::wstring num, date, drive, label; bool locked = false; };
+struct Snap { std::wstring num, date, drive, label; bool locked = false; std::wstring seal; };   // seal: ok old other bad pw (sec fix 5)
 struct Disk { int num = -1; std::wstring size, bus, letters, model; bool empty = false, store = false; };
 static HWND g_main = nullptr;
 HWND g_mainWnd() { return g_main; }
@@ -353,6 +364,8 @@ static bool g_boot = false, g_selftest = false, g_busy = false, g_arabicOk = tru
 static int g_exitCode = 0, g_lastCode = 0, g_pwFails = 0, g_ulFails = 0;
 static std::wstring g_ulReq;                  // sec fix 3: request code shown on the technician unlock screen
 static std::wstring g_pwHex;                  // accepted restore password (hex) for this session
+static bool g_trustOnce = false;              // sec fix 5: the user confirmed the chosen unsealed snapshot (SK_TRUST_UNVERIFIED=1)
+static int g_trustDisk = -1;                  // sec fix 5: rescue: the chosen new disk while the trust screen is shown
 static int g_pwState = -1;                    // -1 unknown, 0 no password set, 1 set
 static std::vector<Snap> g_snaps;
 static Snap g_sel;                            // chosen snapshot
@@ -379,7 +392,7 @@ static HBRUSH g_bgBrush;
 static int Sx(int v) { return (int)(v * g_s + 0.5); }
 static void focus(HWND h) { if (h && g_auto.empty()) SetFocus(h); }    // the test hook never moves the keyboard focus
 static DWORD rtlEx() { return g_lang ? WS_EX_LAYOUTRTL : 0; }
-static EnvList pwEnv() { EnvList e; if (!g_pwHex.empty()) e.push_back({L"SK_PASSWORD", g_pwHex}); return e; }
+static EnvList pwEnv() { EnvList e; if (!g_pwHex.empty()) e.push_back({L"SK_PASSWORD", g_pwHex}); if (g_trustOnce) e.push_back({L"SK_TRUST_UNVERIFIED", L"1"}); return e; }
 
 // ---------------------------------------------------------------- fonts (Arabic check, private fonts from the image)
 static bool faceExists(HDC dc, const std::wstring& face) {
@@ -471,6 +484,7 @@ static bool loadSnaps() {
         auto c = splitTab(l);
         if (c.size() < 8 || c[0].empty() || !iswdigit(c[0][0]) || c[7] != L"1") continue;      // only complete snapshots
         Snap s; s.num = c[0]; s.date = c[1]; s.drive = c[2]; s.label = c[4]; s.locked = c[5] == L"1";
+        if (c.size() >= 15) s.seal = c[14];
         g_snaps.push_back(s);
     }
     std::stable_sort(g_snaps.begin(), g_snaps.end(), [](const Snap& a, const Snap& b) { return a.date > b.date; });   // newest first
@@ -480,6 +494,7 @@ static std::wstring snapText(const Snap& s) {
     std::wstring t = niceDate(s.date) + L"     " + F(T_DRIVE, s.drive.c_str());
     if (!s.label.empty()) t += L"     \u201c" + s.label + L"\u201d";
     if (s.locked) t += L"   (" + std::wstring(T(T_LOCKED)) + L")";
+    if (s.seal == L"old" || s.seal == L"other") t += L"   (" + std::wstring(T(T_NOT_SEALED)) + L")";   // sec fix 5
     return t;
 }
 static void fillSnapList(HWND l) {
@@ -617,7 +632,8 @@ static void layoutDone() {
     focus(item(restart ? ID_RESTART : ID_BACK));
 }
 static void layoutFail() {
-    frame(T(T_FAIL_TITLE), g_lastCode == 20 ? T(T_FAIL_PW) : (g_lastCode >= 80 && g_lastCode <= 89) ? T(T_FAIL_LIC) : F(T_FAIL_TEXT, g_lastCode));   // 0.7: licence / trial stop
+    frame(T(T_FAIL_TITLE), g_lastCode == 20 ? T(T_FAIL_PW) : (g_lastCode >= 80 && g_lastCode <= 89) ? T(T_FAIL_LIC) :
+          g_lastCode == 47 ? T(T_FAIL_SEAL) : g_lastCode == 46 ? T(T_FAIL_UNSEALED) : F(T_FAIL_TEXT, g_lastCode));   // 0.7: licence / trial stop; sec fix 5
     int m = Sx(28), top = listTop(true);
     HWND e = ctl(L"EDIT", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_BORDER, m, top, g_cw - 2 * m, navY() - Sx(14) - top, ID_DETAILS, g_fSmall);
     std::wstring t; for (auto& l : splitLines(g_details)) t += l + L"\r\n";
@@ -707,6 +723,15 @@ static void layoutUnlock() {
     navRow(true, T(T_UL_OPEN));
     focus(e);
 }
+// sec fix 5 (H2): the chosen snapshot has no seal from this PC - say so plainly, the safe button (Back) has the focus
+static void layoutTrust() {
+    frame(T(T_TR_TITLE), L"");
+    int m = Sx(28);
+    std::wstring d = niceDate(g_sel.date);
+    label(F(T_TR_TEXT, g_sel.drive.c_str(), d.c_str(), T(g_sel.seal == L"other" ? T_TR_OTHER : T_TR_OLD)), m, Sx(74), g_cw - 2 * m, navY() - Sx(90), ID_INFO, g_fNorm);
+    navRow(true, T(T_TR_GO));
+    focus(item(ID_BACK));
+}
 static void show(Screen s) {
     g_screen = s;
     clearScreen();
@@ -725,6 +750,7 @@ static void show(Screen s) {
     case SC_HWFIX: layoutHwfix(); break;
     case SC_RESCUE: layoutRescue(); break;
     case SC_UNLOCK: layoutUnlock(); break;
+    case SC_TRUST: layoutTrust(); break;
     default: break;
     }
     if (g_screen == SC_HOME) focus(item(ID_BIG_RESTORE));
@@ -797,7 +823,7 @@ static void afterPassword() {
     }
 }
 static void startFlow(Flow f) {
-    g_flow = f;
+    g_flow = f; g_trustOnce = false; g_trustDisk = -1;   // sec fix 5: a confirmation is for one chosen snapshot only
     if (g_pwState < 0) { std::wstring o; g_pwState = runEngine(L"password status", o) == 0 ? 1 : 0; }
     if (f == FL_CMD) {   // sec fix 3 (H3a): never a command prompt without the restore password or a technician unlock code
         if (g_pwState == 1) { g_pwHex.clear(); g_pwFails = 0; show(SC_PASSWORD); return; }   // always typed again for the prompt
@@ -844,10 +870,18 @@ static void onNext() {
     case SC_PICK: {
         int i = curSel(ID_LIST);
         if (i < 0 || i >= (int)g_snaps.size()) { g_warn = g_snaps.empty() ? L"" : T(T_SELECT_ONE); show(SC_PICK); return; }
-        g_sel = g_snaps[i];
+        g_sel = g_snaps[i]; g_trustOnce = false; g_trustDisk = -1;
+        if (g_sel.seal == L"bad") { g_lastCode = 47; g_details = L"snapshot " + g_sel.num + L": seal does not match"; show(SC_FAIL); return; }   // sec fix 5
+        if (g_sel.seal == L"old" || g_sel.seal == L"other") { show(SC_TRUST); return; }
         if (g_flow == FL_RESTORE) show(SC_CONFIRM); else show(SC_FILES);
         break;
     }
+    case SC_TRUST:          // sec fix 5: the user chose "Use it anyway" for this one snapshot
+        g_trustOnce = true;
+        logLine(L"TRUST confirmed for snapshot " + g_sel.num);
+        if (g_flow == FL_RESCUE && g_trustDisk >= 0 && g_trustDisk < (int)g_disks.size()) { startJob(T(T_PROG_RS), rescueCmd(g_sel, g_disks[g_trustDisk].num), false); break; }
+        if (g_flow == FL_RESTORE) show(SC_CONFIRM); else show(SC_FILES);
+        break;
     case SC_CONFIRM: startJob(F(T_PROG_RESTORE, g_sel.drive.c_str()), restoreCmd(g_sel), false); break;
     case SC_DELPREVIEW: startJob(T(T_PROG_DELETED), engineCmd(L"restore-deleted " + g_sel.num + L" --yes"), true); break;
     case SC_COPY: {
@@ -865,7 +899,9 @@ static void onNext() {
     case SC_RESCUE: {
         int a = curSel(ID_LIST), b = curSel(ID_LIST2);
         if (a < 0 || a >= (int)g_snaps.size() || b < 0 || b >= (int)g_disks.size() || textOf(item(ID_EDIT)) != L"ERASE") { g_warn = T(T_RS_TYPE_ERR); show(SC_RESCUE); return; }
-        g_sel = g_snaps[a];
+        g_sel = g_snaps[a]; g_trustOnce = false; g_trustDisk = -1;
+        if (g_sel.seal == L"bad") { g_lastCode = 47; g_details = L"snapshot " + g_sel.num + L": seal does not match"; show(SC_FAIL); return; }   // sec fix 5
+        if (g_sel.seal == L"old" || g_sel.seal == L"other") { g_trustDisk = b; show(SC_TRUST); return; }
         startJob(T(T_PROG_RS), rescueCmd(g_sel, g_disks[b].num), false);
         break;
     }
@@ -876,6 +912,7 @@ static void onBack() {
     if (g_busy) return;
     switch (g_screen) {
     case SC_CONFIRM: case SC_FILES: show(SC_PICK); break;
+    case SC_TRUST: g_trustOnce = false; if (g_flow == FL_RESCUE) { g_warn.clear(); show(SC_RESCUE); } else show(SC_PICK); break;   // sec fix 5
     case SC_DELPREVIEW: case SC_COPY: g_warn.clear(); show(SC_FILES); break;
     case SC_HOME: break;
     default: g_flow = FL_NONE; g_warn.clear(); show(SC_HOME); break;
@@ -1079,6 +1116,12 @@ void autoTick() {
         SendMessageW(item(ID_LIST), LB_SETCURSEL, idx, 0); logLine(L"AUTO picked " + snapText(g_snaps[idx])); click(ID_NEXT); break;
     }
     case SC_CONFIRM: logLine(L"AUTO confirm: " + textOf(item(ID_INFO))); click(ID_NEXT); break;
+    case SC_TRUST: {        // sec fix 5 test hook: SK_AUTO_TRUST=1 presses "Use it anyway", otherwise the run stops here (46)
+        logLine(L"AUTO trust screen: " + textOf(item(ID_INFO)));
+        wchar_t b[8] = {0}; GetEnvironmentVariableW(L"SK_AUTO_TRUST", b, 8);
+        if (b[0] == L'1') click(ID_NEXT); else autoFinish(46);
+        break;
+    }
     case SC_FILES: click(g_autoKind == L"deleted" ? ID_OPT1 : ID_OPT2); break;
     case SC_DELPREVIEW:
         logLine(L"AUTO preview: " + textOf(item(ID_SUB)) + L" items=" + std::to_wstring(g_delList.size()));
@@ -1149,6 +1192,7 @@ static int selftest() {
         {SC_HWFIX, {ID_TITLE, ID_LIST, ID_EDIT, ID_CHECK, ID_NEXT, ID_BACK, ID_DETAILS, ID_CREDIT}},
         {SC_RESCUE, {ID_TITLE, ID_LIST, ID_LIST2, ID_EDIT, ID_NEXT, ID_BACK, ID_CREDIT}},
         {SC_UNLOCK, {ID_TITLE, ID_INFO, ID_REQ, ID_EDIT, ID_NEXT, ID_BACK, ID_CREDIT}},
+        {SC_TRUST, {ID_TITLE, ID_INFO, ID_NEXT, ID_BACK, ID_CREDIT}},
     };
     const int sizes[][2] = { {640, 480}, {800, 600}, {1024, 768} };
     HDC mdc = CreateCompatibleDC(nullptr);

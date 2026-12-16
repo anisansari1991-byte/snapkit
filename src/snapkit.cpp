@@ -160,7 +160,9 @@ struct SkHeader {                 // 4096 bytes on disk
     uint32_t usnFlags;            // 1 = usnJournalId / usnNext are valid (NTFS change journal read just before the snapshot)
     uint64_t usnJournalId;
     uint64_t usnNext;             // the journal's NextUsn just before the shadow copy: every later change has a higher USN
-    uint8_t  pad[4096 - 484 - 228 - 104 - 24];
+    // ---- sec fix 5 (audit H2): seal = SkSeal (256 bytes, see SEC_seal.cpp); all zero in images made before it
+    uint8_t  seal[256];
+    uint8_t  pad[4096 - 484 - 228 - 104 - 24 - 256];
 };
 struct SkRecord {
     uint64_t index;
@@ -2004,6 +2006,181 @@ static void vssDiscard(Shadow& s) {
     vssDiscardRaw(s.bc, s.setId, s.state);
     s.bc = nullptr; s.state = 0;
 }
+
+// ---------------------------------------------------------------- sec fix 5 (audit 2026-12-15 H2): sealed snapshot images
+// Before: nothing protected the .ski header, the record headers or the chunk map. Someone who could write to a store (a USB
+// disk taken to another PC) could clear the "encrypted" flags, put in plain chunks of their own with matching CRC/XXH64 values
+// and SnapKit restored them onto C: as SYSTEM. Now every new image carries a SEAL in its header (in the old pad, so SnapKit
+// 0.3-0.7 and an old restore image still read new snapshots):
+//   SkSeal = "SKSEAL01" | ver 1 | offset + count of the RECORD TABLE | SHA-256 of that table | SHA-256 of the chunk map as stored
+//            | PC id + HMAC by this PC's seal key | HMAC by the snapshot's data key (encrypted images only)
+//   RECORD TABLE (after the chunk map, 48 bytes per stored record, in file order): chunk index | file offset | digest
+//            digest = SHA-256("SKREC1" | 24-byte record header | x),  x = SHA-256(stored bytes) for plain records,
+//            the 16-byte GCM tag for encrypted records (the tag already authenticates the bytes under the data key), nothing for
+//            zero records.
+//   Both HMACs cover SHA-256("SNAPKIT-SEAL-1" | the 4096-byte header) with the fields that SnapKit legitimately changes later
+//   blanked: the label, the "locked" bit, the password / recovery key slots (password change + reset re-write them; they are
+//   AES-GCM key wraps that check themselves), and the PC ids + all HMACs. Everything else - sizes, offsets, flags incl.
+//   "encrypted", ids, parent, map flags, the wrapped data key, table + map hashes - is covered.
+// Keys:
+//   PC seal key = HMAC(PC key, "SNAPKIT-SEAL-PC-1"), PC id = HMAC(PC key, "SNAPKIT-SEAL-PCID-1")[0..8). PC key = sec fix 3 key
+//     (from the admin-only machine.key; inside this PC's restore image as System32\snapkit-pc.key) -> Windows AND WinPE check.
+//   DK seal key = HMAC(data key, "SNAPKIT-SEAL-DK-1"). Encrypted snapshots are therefore checked on ANY PC that can open them
+//     (password, or this PC's recovery key) - a disk moved to a new PC, a new licence, a password reset: all still restore.
+// Trust levels (openImg): OK = our PC MAC right, or the DK MAC right after unlocking. BAD = a MAC with our PC id or the DK MAC is
+// wrong, or a table / map / record does not match its hash -> refused (exit 47), never overridable. OLD (no seal: made before
+// this fix) and OTHER PC (plain snapshot sealed by another PC) -> refused (exit 46) unless the user confirms: once with
+// --trust-unverified / SK_TRUST_UNVERIFIED=1 (boot screen, text menu), or for good with "snapkit trust" (window app button),
+// which re-checks every chunk and then seals the snapshot (and its parents) for this PC. Unsealed images are never the parent
+// of a new incremental snapshot.
+#pragma pack(push, 1)
+struct SkSeal {
+    char     magic[8];          // "SKSEAL01"
+    uint32_t ver;               // 1
+    uint32_t res0;
+    uint64_t tabOffset;         // record table: file offset
+    uint64_t tabCount;          // = storedChunks
+    uint8_t  tabHash[32];       // SHA-256 of the table bytes
+    uint8_t  mapHash[32];       // SHA-256 of the chunk map bytes as stored (zero when the image has no map)
+    uint8_t  pcId[8];           // which PC's seal key made macPc (zero = none)
+    uint8_t  macPc[32];
+    uint8_t  macDk[32];         // encrypted images: HMAC with the data-key seal key (zero = none)
+    uint8_t  pcId2[8];          // the PC that sealed it before ("snapkit trust" on a 2nd PC keeps the 1st PC's seal here)
+    uint8_t  macPc2[32];
+    uint8_t  reserved[48];
+};
+struct SealEnt { uint64_t index; uint64_t offset; uint8_t dig[32]; };
+#pragma pack(pop)
+static_assert(sizeof(SkSeal) == 256, "seal size");
+static_assert(sizeof(SealEnt) == 48, "seal table entry size");
+static const char* SEAL_MAGIC = "SKSEAL01";
+enum SealState { SS_LEGACY = 0, SS_OK = 1, SS_FOREIGN = 2, SS_BAD = 3 };
+enum AuthMode { AM_STRICT = 0, AM_LENIENT = 1, AM_OWN = 2 };   // OWN = sealed + checked only, even with --trust-unverified
+static const int SK_RC_UNSEALED = 46, SK_RC_TAMPERED = 47;
+static SkSeal sealGet(const SkHeader& H) { SkSeal s; memcpy(&s, H.seal, sizeof(s)); return s; }
+static void sealPut(SkHeader& H, const SkSeal& s) { memcpy(H.seal, &s, sizeof(s)); }
+static bool sealPresent(const SkHeader& H) { return memcmp(H.seal, SEAL_MAGIC, 8) == 0; }
+static const wchar_t* sealWord(int s) { return s == SS_OK ? L"ok" : s == SS_FOREIGN ? L"other" : s == SS_BAD ? L"bad" : L"old"; }
+static bool g_trustUnverified = false;
+static bool sealTrustOverride() {
+    if (g_trustUnverified) return true;
+    wchar_t b[8] = {0}; return GetEnvironmentVariableW(L"SK_TRUST_UNVERIFIED", b, 8) && b[0] == L'1' && b[1] == 0;
+}
+// the PC seal key + id (cached). Test builds: SK_TEST_SEAL_PC_KEY=<40-byte PC key file> plays "another PC".
+static int g_sealKeyState = -1; static uint8_t g_sealKey[32], g_sealId[8];
+static bool sealPcKey(uint8_t k[32], uint8_t id[8]) {
+    if (g_sealKeyState < 0) {
+        g_sealKeyState = 0;
+        uint8_t pk[32]; bool have = false;
+#if SK_BUILD_IS_TEST
+        std::wstring t = skEnv(L"SK_TEST_SEAL_PC_KEY");
+        if (!t.empty()) {
+            std::vector<uint8_t> b;
+            if (readBytes(t, b, 4096) && b.size() == 40 && memcmp(b.data(), PCKEY_MAGIC, 8) == 0) { memcpy(pk, b.data() + 8, 32); have = true; }
+        } else
+#endif
+        have = pcKey(pk);
+        if (have) {
+            uint8_t h[32]; const char* a = "SNAPKIT-SEAL-PC-1"; const char* b = "SNAPKIT-SEAL-PCID-1";
+            skc::hmacSha256(pk, 32, a, strlen(a), g_sealKey);
+            skc::hmacSha256(pk, 32, b, strlen(b), h); memcpy(g_sealId, h, 8);
+            g_sealKeyState = 1;
+        }
+        SecureZeroMemory(pk, 32);
+    }
+    if (g_sealKeyState == 1) { memcpy(k, g_sealKey, 32); memcpy(id, g_sealId, 8); }
+    return g_sealKeyState == 1;
+}
+static void sealDkKey(const uint8_t dk[32], uint8_t k[32]) { const char* a = "SNAPKIT-SEAL-DK-1"; skc::hmacSha256(dk, 32, a, strlen(a), k); }
+// digest of the header with the fields SnapKit changes later blanked (see the top of this part)
+static void sealCore(const SkHeader& H, uint8_t d[32]) {
+    std::unique_ptr<SkHeader> c(new SkHeader(H));
+    c->attrFlags &= ~HF_LOCKED;
+    memset(c->description, 0, sizeof(c->description));
+    memset(c->pwSalt, 0, sizeof(c->pwSalt)); c->pwIters = 0; memset(c->mkByPw, 0, sizeof(c->mkByPw));
+    memset(c->rkId, 0, sizeof(c->rkId)); memset(c->mkByRk, 0, sizeof(c->mkByRk));
+    SkSeal s = sealGet(*c); memset(s.pcId, 0, 8); memset(s.macPc, 0, 32); memset(s.macDk, 0, 32); memset(s.pcId2, 0, 8); memset(s.macPc2, 0, 32); sealPut(*c, s);
+    skc::Sha256 h; h.update("SNAPKIT-SEAL-1", 14); h.update(c.get(), sizeof(SkHeader)); h.final(d);
+}
+// header-only check with this PC's key: OK, BAD (our id, wrong MAC / unknown seal version), FOREIGN (other / no PC MAC), LEGACY
+static int sealCheckPc(const SkHeader& H) {
+    if (!sealPresent(H)) return SS_LEGACY;
+    SkSeal s = sealGet(H);
+    if (s.ver != 1) return SS_BAD;
+    uint8_t k[32], id[8];
+    if (!sealPcKey(k, id)) return SS_FOREIGN;
+    const uint8_t* mac = (!isZero(s.pcId, 8) && memcmp(id, s.pcId, 8) == 0) ? s.macPc : (!isZero(s.pcId2, 8) && memcmp(id, s.pcId2, 8) == 0) ? s.macPc2 : nullptr;
+    if (!mac) { SecureZeroMemory(k, 32); return SS_FOREIGN; }
+    uint8_t d[32], m[32]; sealCore(H, d); skc::hmacSha256(k, 32, d, 32, m); SecureZeroMemory(k, 32);
+    return skc::ctEqual(m, mac, 32) ? SS_OK : SS_BAD;
+}
+// with the data-key seal key (after unlocking): OK / BAD, FOREIGN when the seal has no DK MAC
+static int sealCheckDk(const SkHeader& H, const uint8_t kdk[32]) {
+    if (!sealPresent(H)) return SS_LEGACY;
+    SkSeal s = sealGet(H);
+    if (isZero(s.macDk, 32)) return SS_FOREIGN;
+    uint8_t d[32], m[32]; sealCore(H, d); skc::hmacSha256(kdk, 32, d, 32, m);
+    return skc::ctEqual(m, s.macDk, 32) ? SS_OK : SS_BAD;
+}
+// write the seal into H (table / map fields must be set by the caller): PC MAC when this PC has a key, DK MAC when kdk is given.
+// false = no MAC could be made at all (no PC key, plain image)
+// keepOther: the PC MAC already there (another PC's) moves to the second slot, so that PC still accepts the snapshot
+static bool sealMacs(SkHeader& H, const uint8_t* kdk, bool withPc = true, bool keepOther = false) {
+    SkSeal s = sealGet(H);
+    uint8_t oldId[8], oldMac[32]; memcpy(oldId, s.pcId, 8); memcpy(oldMac, s.macPc, 32);
+    memcpy(s.magic, SEAL_MAGIC, 8); s.ver = 1; s.res0 = 0;
+    memset(s.pcId, 0, 8); memset(s.macPc, 0, 32); memset(s.macDk, 0, 32); memset(s.pcId2, 0, 8); memset(s.macPc2, 0, 32); memset(s.reserved, 0, sizeof(s.reserved));
+    sealPut(H, s);
+    uint8_t d[32]; sealCore(H, d);
+    bool any = false; uint8_t k[32], id[8];
+    if (withPc && sealPcKey(k, id)) { memcpy(s.pcId, id, 8); skc::hmacSha256(k, 32, d, 32, s.macPc); SecureZeroMemory(k, 32); any = true; }
+    if (kdk) { skc::hmacSha256(kdk, 32, d, 32, s.macDk); any = true; }
+    if (keepOther && !isZero(oldId, 8) && memcmp(oldId, s.pcId, 8) != 0) { memcpy(s.pcId2, oldId, 8); memcpy(s.macPc2, oldMac, 32); }
+    sealPut(H, s);
+    return any;
+}
+// one record's digest (payload = the stored bytes as on disk; plainHash = SHA-256 of them when already computed)
+static void recDigest(const SkRecord& r, const uint8_t* payload, const uint8_t* plainHash, uint8_t out[32]) {
+    skc::Sha256 h; h.update("SKREC1", 6); h.update(&r, sizeof(r));
+    if (!(r.flags & F_ZERO) && r.storedSize) {
+        if (r.flags & F_ENC) { if (r.storedSize >= 16) h.update(payload + r.storedSize - 16, 16); }
+        else { uint8_t ph[32]; if (plainHash) memcpy(ph, plainHash, 32); else skc::sha256(payload, r.storedSize, ph); h.update(ph, 32); }
+    }
+    h.final(out);
+}
+// write the record table at the current file position; hash = SHA-256 of what was written
+static bool sealWriteTable(HANDLE h, const std::vector<SealEnt>& t, uint8_t hash[32]) {
+    skc::Sha256 s; const uint8_t* p = (const uint8_t*)t.data(); size_t left = t.size() * sizeof(SealEnt);
+    while (left) {
+        DWORD n = (DWORD)std::min<size_t>(left, 4u << 20);
+        s.update(p, n);
+        if (!writeAll(h, p, n)) return false;
+        p += n; left -= n;
+    }
+    s.final(hash);
+    return true;
+}
+// read + check the record table of a sealed image (H must already be trusted or at least structurally used as given)
+static bool sealLoadTable(HANDLE h, const SkHeader& H, uint64_t fileSize, std::vector<SealEnt>& t, std::wstring& err) {
+    SkSeal s = sealGet(H);
+    if (s.tabCount != H.storedChunks || s.tabCount > H.totalChunks || s.tabOffset < sizeof(SkHeader) || s.tabOffset > fileSize ||
+        s.tabCount > (s.tabOffset - sizeof(SkHeader)) / sizeof(SkRecord) ||
+        s.tabCount > (fileSize - s.tabOffset) / sizeof(SealEnt)) { err = L"the record table of the seal does not fit the file"; return false; }
+    t.resize((size_t)s.tabCount);
+    if (!t.empty() && (!seekTo(h, s.tabOffset) || !readAll(h, t.data(), (DWORD)(t.size() * sizeof(SealEnt))))) { err = L"cannot read the record table"; return false; }
+    uint8_t d[32]; skc::sha256(t.data(), t.size() * sizeof(SealEnt), d);
+    if (!skc::ctEqual(d, s.tabHash, 32)) { err = L"the record table does not match the seal"; return false; }
+    uint64_t limit = (H.mapFlags & MF_PRESENT) ? H.mapOffset : s.tabOffset;
+    if ((H.mapFlags & MF_PRESENT) && (H.mapOffset > s.tabOffset || H.mapStored > s.tabOffset - H.mapOffset)) { err = L"the chunk map does not fit the seal"; return false; }
+    uint64_t prev = 0;
+    for (auto& e : t) {
+        if (e.index >= H.totalChunks || e.offset < sizeof(SkHeader) || e.offset < prev || e.offset > limit || limit - e.offset < sizeof(SkRecord)) {
+            err = L"the record table has a bad entry"; return false;
+        }
+        prev = e.offset + sizeof(SkRecord);
+    }
+    return true;
+}
 // ---------------------------------------------------------------- 0.5b compression levels (zstd)
 static int levelValue(const std::wstring& name) {
     std::wstring n = lower(name);
@@ -2058,29 +2235,68 @@ static const wchar_t* decodeChunk(const SkHeader& H, skc::Gcm* gcm, const SkReco
 }
 
 // ---------------------------------------------------------------- 0.5b image files + parent chains
+static std::wstring dirOf(const std::wstring& p) { size_t i = p.find_last_of(L'\\'); return i == std::wstring::npos ? L"." : p.substr(0, i); }
+static std::wstring nameOf(const std::wstring& p) { size_t i = p.find_last_of(L'\\'); return i == std::wstring::npos ? p : p.substr(i + 1); }
 struct Img {
     std::wstring path; SkHeader H{}; HANDLE h = INVALID_HANDLE_VALUE;
     std::unique_ptr<skc::Gcm> gcm; bool enc = false;
     std::vector<std::pair<uint64_t, uint64_t>> recs;      // (chunk index, file offset of the record)
+    int seal = SS_LEGACY;                                  // sec fix 5: SS_OK / SS_LEGACY / SS_FOREIGN (SS_BAD never opens)
+    std::vector<uint8_t> dig;                              // sec fix 5: 32-byte digest per record (sealed images), parallel to recs
+    uint8_t kdk[32] = {0}; bool haveKdk = false;           // sec fix 5: data-key seal key (encrypted image, unlocked)
     uint64_t recEnd = sizeof(SkHeader);                    // file offset after the last record
     void close() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); h = INVALID_HANDLE_VALUE; }
-    ~Img() { close(); }
+    bool trusted() const { return seal == SS_OK; }
+    ~Img() { close(); SecureZeroMemory(kdk, 32); }
 };
-static bool openImg(const std::wstring& path, Img& im, std::wstring& err, bool unlock = true, bool scan = true) {
+static std::set<std::wstring> g_unsealedNoted;
+static bool sealRefuse(Img& im, std::wstring& err, const std::wstring& why) {     // sec fix 5: changed outside SnapKit
+    err = L"snapshot " + nameOf(im.path) + L" was CHANGED outside SnapKit (" + why + L") - it is not used. Take a new snapshot; keep this disk away from untrusted PCs.";
+    g_lastErr = SK_RC_TAMPERED; return false;
+}
+static bool openImg(const std::wstring& path, Img& im, std::wstring& err, bool unlock = true, bool scan = true, int mode = AM_STRICT) {
     im.path = path;
     im.h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
     if (im.h == INVALID_HANDLE_VALUE) { err = L"cannot open the snapshot file " + path; return false; }
     if (!readAll(im.h, &im.H, sizeof(im.H)) || memcmp(im.H.magic, SK_MAGIC, 8) || !knownVersion(im.H.version)) { err = L"not a SnapKit image: " + path; return false; }
     if (!im.H.complete) { err = L"image is incomplete: " + path; return false; }
+    // sec fix 5 (H2): the seal is checked before any other header field is trusted
+    im.seal = sealCheckPc(im.H);
+    if (im.seal == SS_BAD) return sealRefuse(im, err, L"the seal of this PC does not match");
     im.enc = (im.H.attrFlags & HF_ENCRYPTED) != 0;
     if (im.enc && unlock) {
         uint8_t dk[32];
         if (!unlockImage(im.H, dk, err)) { g_lastErr = 20; return false; }
         im.gcm.reset(new skc::Gcm());
-        bool ok = im.gcm->setKey(dk); SecureZeroMemory(dk, 32);
+        bool ok = im.gcm->setKey(dk);
+        sealDkKey(dk, im.kdk); im.haveKdk = true; SecureZeroMemory(dk, 32);
         if (!ok) { err = L"AES-GCM key setup failed"; return false; }
+        int ds = sealCheckDk(im.H, im.kdk);
+        if (ds == SS_BAD) return sealRefuse(im, err, L"the seal of the encryption key does not match");
+        if (ds == SS_OK) im.seal = SS_OK;              // checked with the data key: trusted on any PC that can open it
     }
-    if (scan) {
+    if (im.seal != SS_OK) {
+        bool allow = mode == AM_LENIENT || (mode == AM_STRICT && sealTrustOverride());
+        if (!allow) {
+            g_lastErr = SK_RC_UNSEALED;
+            err = L"snapshot " + nameOf(path) + (im.seal == SS_FOREIGN
+                ? L" was sealed on ANOTHER PC, so SnapKit cannot prove nobody changed it."
+                : L" has no seal (made by an older SnapKit), so SnapKit cannot prove nobody changed it.") +
+                L" If this disk was always in safe hands: 'snapkit trust <#>' (window app: Trust), or --trust-unverified for one restore.";
+            return false;
+        }
+        if (mode == AM_STRICT && g_unsealedNoted.insert(lower(path)).second)
+            epr(L"WARNING: %ls is not sealed by this PC (%ls) - used because you confirmed it.\n", nameOf(path).c_str(),
+                im.seal == SS_FOREIGN ? L"sealed on another PC" : L"older format");
+    }
+    if (scan && sealPresent(im.H)) {     // sec fix 5: records come from the sealed table, never from a walk over unchecked headers
+        LARGE_INTEGER fsz; GetFileSizeEx(im.h, &fsz);
+        std::vector<SealEnt> t; std::wstring why;
+        if (!sealLoadTable(im.h, im.H, (uint64_t)fsz.QuadPart, t, why)) return sealRefuse(im, err, why);
+        im.recs.reserve(t.size()); im.dig.resize(t.size() * 32);
+        for (size_t k = 0; k < t.size(); ++k) { im.recs.push_back({t[k].index, t[k].offset}); memcpy(&im.dig[k * 32], t[k].dig, 32); }
+        im.recEnd = sealGet(im.H).tabOffset;
+    } else if (scan) {
         uint64_t off = sizeof(SkHeader);
         LARGE_INTEGER fsz; GetFileSizeEx(im.h, &fsz);
         im.recs.reserve((size_t)im.H.storedChunks);
@@ -2098,8 +2314,17 @@ static bool openImg(const std::wstring& path, Img& im, std::wstring& err, bool u
 }
 static bool loadMap(Img& im, std::vector<MapEnt>& map, std::wstring& err) {
     if (!(im.H.mapFlags & MF_PRESENT) || im.H.mapRaw != im.H.totalChunks * sizeof(MapEnt)) { err = L"snapshot has no chunk map"; return false; }
+    if (sealPresent(im.H)) {             // sec fix 5: map must lie inside the file, before the record table
+        LARGE_INTEGER fsz; GetFileSizeEx(im.h, &fsz); SkSeal sl = sealGet(im.H);
+        if (im.H.mapOffset > sl.tabOffset || im.H.mapStored > sl.tabOffset - im.H.mapOffset || sl.tabOffset > (uint64_t)fsz.QuadPart)
+            return sealRefuse(im, err, L"the chunk map does not fit the seal");
+    }
     std::vector<uint8_t> st((size_t)im.H.mapStored);
     if (!seekTo(im.h, im.H.mapOffset) || (im.H.mapStored && !readAll(im.h, st.data(), (DWORD)st.size()))) { err = L"cannot read the chunk map"; return false; }
+    if (sealPresent(im.H)) {
+        uint8_t d[32]; skc::sha256(st.data(), st.size(), d);
+        if (!skc::ctEqual(d, sealGet(im.H).mapHash, 32)) return sealRefuse(im, err, L"the chunk map does not match the seal");
+    }
     if (im.H.mapFlags & MF_ENC) {
         if (!im.gcm || st.size() < 16) { err = L"chunk map is encrypted but no key"; return false; }
         uint8_t n[12]; chunkNonce(im.H, MAP_NONCE_INDEX, n);
@@ -2123,8 +2348,14 @@ static bool readRec(Img& im, uint64_t off, SkRecord& r, std::vector<uint8_t>& pa
     if (payload.size() < r.storedSize) payload.resize(im.H.chunkSize + MAX_STORED_EXTRA);
     return (r.flags & F_ZERO) || r.storedSize == 0 || readAll(im.h, payload.data(), r.storedSize);
 }
-static std::wstring dirOf(const std::wstring& p) { size_t i = p.find_last_of(L'\\'); return i == std::wstring::npos ? L"." : p.substr(0, i); }
-static std::wstring nameOf(const std::wstring& p) { size_t i = p.find_last_of(L'\\'); return i == std::wstring::npos ? p : p.substr(i + 1); }
+// sec fix 5: record k of a sealed image must match its digest in the sealed table (before it is decrypted / decoded)
+static const wchar_t* recVerify(const Img& im, size_t k, const SkRecord& r, const uint8_t* payload) {
+    if (im.dig.empty()) return nullptr;
+    if (k >= im.recs.size()) return L"record not in the sealed table";
+    uint8_t d[32]; recDigest(r, payload, nullptr, d);
+    if (!skc::ctEqual(d, &im.dig[k * 32], 32)) { g_lastErr = SK_RC_TAMPERED; return L"record CHANGED outside SnapKit (does not match the seal)"; }
+    return nullptr;
+}
 // find a snapshot by its id: its own store first, then every store
 static std::wstring findImageById(const uint8_t id[16], const std::wstring& preferDir) {
     std::vector<std::wstring> dirs{preferDir};
@@ -2140,16 +2371,17 @@ struct Chain {
     std::vector<MapEnt> map;                    // chunk map of the snapshot (empty for 0.4 / 0.5a images)
     std::vector<int16_t> src;                   // per chunk: index into imgs, -1 = not stored (unused chunk)
     std::vector<uint64_t> off;                  // per chunk: record offset in that image
+    std::vector<uint32_t> rk;                   // sec fix 5: per chunk: position of that record in its image (sealed table)
     const SkHeader& H() const { return imgs[0]->H; }
 };
-static bool buildChain(const std::wstring& path, Chain& c, std::wstring& err) {
+static bool buildChain(const std::wstring& path, Chain& c, std::wstring& err, int mode = AM_STRICT) {
     c.imgs.clear();
     c.imgs.emplace_back(new Img());
     Img& t = *c.imgs[0];
-    if (!openImg(path, t, err)) return false;
+    if (!openImg(path, t, err, true, true, mode)) return false;
     size_t total = (size_t)t.H.totalChunks;
-    c.src.assign(total, -1); c.off.assign(total, 0);
-    for (auto& r : t.recs) { c.src[(size_t)r.first] = 0; c.off[(size_t)r.first] = r.second; }
+    c.src.assign(total, -1); c.off.assign(total, 0); c.rk.assign(total, 0);
+    for (size_t k = 0; k < t.recs.size(); ++k) { auto& r = t.recs[k]; c.src[(size_t)r.first] = 0; c.off[(size_t)r.first] = r.second; c.rk[(size_t)r.first] = (uint32_t)k; }
     if (t.H.version != SK_VERSION3) return true;                 // 0.4 / 0.5a image: all its data is in the file
     if (!loadMap(t, c.map, err)) return false;
     size_t need = 0;
@@ -2165,12 +2397,12 @@ static bool buildChain(const std::wstring& path, Chain& c, std::wstring& err) {
         if (c.imgs.size() > 200) { err = L"parent chain is too long or loops"; return false; }
         c.imgs.emplace_back(new Img());
         Img& p = *c.imgs.back();
-        if (!openImg(pp, p, err)) return false;
+        if (!openImg(pp, p, err, true, true, mode)) return false;
         if (p.H.chunkSize != t.H.chunkSize || p.H.totalChunks != t.H.totalChunks) { err = L"parent snapshot does not match (different volume size)"; return false; }
         int16_t k = (int16_t)(c.imgs.size() - 1);
-        for (auto& r : p.recs) {
-            size_t i = (size_t)r.first;
-            if (c.src[i] < 0 && (c.map[i].flags & ME_USED)) { c.src[i] = k; c.off[i] = r.second; --need; }
+        for (size_t q = 0; q < p.recs.size(); ++q) {
+            auto& r = p.recs[q]; size_t i = (size_t)r.first;
+            if (c.src[i] < 0 && (c.map[i].flags & ME_USED)) { c.src[i] = k; c.off[i] = r.second; c.rk[i] = (uint32_t)q; --need; }
         }
         cur = &p;
     }
@@ -2181,6 +2413,7 @@ static const wchar_t* chainChunk(Chain& c, size_t i, std::vector<uint8_t>& paylo
     Img& im = *c.imgs[(size_t)c.src[i]];
     SkRecord r;
     if (!readRec(im, c.off[i], r, payload)) return L"cannot read the record";
+    if (const wchar_t* e = recVerify(im, c.rk[i], r, payload.data())) return e;   // sec fix 5
     if (r.index != i) return L"record index mismatch";
     if (const wchar_t* e = decodeChunk(im.H, im.gcm.get(), r, payload.data(), raw)) return e;
     rawSize = r.rawSize;
@@ -2512,8 +2745,8 @@ static std::vector<std::wstring> autoDrives() {          // drives chosen in set
 }
 
 // parallel zstd compression of a batch of chunks (zstd itself single-threaded; own worker threads)
-struct CSlot { uint64_t idx = 0; uint32_t n = 0, crc = 0; bool zero = false; uint8_t* raw = nullptr; uint8_t* cmp = nullptr; size_t clen = 0; };
-struct CBatch { CSlot* slots = nullptr; int count = 0, nthreads = 1, level = 7; ZSTD_CCtx** cctx = nullptr; size_t cap = 0; };
+struct CSlot { uint64_t idx = 0; uint32_t n = 0, crc = 0; bool zero = false; uint8_t* raw = nullptr; uint8_t* cmp = nullptr; size_t clen = 0; uint8_t ph[32]; };
+struct CBatch { CSlot* slots = nullptr; int count = 0, nthreads = 1, level = 7; ZSTD_CCtx** cctx = nullptr; size_t cap = 0; bool hashPlain = false; };
 struct CArg { CBatch* b; int tid; };
 static void compressRange(CBatch* b, int tid) {
     for (int i = tid; i < b->count; i += b->nthreads) {
@@ -2521,6 +2754,7 @@ static void compressRange(CBatch* b, int tid) {
         if (s.zero) { s.clen = 0; continue; }
         size_t r = ZSTD_compressCCtx(b->cctx[tid], s.cmp, b->cap, s.raw, s.n, b->level);
         s.clen = (ZSTD_isError(r) || r >= s.n) ? 0 : r;
+        if (b->hashPlain) skc::sha256(s.clen ? s.cmp : s.raw, s.clen ? s.clen : s.n, s.ph);   // sec fix 5: seal digest, in the worker threads
     }
 }
 static DWORD WINAPI compressThread(LPVOID p) { CArg* a = (CArg*)p; compressRange(a->b, a->tid); return 0; }
@@ -2555,7 +2789,9 @@ static bool pickParent(const std::wstring& dir, uint64_t serial, bool enc, const
     if (h.totalChunks != totalChunks || h.chunkSize != CHUNK) { why = L"the drive size changed"; return false; }
     if ((int)h.chainDepth + 1 > maxDepth) { why = L"a full snapshot is due (chain of " + std::to_wstring(h.chainDepth + 1) + L")"; return false; }
     std::wstring err;
-    if (!openImg(best->path, parent, err, true, false) || !loadMap(parent, pmap, err)) { why = L"parent not usable: " + err; return false; }
+    // sec fix 5: only a snapshot sealed by this PC (or checked with its data key) can be a parent; anything else -> full snapshot
+    if (sealCheckPc(h) != SS_OK && !(enc && sealPresent(h))) { why = L"the newest snapshot is not sealed by this PC (older format or another PC)"; return false; }
+    if (!openImg(best->path, parent, err, true, false, AM_OWN) || !loadMap(parent, pmap, err)) { why = L"parent not usable: " + err; return false; }
     return true;
 }
 
@@ -2906,10 +3142,12 @@ static int cmdCreate(const std::wstring& vol, const std::wstring& storeOpt, int 
         if (inc) { memcpy(H.parentId, parent.H.snapId, 16); H.parentTime = parent.H.createdFileTime; H.chainDepth = parent.H.chainDepth + 1; }
     }
     skc::Gcm gcm;
+    uint8_t kdkNew[32] = {0};            // sec fix 5: data-key seal key of this snapshot
     if (enc) {
         uint8_t dk[32];
         if (!skc::randomBytes(dk, 32) || !skc::randomBytes(H.noncePrefix, 4) || !skc::wrapKey(mk, dk, "SKDK", H.dkByMk) || !gcm.setKey(dk))
             die(L"set up encryption (CNG AES-GCM)");
+        sealDkKey(dk, kdkNew);                 // sec fix 5: the seal is also checkable with the data key (any PC that can open it)
         SecureZeroMemory(dk, 32); SecureZeroMemory(mk, 32);
         H.attrFlags |= HF_ENCRYPTED; H.encAlg = 1;
         memcpy(H.mkId, auth.mkId, 8);
@@ -2927,6 +3165,13 @@ static int cmdCreate(const std::wstring& vol, const std::wstring& storeOpt, int 
     std::vector<ZSTD_CCtx*> cctx((size_t)nthreads, nullptr);
     for (auto& c : cctx) { c = ZSTD_createCCtx(); if (!c) die(L"zstd context"); }
     CBatch batch; batch.slots = slots.data(); batch.nthreads = nthreads; batch.level = level; batch.cctx = cctx.data(); batch.cap = cap;
+    // sec fix 5 (H2): every record goes into the sealed record table (not for the old-format test hook, or SK_TEST_NO_SEAL=1)
+    bool sealIt = !legacy;
+#if SK_BUILD_IS_TEST
+    if (skEnv(L"SK_TEST_NO_SEAL") == L"1") { sealIt = false; pr(L"(test) SK_TEST_NO_SEAL=1: this snapshot gets no seal, like one made before sec fix 5\n"); }
+#endif
+    batch.hashPlain = sealIt && !enc;
+    std::vector<SealEnt> sealTab;
     ULONG wsBuf = 0, wsFrag = 0; void* ws = nullptr;
     if (legacy) { pWs(FMT_LZNT1, &wsBuf, &wsFrag); ws = bigAlloc(wsBuf ? wsBuf : 4096); }
     uint8_t* encBuf = (uint8_t*)bigAlloc(cap + MAX_STORED_EXTRA);
@@ -2952,6 +3197,7 @@ static int cmdCreate(const std::wstring& vol, const std::wstring& storeOpt, int 
                 if (!gcm.encrypt(nonce, aad, 16, encBuf, r.storedSize, encBuf + r.storedSize)) die(L"encrypt chunk");
                 r.storedSize += 16; payload = encBuf;
             }
+            if (sealIt) { SealEnt e; e.index = r.index; e.offset = bytesOut; recDigest(r, payload, (r.flags & (F_ZERO | F_ENC)) ? nullptr : sl.ph, e.dig); sealTab.push_back(e); }
             if (!writeAll(ho, &r, sizeof(r))) die(L"write record");
             if (r.storedSize && !writeAll(ho, payload, r.storedSize)) die(L"write data (store full?)");
             bytesOut += sizeof(r) + r.storedSize; ++stored;
@@ -3032,9 +3278,18 @@ static int cmdCreate(const std::wstring& vol, const std::wstring& storeOpt, int 
         H.mapOffset = bytesOut; H.mapStored = ml; H.mapRaw = raw;
         if (!writeAll(ho, mb.data(), (DWORD)ml)) die(L"write chunk map (store full?)");
         bytesOut += ml;
+        if (sealIt) { SkSeal sl = sealGet(H); skc::sha256(mb.data(), ml, sl.mapHash); sealPut(H, sl); }
         H.usedChunks = usedCount; H.inheritedChunks = inherited; H.excludedChunks = exclChunks;
     }
+    if (sealIt && !sameAsParent) {   // sec fix 5: record table after the map, then the seal (PC MAC + data-key MAC) in the header
+        SkSeal sl = sealGet(H); sl.tabOffset = bytesOut; sl.tabCount = sealTab.size();
+        if (!sealWriteTable(ho, sealTab, sl.tabHash)) die(L"write the record table (store full?)");
+        bytesOut += sealTab.size() * sizeof(SealEnt);
+        sealPut(H, sl);
+    }
     H.storedChunks = stored; H.storedBytes = bytesOut; H.complete = 1; ++g_licSnapsMade;
+    if (sealIt && !sameAsParent && !sealMacs(H, enc ? kdkNew : nullptr)) epr(L"WARNING: no seal key on this PC - the snapshot is not sealed.\n");
+    SecureZeroMemory(kdkNew, 32);
     if (!seekTo(ho, 0) || !writeAll(ho, &H, sizeof(H))) die(L"finalize header");
     FlushFileBuffers(ho);
     CloseHandle(ho);
@@ -3092,9 +3347,12 @@ static std::wstring pickImage(const std::vector<std::wstring>& dirs, const std::
 // equals the snapshot's chunk map entry (0.5b+ images) or its bytes equal the decoded chunk (older images), it is skipped.
 // Only differing chunks are written, so the result is the same as writing every chunk. --full writes every chunk.
 static uint64_t g_restWritten = 0, g_restTotal = 0, g_restBytes = 0;
-static bool processImage(const std::wstring& path, HANDLE hTarget, SkHeader* outH, bool delta = false) {
+static int g_procSeal = SS_LEGACY;   // sec fix 5: seal state of the snapshot processImage opened last (worst of its chain)
+static bool processImage(const std::wstring& path, HANDLE hTarget, SkHeader* outH, bool delta = false, int mode = AM_STRICT) {
     Chain c; std::wstring err;
-    if (!buildChain(path, c, err)) { epr(L"ERROR: %ls\n", err.c_str()); return false; }
+    g_procSeal = SS_LEGACY;
+    if (!buildChain(path, c, err, mode)) { epr(L"ERROR: %ls\n", err.c_str()); return false; }
+    g_procSeal = SS_OK; for (auto& im : c.imgs) if (im->seal != SS_OK) g_procSeal = im->seal;
     if (outH) *outH = c.H();
     if (c.imgs.size() > 1) pr(L"  incremental: uses %zu older snapshot(s) of the chain\n", c.imgs.size() - 1);
     const SkHeader& H = c.H();
@@ -3228,13 +3486,20 @@ static int cmdList(const std::wstring& storeOpt) {
         if (!isIncremental(h)) return 0;
         auto it = byId.find(std::string((const char*)h.parentId, 16)); return it == byId.end() ? 0 : it->second;
     };
-    if (g_opt.tsv) {      // machine readable (GUI): # date drive storedBytes label locked encrypted complete path kind parent# compression depth
+    // sec fix 5: seal column, header only (ok / old / other / bad; "pw" = encrypted + sealed elsewhere: checked when it is opened)
+    auto sealOfEntry = [](const SkHeader& h) -> std::wstring {
+        int s = sealCheckPc(h);
+        if (s == SS_FOREIGN && (h.attrFlags & HF_ENCRYPTED) && !isZero(sealGet(h).macDk, 32)) return L"pw";
+        return sealWord(s);
+    };
+    if (g_opt.tsv) {      // machine readable (GUI): # date drive storedBytes label locked encrypted complete path kind parent# compression depth origin seal
         for (size_t i = 0; i < imgs.size(); ++i) {
             auto& h = imgs[i].h;
             std::wstring comp = h.version == SK_VERSION3 ? L"zstd-" + std::to_wstring(h.compLevel) : L"lznt1";
-            pr(L"%zu\t%ls\t%ls\t%llu\t%ls\t%d\t%d\t%d\t%ls\t%ls\t%zu\t%ls\t%u\t%ls\n", i + 1, fmtTime(h.createdFileTime).c_str(), h.sourceLetter,
+            pr(L"%zu\t%ls\t%ls\t%llu\t%ls\t%d\t%d\t%d\t%ls\t%ls\t%zu\t%ls\t%u\t%ls\t%ls\n", i + 1, fmtTime(h.createdFileTime).c_str(), h.sourceLetter,
                (unsigned long long)h.storedBytes, h.description, (h.attrFlags & HF_LOCKED) ? 1 : 0, (h.attrFlags & HF_ENCRYPTED) ? 1 : 0,
-               h.complete ? 1 : 0, imgs[i].path.c_str(), kindOf(h).c_str(), parentNo(h), comp.c_str(), h.chainDepth, originName(h.origin));
+               h.complete ? 1 : 0, imgs[i].path.c_str(), kindOf(h).c_str(), parentNo(h), comp.c_str(), h.chainDepth, originName(h.origin),
+               sealOfEntry(h).c_str());
         }
         return 0;
     }
@@ -3244,9 +3509,12 @@ static int cmdList(const std::wstring& storeOpt) {
         auto& h = imgs[i].h;
         std::wstring type = kindOf(h);
         if (isIncremental(h)) { size_t p = parentNo(h); type = p ? L"inc<" + std::to_wstring(p) : L"inc<?"; }
-        pr(L"%2zu  %ls  %-5ls  %-10ls  %-8ls  %ls%ls%ls%ls\n", i + 1, fmtTime(h.createdFileTime).c_str(), h.sourceLetter,
+        std::wstring sl = sealOfEntry(h);
+        const wchar_t* st = sl == L"old" ? L"  [NOT SEALED: older format]" : sl == L"other" ? L"  [NOT SEALED: other PC]" :
+                            sl == L"bad" ? L"  [CHANGED OUTSIDE SNAPKIT - do not use]" : L"";
+        pr(L"%2zu  %ls  %-5ls  %-10ls  %-8ls  %ls%ls%ls%ls%ls\n", i + 1, fmtTime(h.createdFileTime).c_str(), h.sourceLetter,
                 gb(h.storedBytes).c_str(), type.c_str(), h.description, (h.attrFlags & HF_LOCKED) ? L"  [LOCKED]" : L"",
-                (h.attrFlags & HF_ENCRYPTED) ? L"  [ENCRYPTED]" : L"", h.complete ? L"" : L"  [INCOMPLETE]");
+                (h.attrFlags & HF_ENCRYPTED) ? L"  [ENCRYPTED]" : L"", h.complete ? L"" : L"  [INCOMPLETE]", st);
     }
     return 0;
 }
@@ -3254,6 +3522,9 @@ static int cmdVerify(const std::wstring& storeOpt, const std::wstring& sel) {
     std::wstring img = pickImage(readStores(storeOpt), sel);
     pr(L"Verifying %ls\n", img.c_str());
     bool ok = processImage(img, INVALID_HANDLE_VALUE, nullptr);
+    if (ok) pr(L"Seal: %ls\n", g_procSeal == SS_OK ? L"ok (sealed, not changed since it was made)" :
+                                g_procSeal == SS_FOREIGN ? L"NOT sealed by this PC (other PC) - content readable, used because you confirmed it" :
+                                L"NOT sealed (older format) - content readable, used because you confirmed it");
     pr(ok ? L"OK\n" : L"FAILED\n");
     return ok ? 0 : (g_lastErr ? g_lastErr : 8);
 }
@@ -3274,19 +3545,23 @@ static bool copyBytes(HANDLE from, uint64_t off, uint64_t n, HANDLE to, std::vec
 // needed), and the child then points to the parent's own parent. So children never break. 0 ok, 25 blocked.
 static int mergeIntoChild(const std::wstring& parentPath, const std::wstring& childPath, bool verbose) {
     Img P, C; std::wstring err;
-    if (!openImg(parentPath, P, err) || !openImg(childPath, C, err)) { epr(L"ERROR: cannot merge: %ls\n", err.c_str()); return 25; }
+    // sec fix 5: opened LENIENT (old / other-PC images still merge; a changed image refuses). The result is sealed for this PC
+    // only when both were trusted; otherwise it is written without a seal (it was not provable before either).
+    if (!openImg(parentPath, P, err, true, true, AM_LENIENT) || !openImg(childPath, C, err, true, true, AM_LENIENT)) { epr(L"ERROR: cannot merge: %ls\n", err.c_str()); return 25; }
+    const bool reseal = C.trusted() && P.trusted();
+    std::vector<SealEnt> tab;
     std::vector<MapEnt> cmap;
     if (!loadMap(C, cmap, err)) { epr(L"ERROR: cannot merge: %ls\n", err.c_str()); return 25; }
     std::vector<uint8_t> inC((size_t)C.H.totalChunks, 0);
     for (auto& r : C.recs) inC[(size_t)r.first] = 1;
     std::vector<std::pair<uint64_t, uint64_t>> need;     // parent records the child needs
-    std::map<uint64_t, uint64_t> last;
-    for (auto& r : P.recs) if (r.first < C.H.totalChunks && !inC[(size_t)r.first] && (cmap[(size_t)r.first].flags & ME_USED)) last[r.first] = r.second;
+    std::map<uint64_t, uint64_t> last;      // chunk index -> position of the record in P.recs
+    for (size_t q = 0; q < P.recs.size(); ++q) { auto& r = P.recs[q]; if (r.first < C.H.totalChunks && !inC[(size_t)r.first] && (cmap[(size_t)r.first].flags & ME_USED)) last[r.first] = q; }
     uint64_t extra = 0;
     std::vector<uint8_t> payload(P.H.chunkSize + MAX_STORED_EXTRA), raw(P.H.chunkSize), cmp(ZSTD_compressBound(P.H.chunkSize) + 64);
     for (auto& kv : last) {
-        SkRecord r; if (!seekTo(P.h, kv.second) || !readAll(P.h, &r, sizeof(r))) { epr(L"ERROR: cannot merge: parent unreadable\n"); return 25; }
-        need.push_back(kv); extra += sizeof(r) + r.storedSize + 16;
+        SkRecord r; if (!seekTo(P.h, P.recs[(size_t)kv.second].second) || !readAll(P.h, &r, sizeof(r))) { epr(L"ERROR: cannot merge: parent unreadable\n"); return 25; }
+        need.push_back(kv); extra += sizeof(r) + r.storedSize + 16 + sizeof(SealEnt);
     }
     LARGE_INTEGER csz; GetFileSizeEx(C.h, &csz);
     uint64_t want = (uint64_t)csz.QuadPart + extra + (16ull << 20);
@@ -3298,19 +3573,21 @@ static int mergeIntoChild(const std::wstring& parentPath, const std::wstring& ch
     std::wstring tmp = childPath + L".merge";
     HANDLE ho = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (ho == INVALID_HANDLE_VALUE) { epr(L"ERROR: cannot create %ls\n", tmp.c_str()); return 25; }
-    SkHeader H = C.H; H.complete = 0;
+    SkHeader H = C.H; H.complete = 0; memset(H.seal, 0, sizeof(H.seal));
     bool ok = writeAll(ho, &H, sizeof(H));
     uint64_t pos = sizeof(H); std::vector<uint8_t> buf;
-    for (auto& r : C.recs) {                      // the child's own records, unchanged
-        SkRecord rr; if (!seekTo(C.h, r.second) || !readAll(C.h, &rr, sizeof(rr))) { ok = false; break; }
-        ok = ok && copyBytes(C.h, r.second, sizeof(rr) + rr.storedSize, ho, buf);
-        pos += sizeof(rr) + rr.storedSize;
-        if (!ok) break;
+    for (size_t q = 0; q < C.recs.size() && ok; ++q) {   // the child's own records, unchanged (checked against its seal)
+        SkRecord rr;
+        if (!readRec(C, C.recs[q].second, rr, payload) || recVerify(C, q, rr, payload.data())) { ok = false; break; }
+        if (reseal) { SealEnt e; e.index = rr.index; e.offset = pos; if (!C.dig.empty()) memcpy(e.dig, &C.dig[q * 32], 32); else recDigest(rr, payload.data(), nullptr, e.dig); tab.push_back(e); }
+        ok = writeAll(ho, &rr, sizeof(rr)) && (!rr.storedSize || (rr.flags & F_ZERO) || writeAll(ho, payload.data(), rr.storedSize));
+        pos += sizeof(rr) + ((rr.flags & F_ZERO) ? 0 : rr.storedSize);
     }
     for (auto& kv : need) {
         if (!ok) break;
         SkRecord r;
-        if (!readRec(P, kv.second, r, payload)) { ok = false; break; }
+        size_t pq = (size_t)kv.second;
+        if (!readRec(P, P.recs[pq].second, r, payload) || recVerify(P, pq, r, payload.data())) { ok = false; break; }
         if (!(r.flags & F_ZERO) && (P.enc || C.enc)) {
             if (P.enc && C.enc) {                  // decrypt with the parent's key, encrypt with the child's key
                 uint32_t len = r.storedSize - 16; uint8_t n[12], aad[16];
@@ -3332,6 +3609,7 @@ static int mergeIntoChild(const std::wstring& parentPath, const std::wstring& ch
                 r = nr;
             }
         }
+        if (reseal) { SealEnt e; e.index = r.index; e.offset = pos; recDigest(r, payload.data(), nullptr, e.dig); tab.push_back(e); }
         ok = writeAll(ho, &r, sizeof(r)) && (!r.storedSize || (r.flags & F_ZERO) || writeAll(ho, payload.data(), r.storedSize));
         pos += sizeof(r) + ((r.flags & F_ZERO) ? 0 : r.storedSize);
     }
@@ -3340,12 +3618,21 @@ static int mergeIntoChild(const std::wstring& parentPath, const std::wstring& ch
         ok = copyBytes(C.h, C.H.mapOffset, C.H.mapStored, ho, buf);
         pos += C.H.mapStored;
     }
+    SkSeal sl{};
+    if (ok && reseal) {                           // sec fix 5: new record table (file order = offsets ascending)
+        std::sort(tab.begin(), tab.end(), [](const SealEnt& a, const SealEnt& b) { return a.offset < b.offset; });
+        sl = sealGet(C.H); sl.tabOffset = pos; sl.tabCount = tab.size();
+        ok = sealWriteTable(ho, tab, sl.tabHash);
+        pos += tab.size() * sizeof(SealEnt);
+    }
     if (ok) {
         H.storedChunks = C.recs.size() + need.size(); H.storedBytes = pos;
         memcpy(H.parentId, P.H.parentId, 16); H.parentTime = P.H.parentTime; H.chainDepth = P.H.chainDepth;
         H.inheritedChunks = H.inheritedChunks > need.size() ? H.inheritedChunks - need.size() : 0;
         if (isZero(H.parentId, 16)) H.inheritedChunks = 0;
         H.complete = 1;
+        if (reseal) { sealPut(H, sl); sealMacs(H, C.haveKdk ? C.kdk : nullptr); }   // the map hash stays (map copied unchanged)
+        else if (sealPresent(C.H) || sealPresent(P.H)) pr(L"note: %ls is written without a seal (it or the deleted snapshot was not sealed by this PC).\n", nameOf(childPath).c_str());
         ok = seekTo(ho, 0) && writeAll(ho, &H, sizeof(H)) && FlushFileBuffers(ho);
     }
     CloseHandle(ho);
@@ -3505,6 +3792,135 @@ static int checkStoreSpace(const std::wstring& dir, bool notify, bool print) {
     return 0;
 }
 
+
+// ---------------------------------------------------------------- sec fix 5 (H2): trust (seal for this PC) + trust-check
+// Re-checks every chunk of a snapshot that has no seal (older format) or a seal from another PC, then seals it for this PC:
+// old images get a record table appended after their last byte (SnapKit 0.3-0.7 never read past their own data) and the
+// seal written into the header pad; other-PC images keep their table and get this PC's MAC. A changed (BAD) image is never
+// sealed. Writes only into the snapshot file itself.
+static bool sealImageFile(const std::wstring& path, std::wstring& err) {
+    Img im;
+    if (!openImg(path, im, err, true, true, AM_LENIENT)) return false;
+    if (im.trusted()) return true;
+    std::vector<MapEnt> map;
+    bool hasMap = im.H.version == SK_VERSION3 && (im.H.mapFlags & MF_PRESENT);
+    if (hasMap && !loadMap(im, map, err)) return false;
+    std::vector<uint8_t> payload(im.H.chunkSize + MAX_STORED_EXTRA), raw(im.H.chunkSize);
+    std::vector<SealEnt> tab; tab.reserve(im.recs.size());
+    for (size_t q = 0; q < im.recs.size(); ++q) {      // full check first: every record decodes and matches the map
+        SkRecord r;
+        if (!readRec(im, im.recs[q].second, r, payload)) { err = L"cannot read a record"; return false; }
+        if (const wchar_t* e = recVerify(im, q, r, payload.data())) { err = e; return false; }
+        if (r.index != im.recs[q].first) { err = L"record index mismatch"; return false; }
+        SealEnt e; e.index = r.index; e.offset = im.recs[q].second;
+        if (!im.dig.empty()) memcpy(e.dig, &im.dig[q * 32], 32); else recDigest(r, payload.data(), nullptr, e.dig);
+        if (const wchar_t* x = decodeChunk(im.H, im.gcm.get(), r, payload.data(), raw.data())) { err = x; return false; }
+        if (!map.empty() && (xxh64(raw.data(), r.rawSize) != map[(size_t)r.index].hash || pCrc(0, raw.data(), r.rawSize) != map[(size_t)r.index].crc)) { err = L"fingerprint mismatch"; return false; }
+        tab.push_back(e);
+    }
+    SkHeader H = im.H; SkSeal sl = sealGet(H);
+    bool newTable = !sealPresent(H);
+    if (newTable) {
+        memset(&sl, 0, sizeof(sl));
+        if (hasMap) {
+            std::vector<uint8_t> st((size_t)im.H.mapStored);
+            if (!seekTo(im.h, im.H.mapOffset) || (im.H.mapStored && !readAll(im.h, st.data(), (DWORD)st.size()))) { err = L"cannot read the chunk map"; return false; }
+            skc::sha256(st.data(), st.size(), sl.mapHash);
+        }
+    }
+    uint8_t kdk[32] = {0}; bool haveKdk = im.haveKdk; if (haveKdk) memcpy(kdk, im.kdk, 32);
+    im.close();
+    DWORD attr = GetFileAttributesW(path.c_str());
+    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_READONLY)) SetFileAttributesW(path.c_str(), attr & ~FILE_ATTRIBUTE_READONLY);
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    bool ok = h != INVALID_HANDLE_VALUE;
+    SkHeader cur;
+    if (ok) ok = readAll(h, &cur, sizeof(cur)) && memcmp(&cur, &im.H, sizeof(cur)) == 0;     // unchanged since it was checked
+    if (ok && newTable) {
+        LARGE_INTEGER sz; ok = GetFileSizeEx(h, &sz) != 0;
+        if (ok) { sl.tabOffset = (uint64_t)sz.QuadPart; sl.tabCount = tab.size(); LARGE_INTEGER z; z.QuadPart = sz.QuadPart; ok = SetFilePointerEx(h, z, nullptr, FILE_BEGIN) && sealWriteTable(h, tab, sl.tabHash); }
+        if (ok) { ok = FlushFileBuffers(h) != 0; H.storedBytes = sl.tabOffset + tab.size() * sizeof(SealEnt); }
+    }
+    if (ok) {
+        sealPut(H, sl);
+        if (!sealMacs(H, haveKdk ? kdk : nullptr, true, !newTable)) { err = L"no seal key on this PC"; ok = false; }
+    }
+    if (ok) ok = seekTo(h, 0) && writeAll(h, &H, sizeof(H)) && FlushFileBuffers(h);
+    else if (err.empty()) err = L"cannot write the seal (file in use or changed meanwhile)";
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_READONLY)) SetFileAttributesW(path.c_str(), attr);
+    SecureZeroMemory(kdk, 32);
+    if (!ok && err.empty()) err = L"cannot write the seal";
+    return ok;
+}
+// the snapshot + every parent it is based on (incremental chain), newest first
+static std::vector<std::wstring> chainPaths(const std::wstring& path) {
+    std::vector<std::wstring> out{path}; SkHeader H;
+    std::wstring cur = path;
+    while (out.size() < 200) {
+        HANDLE h = CreateFileW(cur.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h == INVALID_HANDLE_VALUE) break;
+        bool ok = readAll(h, &H, sizeof(H)) && memcmp(H.magic, SK_MAGIC, 8) == 0; CloseHandle(h);
+        if (!ok || !isIncremental(H)) break;
+        std::wstring p = findImageById(H.parentId, dirOf(cur));
+        if (p.empty()) break;
+        bool seen = false; for (auto& o : out) if (_wcsicmp(o.c_str(), p.c_str()) == 0) seen = true;
+        if (seen) break;
+        out.push_back(p); cur = p;
+    }
+    return out;
+}
+// snapkit trust <#|file|all> [--store ..] [--yes]
+static int cmdTrust(const std::wstring& storeOpt, const std::wstring& sel, bool yes) {
+    if (int rc = requirePassword(L"trusting snapshots")) return rc;
+    std::vector<std::wstring> want;
+    if (lower(sel) == L"all") { for (auto& e : listImages(readStores(storeOpt))) if (e.h.complete) want.push_back(e.path); }
+    else for (auto& p : chainPaths(pickImage(readStores(storeOpt), sel))) want.push_back(p);
+    std::vector<std::wstring> todo; int bad = 0, already = 0;
+    std::set<std::wstring> seen;
+    for (auto& p : want) {
+        if (!seen.insert(lower(p)).second) continue;
+        Img im; std::wstring err; g_lastErr = 0;
+        if (!openImg(p, im, err, true, false, AM_LENIENT)) {
+            if (g_lastErr == SK_RC_TAMPERED) { ++bad; epr(L"REFUSED: %ls\n", err.c_str()); continue; }
+            epr(L"ERROR: %ls\n", err.c_str()); return g_lastErr ? g_lastErr : 8;
+        }
+        if (im.trusted()) { ++already; continue; }
+        todo.push_back(p);
+        pr(L"  %ls  (%ls)\n", nameOf(p).c_str(), im.seal == SS_FOREIGN ? L"sealed on another PC" : L"older format, no seal");
+    }
+    if (todo.empty()) {
+        pr(bad ? L"Nothing was trusted.\n" : L"Nothing to do: %d snapshot(s) already sealed by this PC.\n", already);
+        return bad ? SK_RC_TAMPERED : 0;
+    }
+    pr(L"%zu snapshot(s) above have no seal of this PC, so SnapKit cannot prove nobody changed them.\n"
+       L"Trust them only if the disk was always in safe hands. Every chunk is checked again, then they are sealed for this PC.\n", todo.size());
+    if (!yes) {
+        std::wstring ans;
+        if (!stdinIsConsole() || !readLineIn(L"Type YES to trust them: ", ans, false) || ans != L"YES") { epr(L"Not trusted (add --yes after checking).\n"); return SK_RC_UNSEALED; }
+    }
+    int done = 0, failed = 0;
+    for (auto& p : todo) {
+        std::wstring err; g_lastErr = 0;
+        pr(L"Checking + sealing %ls ... ", nameOf(p).c_str());
+        if (sealImageFile(p, err)) { ++done; pr(L"sealed\n"); auditWrite(L"trust", L"ok", L"sealed for this PC after the user confirmed  [" + nameOf(p) + L"]"); }
+        else { ++failed; pr(L"\n"); epr(L"ERROR: %ls not sealed: %ls\n", nameOf(p).c_str(), err.c_str()); if (g_lastErr == SK_RC_TAMPERED) ++bad; }
+    }
+    pr(L"%d snapshot(s) sealed for this PC%ls.\n", done, failed ? L", some could not be sealed (see above)" : L"");
+    return bad ? SK_RC_TAMPERED : failed ? 8 : 0;
+}
+// snapkit trust-check <#|file> : 0 = sealed (whole chain), 46 = not sealed by this PC (old / other PC), 47 = changed
+static int cmdTrustCheck(const std::wstring& storeOpt, const std::wstring& sel) {
+    std::wstring img = pickImage(readStores(storeOpt), sel);
+    Chain c; std::wstring err; g_lastErr = 0;
+    if (!buildChain(img, c, err, AM_LENIENT)) { epr(L"ERROR: %ls\n", err.c_str()); pr(L"SEAL=%ls\n", g_lastErr == SK_RC_TAMPERED ? L"bad" : L"unknown"); return g_lastErr ? g_lastErr : 8; }
+    int worst = SS_OK;
+    for (auto& im : c.imgs) { if (im->seal == SS_LEGACY) worst = SS_LEGACY; else if (im->seal == SS_FOREIGN && worst == SS_OK) worst = SS_FOREIGN; }
+    pr(L"SEAL=%ls\n", sealWord(worst));
+    if (worst == SS_OK) { pr(L"Sealed by this PC (or checked with its encryption key) - not changed since it was made.\n"); return 0; }
+    pr(L"NOT sealed by this PC (%ls). SnapKit cannot prove nobody changed it.\n", worst == SS_FOREIGN ? L"sealed on another PC" : L"older format");
+    return SK_RC_UNSEALED;
+}
 static int cmdVolumes() {
     if (g_opt.tsv) {
         for (auto& v : enumVolumes())
@@ -3593,6 +4009,7 @@ static int cmdInfo(const std::wstring& storeOpt, const std::wstring& sel) {
        H.version == SK_VERSION3 ? L"zstd" : L"lznt1", H.compLevel, (unsigned long long)(H.storedBytes >> 20),
        (unsigned long long)H.usedChunks, (unsigned long long)H.inheritedChunks, (unsigned long long)H.excludedChunks,
        (H.attrFlags & HF_ENCRYPTED) ? 1 : 0, (H.attrFlags & HF_LOCKED) ? 1 : 0, originName(H.origin));
+    pr(L"SEAL=%ls\n", sealWord(sealCheckPc(H)));     // sec fix 5: header check with this PC's key (encrypted other-PC: "other" until opened)
     return 0;
 }
 static int diskNumberOf(const std::wstring& volPathOrLetter) {
@@ -4029,13 +4446,15 @@ static int cmdStorePlan(std::vector<std::wstring> drives) {
 }
 static bool verifyOwn(const std::wstring& path, std::wstring& err) {
     Img im;
-    if (!openImg(path, im, err)) return false;
+    if (!openImg(path, im, err, true, true, AM_LENIENT)) return false;   // sec fix 5: a store move copies old / other-PC snapshots as they are
     std::vector<MapEnt> map;
     if (im.H.version == SK_VERSION3 && !loadMap(im, map, err)) return false;
     std::vector<uint8_t> payload(im.H.chunkSize + MAX_STORED_EXTRA), raw(im.H.chunkSize);
-    for (auto& r : im.recs) {
+    for (size_t q = 0; q < im.recs.size(); ++q) {
+        auto& r = im.recs[q];
         SkRecord rec;
         if (!readRec(im, r.second, rec, payload)) { err = L"cannot read a record"; return false; }
+        if (const wchar_t* e = recVerify(im, q, rec, payload.data())) { err = e; return false; }
         if (const wchar_t* e = decodeChunk(im.H, im.gcm.get(), rec, payload.data(), raw.data())) { err = e; return false; }
         if (!map.empty() && (xxh64(raw.data(), rec.rawSize) != map[(size_t)rec.index].hash || pCrc(0, raw.data(), rec.rawSize) != map[(size_t)rec.index].crc)) { err = L"fingerprint mismatch"; return false; }
     }
@@ -4300,9 +4719,12 @@ static int cmdVerifyAll(const std::wstring& storeOpt) {
         auto& e = imgs[i];
         pr(L"[%zu/%zu] %ls\n", i + 1, imgs.size(), e.path.c_str());
         g_lastErr = 0;
-        bool good = e.h.complete && processImage(e.path, INVALID_HANDLE_VALUE, nullptr);
+        // sec fix 5: old / other-PC snapshots are checked as far as they can be (LENIENT) and reported as not sealed, not failed
+        bool good = e.h.complete && processImage(e.path, INVALID_HANDLE_VALUE, nullptr, false, AM_LENIENT);
+        std::wstring sealNote = !good ? L"" : g_procSeal == SS_FOREIGN ? L"  (not sealed: other PC)" : g_procSeal == SS_LEGACY ? L"  (not sealed: older format)" : L"";
+        if (!sealNote.empty()) pr(L"%ls\n", sealNote.c_str());
         if (good) ++ok; else { ++bad; badList += L" " + nameOf(e.path); }
-        if (g_opt.logToFile) appendLog(L"verify.log", nowText() + (good ? L"  OK    " : L"  FAIL  ") + nameOf(e.path) + L"  " + e.h.sourceLetter + L"  " + e.h.description);
+        if (g_opt.logToFile) appendLog(L"verify.log", nowText() + (good ? L"  OK    " : L"  FAIL  ") + nameOf(e.path) + L"  " + e.h.sourceLetter + L"  " + e.h.description + sealNote);
     }
     std::wstring sum = L"verify-all: " + std::to_wstring(ok) + L" ok, " + std::to_wstring(bad) + L" failed (" + std::to_wstring(imgs.size()) + L" snapshots)";
     if (g_opt.logToFile) appendLog(L"verify.log", nowText() + L"  " + sum);
@@ -8434,6 +8856,7 @@ static int cmdCloud(const std::vector<std::wstring>& a, const std::wstring& stor
             chain.push_back(p);
         }
         std::wstring finalPath; int rc = 0;
+        std::vector<std::wstring> fetched;     // sec fix 5: only files that came from the (authenticated) cloud copy get sealed
         for (size_t j = chain.size(); j-- > 0 && !rc;) {
             const ClFile& x = f[chain[j]];
             std::wstring have;
@@ -8469,11 +8892,19 @@ static int cmdCloud(const std::vector<std::wstring>& a, const std::wstring& stor
             pr(L"  decrypted and checked (AES-256-GCM + SHA-256): %ls\n", dst.c_str());
             clAudit(L"download", 0, fromUtf8(x.name) + L" -> " + dst);
             if (j == 0) finalPath = dst;
+            fetched.push_back(dst);
         }
         if (rc) { clAudit(L"download", rc, a[1] + L" " + why); return rc; }
         pr(L"Verifying %ls\n", finalPath.c_str());
-        bool ok = processImage(finalPath, INVALID_HANDLE_VALUE, nullptr);
+        // sec fix 5: the cloud copy is authenticated (AES-GCM + HMAC under the cloud key), so a snapshot sealed on another PC
+        // (new PC restoring from Drive) or made before the seal is checked LENIENT and then sealed for this PC
+        bool ok = processImage(finalPath, INVALID_HANDLE_VALUE, nullptr, false, AM_LENIENT);
         if (!ok) { epr(L"FAILED: the downloaded snapshot does not verify.\n"); return g_lastErr ? g_lastErr : 8; }
+        if (g_procSeal != SS_OK) {
+            std::wstring serr; int n = 0;
+            for (auto& p : fetched) { if (!sealImageFile(p, serr)) { epr(L"WARNING: %ls could not be sealed for this PC (%ls).\n", nameOf(p).c_str(), serr.c_str()); break; } ++n; }
+            if (serr.empty() && n) pr(L"  sealed for this PC (the cloud copy was authenticated with your cloud key)\n");
+        }
         pr(L"OK - the snapshot is back in the local store. Restore it like any other ('snapkit list', then 'snapkit restore <#>').\n");
         return 0;
     }
@@ -10303,7 +10734,9 @@ L"                  [--tag manual|pre-install|scheduled]  (manual + pre-install:
 L"                  [--skip-if-unchanged]  (scheduled only: no new snapshot when nothing changed; config skipunchanged)\n"
 L"  snapkit list    [--store ...] [--tsv]          (Type: full / inc<parent#>; full* = older LZNT1 image)\n"
 L"  snapkit verify  <#|file>        snapkit verify-all [--log] [--notify]      snapkit verify-log [N]\n"
-L"  snapkit restore <#|file> [--target auto|<letter>] [--yes] [--no-keep] [--store ...]\n"
+L"  snapkit restore <#|file> [--target auto|<letter>] [--yes] [--no-keep] [--store ...] [--trust-unverified]\n"
+L"  snapkit trust <#|file|all> [--yes]   snapkit trust-check <#>   (seal: snapshots not sealed by this PC - older format or\n"
+L"                  another PC - are refused (exit 46) until trusted; a snapshot changed outside SnapKit is always refused (47))\n"
 L"  snapkit delete  <#|file>        (an incremental's parent is merged into it, nothing is lost)\n"
 L"  snapkit label   <#> \"text\"        snapkit lock <#>        snapkit unlock <#>\n"
 L"  snapkit files   <#> [path]         snapkit extract <#> <path> <dest>\n"
@@ -10430,6 +10863,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--clear-mounts") g_opt.clearMounts = true;
         else if (a == L"--undo") g_opt.undo = true;
         else if (a == L"--max-wait" && i + 1 < argc) g_opt.maxWait = _wtoi(argv[++i]);
+        else if (a == L"--trust-unverified") g_trustUnverified = true;   // sec fix 5: use an unsealed snapshot once (user confirmed)
         else if (a == L"--yes") yes = true;
         else if (a == L"--default") isDefault = true;
         else if (a == L"--usb") usb = true;
@@ -10471,6 +10905,8 @@ static int dispatch(const std::wstring& cmd, std::vector<std::wstring>& poss, co
     if (cmd == L"restore") { if (pos.empty()) { usage(); return 1; } return cmdRestore(store, pos, target, yes); }
     if (cmd == L"delete")  { if (pos.empty()) { usage(); return 1; } return cmdDelete(store, pos); }
     if (cmd == L"info")    { if (pos.empty()) { usage(); return 1; } return cmdInfo(store, pos); }
+    if (cmd == L"trust")   { if (pos.empty()) { usage(); return 1; } return cmdTrust(store, pos, yes); }          // sec fix 5
+    if (cmd == L"trust-check") { if (pos.empty()) { usage(); return 1; } return cmdTrustCheck(store, pos); }   // sec fix 5
     if (cmd == L"label")   { if (poss.size() < 2) { usage(); return 1; } return cmdLabel(store, pos, arg(1)); }
     if (cmd == L"lock" || cmd == L"unlock") { if (pos.empty()) { usage(); return 1; } return cmdLock(store, pos, cmd == L"lock"); }
     if (cmd == L"files")   { if (pos.empty()) { usage(); return 1; } return cmdFiles(store, pos, arg(1)); }

@@ -37,6 +37,12 @@ made for people who are not technical:
   by the engine (`snapkit menu-ask`), never by cmd. The restore system uses only snapshot stores registered to this PC
   (`store.sig`, signed with this PC's key that setup puts into the restore image); a USB stick or disk with a fake
   `auth.dat` is ignored. `snapkit store-register <X:>` registers an older extra store; `snapkit pc-key status` shows them.
+  Security fix 5 (sealed snapshots): every snapshot carries a seal (record table + chunk-map hash + HMAC by this PC's key,
+  and by the snapshot's own key when it is encrypted). A snapshot changed outside SnapKit is refused everywhere (exit 47).
+  One without this PC's seal (made by an older SnapKit, or a plain snapshot made on another PC) shows "not sealed": the
+  screen and the text menu ask before using it (window app: a Yes/No question that seals it with `snapkit trust <#>`;
+  command line: `--trust-unverified` once, or `snapkit trust <#|all> --yes`). Encrypted snapshots are checked with their
+  own key on any PC that can open them, so a disk moved to a new PC or a password reset needs no extra step.
 Mouse or keyboard (Tab, Enter, Esc = back); works from 640x480 up. Win32 + GDI only (skboot.exe), so it starts on the
 WinRE images of Windows 7 to 11, 32 and 64 bit. Setup copies this PC's own Arabic-capable fonts into the restore image,
 so Arabic never shows as boxes; if no such font is found, the Arabic button is switched off.
