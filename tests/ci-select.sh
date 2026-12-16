@@ -24,6 +24,8 @@
 #                                                  tsec9_update_image only (real install + old-style image + failure
 #                                                  injection + refresh; t07_online / tsec7_cert also run /update but are
 #                                                  not selected: test folder without boot entry / tiny image).
+#                                                  sec fix 10 (GUI "Trust this backup drive" = store-register) ->
+#                                                  tfix_storereg_gui (selftest sec10 lines + GUI hook on a folder store).
 #   "vss fix" (VSS snapshot-set fixes)          -> tests/tvss_*.ps1 + t06_clone (+ build + smoke)
 #   changed tests/t05b_X.ps1 / t05c_X / t06_X / tsecN_X -> that test
 #   nothing matched                             -> build + Windows smoke check only
@@ -58,6 +60,7 @@ else
   done < <(echo "$MSGS" | grep -oiE '(^|[^0-9.])(0\.5b|0\.5c|0\.6|0\.7) feature [0-9]+' | sed -E 's/^[^0-9]*//; s/ feature / /I')
   for sn in $(echo "$MSGS" | grep -oiE '(^|[^a-z])sec fix [0-9]+' | grep -oE '[0-9]+$'); do   # sn: add() uses $n itself
     for t in "${TSEC[@]}"; do case "$t" in sec${sn}_*) add "$t";; esac; done
+    [ "$sn" = 10 ] && add fix_storereg_gui   # sec fix 10: GUI button for store-register -> tests/tfix_storereg_gui.ps1 only
     [ "$sn" = 7 ] && add online   # sec fix 7: SnapKitSetup /update + signed update manifest checks (t07_online)
   done
   if echo "$MSGS" | grep -qiE '(^|[^a-z])vss fix'; then
@@ -67,7 +70,7 @@ else
   # test files changed by the head commit only (not the whole push range)
   if git cat-file -e "$AFTER~1^{commit}" 2>/dev/null; then
     add $(git diff --name-only "$AFTER~1" "$AFTER" | sed -nE 's#^tests/t0(5b|5c|6|7)_([A-Za-z0-9-]+)\.ps1$#\2#p')
-    add $(git diff --name-only "$AFTER~1" "$AFTER" | sed -nE 's#^tests/t((sec[0-9]+|vss)_[A-Za-z0-9-]+)\.ps1$#\1#p')
+    add $(git diff --name-only "$AFTER~1" "$AFTER" | sed -nE 's#^tests/t((sec[0-9]+|vss|fix)_[A-Za-z0-9-]+)\.ps1$#\1#p')
   fi
 fi
 names=$(echo $names | tr ' ' ',')

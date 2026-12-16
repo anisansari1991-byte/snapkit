@@ -89,6 +89,8 @@ enum Str {
     S_UNSAFE_ITEM, S_UNSAFE_MSG,
     // sec fix 9: restore system (boot entry) updated by SnapKitSetup /update
     S_IMG_UPDATED, S_IMG_FAILED,
+    // sec fix 10: "Trust this backup drive" (snapkit store-register from the window app)
+    S_TRUST_STORE, S_TRUST_WHERE, S_TRUST_CONFIRM, S_TRUST_WORKING, S_TRUST_OK, S_TRUST_NOT_STORE, S_TRUST_ADMIN, S_TRUST_PW, S_TRUST_FAIL,
     S_COUNT
 };
 struct StrRow { Str id; const wchar_t* en; const wchar_t* ar; };
@@ -486,6 +488,16 @@ static const StrRow STRINGS[] = {
                     L"قام SnapKit أيضاً بتحديث نظام الاستعادة على هذا الجهاز (شاشة \"SnapKit Restore\" التي يمكنك فتحها عند بدء تشغيل الجهاز) ليحصل على أحدث حماية.\n\nإذا كنت قد صنعت قرص USB للإنقاذ من SnapKit من قبل، فيرجى صنعه مرة أخرى: القرص القديم ما زال يستعيد، لكنه لا يملك الحماية الجديدة.\n\nSnapKit - تطوير أنيس أنصاري - Developed by Anis Ansari - anis.ansari1991@gmail.com"},
     {S_IMG_FAILED, L"SnapKit was updated, but its restore system on this PC could NOT be updated (%ls).\n\nThe previous restore system is kept and still works. SnapKit tries again at the next update. If this message comes back, please contact anis.ansari1991@gmail.com.\n\nSnapKit - Developed by Anis Ansari",
                    L"تم تحديث SnapKit، لكن تعذّر تحديث نظام الاستعادة على هذا الجهاز.\n\nتم الإبقاء على نظام الاستعادة السابق وما زال يعمل. سيحاول SnapKit مرة أخرى في التحديث القادم. إذا ظهرت هذه الرسالة مرة أخرى، يرجى التواصل مع anis.ansari1991@gmail.com.\n\nSnapKit - تطوير أنيس أنصاري - Developed by Anis Ansari"},
+    {S_TRUST_STORE, L"Trust this backup drive", L"الوثوق بقرص النسخ هذا"},
+    {S_TRUST_WHERE, L"Drive letter or folder of your backup drive (USB disk or NAS), for example E:", L"حرف القرص أو مجلد قرص النسخ الاحتياطي (قرص USB أو NAS)، مثلاً E:"},
+    {S_TRUST_CONFIRM, L"Trust %ls? Only do this if the backup drive is yours: the restore screen of this PC will then use its snapshots.",
+                      L"هل تريد الوثوق بـ %ls؟ افعل ذلك فقط إذا كان قرص النسخ ملكك: ستستخدم شاشة الاستعادة في هذا الجهاز لقطاته."},
+    {S_TRUST_WORKING, L"Trusting the backup drive...", L"جارٍ الوثوق بقرص النسخ..."},
+    {S_TRUST_OK, L"Done. This PC now trusts the backup drive %ls; its restore screen can use it.", L"تم. أصبح هذا الجهاز يثق بقرص النسخ %ls، ويمكن لشاشة الاستعادة استخدامه."},
+    {S_TRUST_NOT_STORE, L"%ls is not a SnapKit backup drive, or it could not be marked. Check the drive and try again.", L"%ls ليس قرص نسخ SnapKit، أو تعذّر تمييزه. تحقق من القرص وحاول مرة أخرى."},
+    {S_TRUST_ADMIN, L"Please start SnapKit as Administrator to trust a backup drive.", L"يرجى تشغيل SnapKit كمسؤول للوثوق بقرص نسخ."},
+    {S_TRUST_PW, L"The restore password is needed to trust a backup drive.", L"كلمة مرور الاستعادة مطلوبة للوثوق بقرص نسخ."},
+    {S_TRUST_FAIL, L"The backup drive could not be trusted (code %d).", L"تعذّر الوثوق بقرص النسخ (الرمز %d)."},
 };
 static int g_lang = 0;                       // 0 English, 1 Arabic
 static const wchar_t* T(Str id) {
@@ -1202,12 +1214,12 @@ static std::wstring healthText(const std::wstring& st) {
 // Stores: list (with NAS + per-drive map), move store (copy + verify), add NAS, cross-store plan, space check, disks
 struct StoresUi { HWND d = nullptr, list = nullptr; std::vector<std::wstring> paths; };
 static HWND buildStoresDialog(DlgState& st, StoresUi& ui) {
-    int W = 900, H = 470;
+    int W = 1080, H = 470;
     ui.d = newDialog(g_main, T(S_STORES_TITLE), W, H, &st);
     ui.list = addList(ui.d, 12, 12, W - 24, H - 110, {{S_COL_STORE, 300}, {S_COL_FREE, 90}, {S_COL_SNAPS, 80}, {S_COL_KIND, 70}, {S_COL_FOR, 90}, {S_DEFAULT_MARK, 80}});
     addCtl(ui.d, L"STATIC", T(S_FOOTER), 0, 12, H - 92, W - 24, 20, -1);
-    const std::pair<int, Str> btns[] = { {300, S_MOVE_STORE}, {301, S_ADD_NAS}, {302, S_PLAN}, {303, S_SPACE}, {304, S_DISKS}, {305, S_CLONE}, {306, S_HWFIX}, {IDCANCEL, S_CLOSE} };
-    int x = 12, bw = (W - 24 - 7 * 8) / 8;
+    const std::pair<int, Str> btns[] = { {300, S_MOVE_STORE}, {301, S_ADD_NAS}, {302, S_PLAN}, {303, S_SPACE}, {304, S_DISKS}, {305, S_CLONE}, {306, S_HWFIX}, {307, S_TRUST_STORE}, {IDCANCEL, S_CLOSE} };
+    int x = 12, bw = (W - 24 - 8 * 8) / 9;
     for (auto& b : btns) { addCtl(ui.d, L"BUTTON", T(b.second), WS_TABSTOP, x, H - 50, bw, 32, b.first); x += bw + 8; }
     return ui.d;
 }
@@ -1221,6 +1233,33 @@ static void loadStores(StoresUi& ui) {
     }
     listSet(ui.list, rows);
 }
+// sec fix 10: "Trust this backup drive" = snapkit store-register <X:|folder> (signs the store with this PC's key so the
+// restore system uses it). The engine does all the work; this only asks, runs it and turns the exit code into words.
+static std::wstring storeRegText(int rc, const std::wstring& where) {
+    if (rc == 0) return F(S_TRUST_OK, where.c_str());
+    if (rc == 4) return F(S_TRUST_NOT_STORE, where.c_str());
+    if (rc == 5) return T(S_TRUST_ADMIN);
+    if (rc == 20) return T(S_TRUST_PW);
+    return F(S_TRUST_FAIL, rc);
+}
+static int runStoreRegister(const std::wstring& where, const EnvList& env, std::wstring& out) {
+    int rc = runEngine(L"store-register " + quoteArg(where), out, env);
+    appendLog(L"> snapkit store-register " + where); appendLog(out);
+    return rc;
+}
+static void actTrustStore(HWND h, const std::wstring& selected) {
+    std::vector<std::wstring> v;
+    if (formDialog(h, T(S_TRUST_STORE), T(S_TRUST_WHERE), {{T(S_PATH), false, selected}}, v) != IDOK || v.empty() || v[0].empty()) return;
+    std::wstring where = v[0];
+    if (msg(h, F(S_TRUST_CONFIRM, where.c_str()), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
+    EnvList env;
+    if (!passwordEnv(h, env)) return;
+    SendMessageW(g_status, SB_SETTEXTW, 0, (LPARAM)T(S_TRUST_WORKING));
+    std::wstring o; HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
+    int rc = runStoreRegister(where, env, o); SetCursor(old);
+    SendMessageW(g_status, SB_SETTEXTW, 0, (LPARAM)(rc ? F(S_FAILED, rc) : std::wstring(T(S_READY))).c_str());
+    msg(h, storeRegText(rc, where) + L"\n\n" + T(S_FOOTER), rc ? MB_ICONERROR : MB_ICONINFORMATION);
+}
 static void actStores() {
     DlgState st; StoresUi ui;
     buildStoresDialog(st, ui);
@@ -1229,6 +1268,7 @@ static void actStores() {
         if (id < 300) return true;
         int sel = ListView_GetNextItem(ui.list, -1, LVNI_SELECTED);
         std::wstring o; int rc = 0;
+        if (id == 307) { actTrustStore(h, sel >= 0 && sel < (int)ui.paths.size() ? ui.paths[(size_t)sel] : L""); loadStores(ui); return false; }
         if (id == 300) {
             if (sel < 0 || sel >= (int)ui.paths.size()) { msg(h, T(S_SELECT_STORE), MB_ICONINFORMATION); return false; }
             std::vector<std::wstring> v;
@@ -2253,6 +2293,13 @@ static int selftest(const std::wstring& logPath) {
           HWND mv = GetDlgItem(d, 300), nas = GetDlgItem(d, 301), plan = GetDlgItem(d, 302), sp = GetDlgItem(d, 303);
           check((std::wstring(L"0.5b: Stores dialog (move, NAS, cross-store plan, space) - ") + L_).c_str(),
                 d && mv && nas && plan && sp && text(mv) == T(S_MOVE_STORE) && text(plan) == T(S_PLAN) && colCount(ui.list) == 6 && isRtl(d) == rtlWant);
+          HWND tr = GetDlgItem(d, 307);   // sec fix 10
+          check((std::wstring(L"sec10: Stores dialog has \"Trust this backup drive\" button - ") + L_).c_str(),
+                tr && text(tr) == (lang ? STRINGS[S_TRUST_STORE].ar : STRINGS[S_TRUST_STORE].en) && isRtl(tr) == rtlWant);
+          check((std::wstring(L"sec10: trust messages for exit 0/4/5/20/other - ") + L_).c_str(),
+                storeRegText(0, L"E:").find(L"E:") != std::wstring::npos && storeRegText(4, L"E:").find(L"E:") != std::wstring::npos &&
+                storeRegText(5, L"E:") == T(S_TRUST_ADMIN) && storeRegText(20, L"E:") == T(S_TRUST_PW) && storeRegText(9, L"E:").find(L"9") != std::wstring::npos &&
+                F(S_TRUST_CONFIRM, L"E:").find(L"E:") != std::wstring::npos);
           DestroyWindow(d); }
         if (lang == 1) check(L"0.5b: Arabic text on new buttons", text(btnOf(S_SETTINGS)) == STRINGS[S_SETTINGS].ar && text(btnOf(S_HEALTH)) == STRINGS[S_HEALTH].ar);
     }
@@ -2539,10 +2586,12 @@ static int selftest(const std::wstring& logPath) {
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int show) {
     trace(std::wstring(L"start: ") + GetCommandLineW());
     int argc = 0; LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    std::wstring selfLog; int lang = -1;
+    std::wstring selfLog, storeRegWhere, storeRegLog; int lang = -1;
     for (int i = 1; i < argc; ++i) {
         std::wstring a = argv[i];
         if (a == L"--selftest") { g_selftest = true; if (i + 1 < argc && argv[i + 1][0] != L'-') selfLog = argv[++i]; }
+        else if (a == L"--test-store-register" && i + 1 < argc) { storeRegWhere = argv[++i]; g_selftest = true; }
+        else if (a == L"--log" && i + 1 < argc) storeRegLog = argv[++i];
         else if (a == L"--lang" && i + 1 < argc) { std::wstring v = argv[++i]; lang = (v == L"ar") ? 1 : 0; }
     }
     if (lang < 0) {
@@ -2573,11 +2622,27 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int show) {
     trace(L"main window created");
     buildControls();
     trace(L"controls built");
-    if (g_selftest) {
+    if (g_selftest && storeRegWhere.empty()) {
         if (selfLog.empty()) { wchar_t t[MAX_PATH]; GetTempPathW(MAX_PATH, t); selfLog = std::wstring(t) + L"snapkit-gui-selftest.txt"; }
         trace(L"selftest log: " + selfLog);
         int rc = selftest(selfLog);
         trace(L"selftest rc=" + std::to_wstring(rc));
+        DestroyWindow(g_main);
+        return rc;
+    }
+    // sec fix 10 test hook: SnapKit.exe --test-store-register <X:|folder> [--log f] runs the same engine call as the
+    // "Trust this backup drive" button (password from SK_PASSWORD when one is set), writes the EN + AR message, exits rc.
+    if (!storeRegWhere.empty()) {
+        std::wstring o; EnvList env;
+        int rc = runStoreRegister(storeRegWhere, env, o);
+        std::wstring t = L"rc=" + std::to_wstring(rc) + L"\r\nengine: " + o + L"\r\n";
+        g_lang = 0; t += L"EN: " + storeRegText(rc, storeRegWhere) + L"\r\n";
+        g_lang = 1; t += L"AR: " + storeRegText(rc, storeRegWhere) + L"\r\n";
+        t += std::wstring(L"button EN: ") + STRINGS[S_TRUST_STORE].en + L"\r\nbutton AR: " + STRINGS[S_TRUST_STORE].ar + L"\r\n";
+        if (!storeRegLog.empty()) {
+            HANDLE lf = CreateFileW(storeRegLog.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, 0, nullptr);
+            if (lf != INVALID_HANDLE_VALUE) { std::string u = "\xEF\xBB\xBF" + toUtf8(t); DWORD wr; WriteFile(lf, u.data(), (DWORD)u.size(), &wr, nullptr); CloseHandle(lf); }
+        }
         DestroyWindow(g_main);
         return rc;
     }
