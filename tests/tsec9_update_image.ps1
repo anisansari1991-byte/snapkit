@@ -135,6 +135,7 @@ $rf = Run $setup @('/refreshimage') $null 900
 Result 'sec9: /refreshimage on a current image: nothing to do, image unchanged' ($rf.code -eq 0 -and $rf.out -match 'already has SnapKit' -and (WimHash $wim) -eq $newSha) ("exit=$($rf.code) {0:N0}s" -f ((Get-Date)-$t0).TotalSeconds)
 
 # ---- F. a new Rescue USB gets the new image (make-rescue-usb.cmd copies it with copy-boot)
+New-Item -ItemType Directory -Force "$ud\usb" | Out-Null   # copy-boot writes into an existing drive / folder (the USB's FAT32 part)
 $rb = Run "$ip\snapkit64.exe" @('copy-boot', "$ud\usb")
 Result 'sec9: Rescue USB builder output (copy-boot) = the refreshed image' ($rb.code -eq 0 -and (WimHash "$ud\usb\sources\boot.wim") -eq $newSha)
 
