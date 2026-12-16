@@ -923,23 +923,25 @@ static int doUpdate(wstring dir) {
         {IDR_SNAPKIT32, L"snapkit32.exe", true}, {IDR_SNAPKIT64, L"snapkit64.exe", true}, {IDR_GUI, L"SnapKit.exe", true},
         {IDR_SNAPNOW, L"snapshot-now.cmd", false}, {IDR_DAILY, L"schedule-daily.cmd", false}, {IDR_UNINSTALL, L"uninstall.cmd", false},
         {IDR_MAKEUSB, L"make-rescue-usb.cmd", false} };   // sec fix 7: trust-cert.cmd + SnapKit.cer no longer shipped
-    std::vector<wstring> done;   // names whose old copy is now <name>.old
+    std::vector<std::pair<wstring, wstring>> done;   // (name, where its old copy is now: <name>.old or <name>.<random>.old)
     bool ok = true;
     for (auto& f : files) {
         wstring cur = dir + L"\\" + f.name, nw = cur + L".new", old = cur + L".old";
         if (!f.always && !exists(cur)) continue;
         DeleteFileW(nw.c_str());   // sec fix 2: written fresh and checked against the copy inside this exe before it replaces anything
         if (!extractChecked(f.id, nw, nullptr)) { wprintf(L"  ! could not unpack %ls\n", f.name); DeleteFileW(nw.c_str()); ok = false; break; }
-        DeleteFileW(old.c_str());
+        // sec fix 9: a running old copy from an earlier update this session (LAN agent, tray) cannot be deleted or
+        // replaced until a restart - the next old copy then gets its own name (two updates without a restart used to fail 12)
+        if (!DeleteFileW(old.c_str()) && exists(old)) old = cur + L"." + randHex(4) + L".old";
         bool had = exists(cur), moved = false;
         for (int t = 0; t < 20 && had && !moved; ++t) { moved = MoveFileExW(cur.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING) != 0; if (!moved) Sleep(500); }
         if (had && !moved) { wprintf(L"  ! %ls is in use and could not be replaced (error %lu)\n", f.name, GetLastError()); DeleteFileW(nw.c_str()); ok = false; break; }
         if (!MoveFileExW(nw.c_str(), cur.c_str(), MOVEFILE_REPLACE_EXISTING)) { wprintf(L"  ! could not put the new %ls in place\n", f.name); if (moved) MoveFileExW(old.c_str(), cur.c_str(), MOVEFILE_REPLACE_EXISTING); ok = false; break; }
-        done.push_back(f.name);
+        done.push_back({f.name, old});
         wprintf(L"  updated %ls\n", f.name);
     }
     if (!ok) {
-        for (auto& n : done) { wstring cur = dir + L"\\" + n; MoveFileExW((cur + L".old").c_str(), cur.c_str(), MOVEFILE_REPLACE_EXISTING); }
+        for (auto& n : done) { wstring cur = dir + L"\\" + n.first; MoveFileExW(n.second.c_str(), cur.c_str(), MOVEFILE_REPLACE_EXISTING); }
         wprintf(L"  ! Update stopped - the previous SnapKit files were put back. Nothing else was changed.\n");
         return 12;
     }
@@ -954,7 +956,7 @@ static int doUpdate(wstring dir) {
         if (crc) wprintf(L"  ! the old SnapKit certificate could not be removed everywhere (code %lu) - run \"snapkit cert-clean\" as administrator.\n", crc);
     }
     for (auto& n : done) {   // old copies: delete now, or at the next restart when still running
-        wstring old = dir + L"\\" + n + L".old";
+        const wstring& old = n.second;
         if (!DeleteFileW(old.c_str())) MoveFileExW(old.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
     }
     std::string v = "0.7\r\n"; HANDLE h = CreateFileW((dir + L"\\version.txt").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
