@@ -1837,7 +1837,8 @@ struct SkSafeDir {
 static uint64_t g_unsafeRefused = 0;
 static void skRefuse(const std::wstring& shown, const std::wstring& why) {
     ++g_unsafeRefused;
-    epr(L"REFUSED %ls: %ls - nothing written there (snapshot may be crafted)\n", skShowName(shown).c_str(), why.c_str());
+    std::wstring sh = shown; for (auto& c : sh) if (c < 0x20) c = L'?';   // callers build "shown" from skShowName'd names
+    epr(L"REFUSED %ls: %ls - nothing written there (snapshot may be crafted)\n", sh.c_str(), why.c_str());
 }
 
 // ---------------------------------------------------------------- sec fix 3 (audit 2026-12-15 H3): verified stores + boot command-prompt gate
@@ -4800,34 +4801,35 @@ struct ExtractStats { uint64_t files = 0, dirs = 0, bytes = 0, skipped = 0, refu
 static void extractNode(skntfs::Volume& v, uint64_t rec, const std::wstring& shownPath, SkSafeDir& sd, const std::wstring& rel, ExtractStats& st, int depth) {
     skntfs::Entry e;
     if (!v.info(rec, e)) return;
-    if (depth > 256) { epr(L"SKIPPED %ls: folders nested deeper than 256 levels\n", skShowName(shownPath).c_str()); ++st.skipped; return; }
+    if (depth > 256) { epr(L"SKIPPED %ls: folders nested deeper than 256 levels\n", shownPath.c_str()); ++st.skipped; return; }
     if (e.dir) {
-        if (e.reparse) { epr(L"SKIPPED %ls: junction / folder link\n", skShowName(shownPath).c_str()); ++st.skipped; return; }
+        if (e.reparse) { epr(L"SKIPPED %ls: junction / folder link\n", shownPath.c_str()); ++st.skipped; return; }
         if (!sd.mkdirs(rel)) {
-            if (sd.refused) { skRefuse(shownPath, sd.why); ++st.refused; } else { epr(L"SKIPPED %ls: %ls\n", skShowName(shownPath).c_str(), sd.why.c_str()); ++st.skipped; }
+            if (sd.refused) { skRefuse(shownPath, sd.why); ++st.refused; } else { epr(L"SKIPPED %ls: %ls\n", shownPath.c_str(), sd.why.c_str()); ++st.skipped; }
             return;
         }
         ++st.dirs;
         for (auto& c : v.children(rec)) {
-            std::wstring nm = wof(c.name), sp = shownPath + L"\\" + nm;
+            std::wstring nm = wof(c.name), sp = shownPath + L"\\" + skShowName(nm);
             std::wstring why;
-            if (c.unsafe || !skSafeNameW(nm, &why)) { skRefuse(sp, L"unsafe name (" + (why.empty() ? std::wstring(L"not a valid Windows name") : why) + L")"); ++st.refused; continue; }
+            bool ok = skSafeNameW(nm, &why);
+            if (!ok || c.unsafe) { skRefuse(sp, L"unsafe name (" + (why.empty() ? std::wstring(L"not a valid Windows name") : why) + L")"); ++st.refused; continue; }
             extractNode(v, c.rec, sp, sd, rel.empty() ? nm : rel + L"\\" + nm, st, depth + 1);
         }
         return;
     }
-    if (e.reparse) { epr(L"SKIPPED %ls: unsupported: reparse point (symbolic link, junction, WOF-compressed or deduplicated file)\n", skShowName(shownPath).c_str()); ++st.skipped; return; }
+    if (e.reparse) { epr(L"SKIPPED %ls: unsupported: reparse point (symbolic link, junction, WOF-compressed or deduplicated file)\n", shownPath.c_str()); ++st.skipped; return; }
     HANDLE h = sd.create(rel, true);
     if (h == INVALID_HANDLE_VALUE) {
         if (sd.refused) { skRefuse(shownPath, sd.why); ++st.refused; }
-        else { epr(L"SKIPPED %ls: %ls\n", skShowName(shownPath).c_str(), sd.why.c_str()); ++st.skipped; }
+        else { epr(L"SKIPPED %ls: %ls\n", shownPath.c_str(), sd.why.c_str()); ++st.skipped; }
         return;
     }
     std::string err; uint64_t n = 0;
     bool ok = v.readFile(rec, [&](const uint8_t* p, size_t len) { n += len; return len == 0 || writeAll(h, p, (DWORD)len); }, err);
     if (!ok) skDeleteByHandle(h);
     CloseHandle(h);
-    if (!ok) { epr(L"SKIPPED %ls: %ls\n", skShowName(shownPath).c_str(), fromUtf8(err).c_str()); ++st.skipped; return; }
+    if (!ok) { epr(L"SKIPPED %ls: %ls\n", shownPath.c_str(), fromUtf8(err).c_str()); ++st.skipped; return; }
     ++st.files; st.bytes += n;
 }
 static int cmdExtract(const std::wstring& storeOpt, const std::wstring& sel, const std::wstring& path, const std::wstring& dest) {
@@ -4839,7 +4841,7 @@ static int cmdExtract(const std::wstring& storeOpt, const std::wstring& sel, con
     size_t p = name.find_last_of(L"\\/"); if (p != std::wstring::npos) name = name.substr(p + 1);
     bool whole = rec == skntfs::Volume::ROOT || name.empty() || name == L".";
     std::wstring why;
-    if (!whole && !skSafeNameW(name, &why)) { skRefuse(path, L"unsafe name (" + why + L")"); return SK_RC_UNSAFE; }
+    if (!whole && !skSafeNameW(name, &why)) { skRefuse(skShowName(path), L"unsafe name (" + why + L")"); return SK_RC_UNSAFE; }
     SkSafeDir sd;
     if (!sd.open(dest, true)) {
         epr(L"ERROR: target folder: %ls\n", sd.why.c_str());
@@ -4849,7 +4851,9 @@ static int cmdExtract(const std::wstring& storeOpt, const std::wstring& sel, con
     if (whole) {
         for (auto& c : v.children(rec)) {
             std::wstring nm = wof(c.name);
-            if (c.unsafe || !skSafeNameW(nm, &why)) { skRefuse(nm, L"unsafe name (" + (why.empty() ? std::wstring(L"not a valid Windows name") : why) + L")"); ++st.refused; continue; }
+            why.clear();
+            bool ok = skSafeNameW(nm, &why);
+            if (!ok || c.unsafe) { skRefuse(skShowName(nm), L"unsafe name (" + (why.empty() ? std::wstring(L"not a valid Windows name") : why) + L")"); ++st.refused; continue; }
             extractNode(v, c.rec, nm, sd, nm, st, 1);
         }
     } else extractNode(v, rec, path, sd, name, st, 0);
