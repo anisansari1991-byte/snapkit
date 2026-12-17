@@ -40,6 +40,8 @@
 #                                                  sec fix 16 (M5 password / PIN strength, PBKDF2 600k) -> tsec16_pwstrength
 #                                                  only (t05c_telegram + core reset step updated in an earlier commit, not run)
 #                                                  sec fix 17 (M6 reset codes cannot be replayed) -> tsec17_reset only
+#                                                  sec fix 28 (MSI installs paused again: msiexec / wusa from System32)
+#                                                  -> tsec28_msi only (tsec25_watch unchanged, not run)
 #   "vss fix" (VSS snapshot-set fixes)          -> tests/tvss_*.ps1 + t06_clone (+ build + smoke)
 #   changed tests/t05b_X.ps1 / t05c_X / t06_X / tsecN_X -> that test
 #   nothing matched                             -> build + Windows smoke check only

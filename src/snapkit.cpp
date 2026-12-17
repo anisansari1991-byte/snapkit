@@ -6090,7 +6090,9 @@ static int installerKind(std::wstring name, DWORD parentPid, const std::map<DWOR
     name = lower(name);
     if (name.rfind(L"snapkit", 0) == 0) return 0;                                  // our own setup / engine / GUI
     if (name == L"tiworker.exe" || name == L"trustedinstaller.exe") return 2;
-    if (name == L"msiexec.exe") { auto it = names.find(parentPid); return (it != names.end() && lower(it->second) == L"services.exe") ? 2 : 1; }
+    if (name == L"msiexec.exe") { auto it = names.find(parentPid); std::wstring pn = it != names.end() ? lower(it->second) : L"";
+        if (pn == L"msiexec.exe") return 0;     // sec fix 28: custom-action helper of an MSI install already under way
+        return pn == L"services.exe" ? 2 : 1; } // the Windows Installer service itself: never paused (service start timeout)
     static const wchar_t* pats[] = { L"setup*.exe", L"install*.exe", L"*installer*.exe", L"*-setup.exe", L"*_setup.exe", L"*setup_*.exe", L"wusa.exe" };
     for (auto* p : pats) if (globMatchLower(name, p)) return 1;
     return 0;
@@ -6134,6 +6136,17 @@ static bool watchWindowsPart(const std::wstring& path, std::wstring& why) {
     if (skMicrosoftSigned(path, &signer) && signer.rfind(L"Microsoft Windows", 0) == 0) { why = L"a Windows program (signed by " + signer + L")"; return true; }
     return false;
 }
+// sec fix 28: the Windows installer front ends a user (or a deployment tool) starts - msiexec.exe (MSI) and wusa.exe (.msu) -
+// in %windir%\\System32 or SysWOW64 ARE paused (max 3 minutes) although they are Windows programs: they only start an
+// install, nothing in Windows waits on them. Only these two names, and only the real ones in those two folders.
+static bool watchInstallerHost(const std::wstring& path, std::wstring& why) {
+    if (path.empty()) return false;
+    wchar_t win[MAX_PATH] = {0}; GetWindowsDirectoryW(win, MAX_PATH); std::wstring l = lower(path), w = lower(win);
+    for (const wchar_t* sub : { L"\\system32\\", L"\\syswow64\\" })
+        for (const wchar_t* exe : { L"msiexec.exe", L"wusa.exe" })
+            if (l == w + sub + exe) { why = exe[0] == L'm' ? L"Windows Installer (MSI install)" : L"Windows Update standalone installer (.msu)"; return true; }
+    return false;
+}
 static std::wstring watchPausedPath() { return pdDir() + L"\\watch-paused.txt"; }
 static void watchResumeLeftover() {      // a pause left by a watcher that was stopped or crashed in the middle
     std::vector<std::wstring> ls = readLines(watchPausedPath()); if (ls.empty()) return;
@@ -6144,8 +6157,9 @@ static void watchResumeLeftover() {      // a pause left by a watcher that was s
 }
 // take the pre-install snapshot(s); returns how long the installer was paused (ms)
 static DWORD watchTrigger(DWORD pid, const std::wstring& name, int kind) {
-    std::wstring winWhy;
-    if (kind == 1 && watchWindowsPart(watchImage(pid), winWhy)) kind = 3;
+    std::wstring winWhy, hostWhy, img = kind == 1 ? watchImage(pid) : L"";
+    bool host = kind == 1 && watchInstallerHost(img, hostWhy);          // sec fix 28: msiexec / wusa are paused again
+    if (kind == 1 && !host && watchWindowsPart(img, winWhy)) kind = 3;
     if (kind == 1) { uint64_t st = watchProcStart(pid);   // written BEFORE the pause, removed after the resume
         HANDLE f = CreateFileW(watchPausedPath().c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (f != INVALID_HANDLE_VALUE) { std::string t = std::to_string(pid) + " " + std::to_string(st) + "\r\n"; DWORD w; WriteFile(f, t.data(), (DWORD)t.size(), &w, nullptr); CloseHandle(f); } }
@@ -6153,7 +6167,7 @@ static DWORD watchTrigger(DWORD pid, const std::wstring& name, int kind) {
     if (kind == 1 && !paused) DeleteFileW(watchPausedPath().c_str());
     DWORD t0 = GetTickCount();
     if (kind == 3) watchLog(L"installer detected: " + name + L" (pid " + std::to_wstring(pid) + L") - " + winWhy + L", not paused");
-    if (kind != 3) watchLog(L"installer detected: " + name + L" (pid " + std::to_wstring(pid) + L")" + (paused ? L" - paused until the shadow copy exists" : kind == 2 ? L" - Windows Update / servicing (not paused)" : L" - could not pause"));
+    if (kind != 3) watchLog(L"installer detected: " + name + L" (pid " + std::to_wstring(pid) + L")" + (paused ? (host ? L" - " + hostWhy + L", paused until the shadow copy exists" : std::wstring(L" - paused until the shadow copy exists")) : kind == 2 ? L" - Windows Update / servicing (not paused)" : L" - could not pause"));
     wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
     std::wstring store = setting(L"watchstore", L"");
     for (auto& d : watchDrives()) {
