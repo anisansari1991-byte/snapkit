@@ -25,6 +25,15 @@
 #include <functional>
 #include <algorithm>
 #include "sk_build.h"   // sec fix 4 (H4): TEST builds show "TEST BUILD" in the title and About; release builds show nothing extra
+// sec fix 19 (audit M8): test hooks from the environment only in TEST builds (a release build ignores them)
+#if SK_BUILD_IS_TEST
+static DWORD skHookVar(const wchar_t* n, wchar_t* b, DWORD cap) {
+    return GetEnvironmentVariableW(n, b, cap);
+}
+#else
+static DWORD skHookNone(wchar_t* b, DWORD cap) { if (b && cap) b[0] = 0; return 0; }
+#define skHookVar(n, b, cap) skHookNone((b), (cap))   // release: the hook name is not even in the program
+#endif
 
 static const wchar_t* APP_CLASS = L"SnapKitMain";
 static const wchar_t* DLG_CLASS = L"SnapKitDialog";
@@ -546,7 +555,7 @@ static bool os64() {
 }
 static std::wstring enginePath() {
     wchar_t e[MAX_PATH] = {0};
-    if (GetEnvironmentVariableW(L"SK_ENGINE", e, MAX_PATH)) return e;
+    if (skHookVar(L"SK_ENGINE", e, MAX_PATH)) return e;
     return exeDir() + (os64() ? L"\\snapkit64.exe" : L"\\snapkit32.exe");
 }
 static std::wstring fromUtf8(const std::string& s) {
@@ -562,7 +571,7 @@ static std::string toUtf8(const std::wstring& w) {
 // optional start-up trace for CI diagnostics: set SK_GUI_TRACE=<file>
 static void trace(const std::wstring& t) {
     wchar_t p[MAX_PATH] = {0};
-    if (!GetEnvironmentVariableW(L"SK_GUI_TRACE", p, MAX_PATH)) return;
+    if (!skHookVar(L"SK_GUI_TRACE", p, MAX_PATH)) return;
     HANDLE f = CreateFileW(p, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE) return;
     std::string u = toUtf8(t + L"\r\n"); DWORD w; WriteFile(f, u.data(), (DWORD)u.size(), &w, nullptr); CloseHandle(f);
@@ -2483,7 +2492,7 @@ static int selftest(const std::wstring& logPath) {
               cloudStatusText(c) == std::wstring(T(S_CL_ST_ON)) + L"  " + T(S_CL_ST_PW_CLOUD) && cloudStatusText(off).find(T(S_CL_ST_PW_NONE)) != std::wstring::npos &&
               cloudConnectArgs(true) == L"cloud connect --device" && cloudConnectArgs(false) == L"cloud connect");
         wchar_t want[16] = {0};
-        if (GetEnvironmentVariableW(L"SK_SELFTEST_CLOUD", want, 16)) {   // run by t06_cloud while the mock Drive holds copies: the screen loads them from the real engine
+        if (skHookVar(L"SK_SELFTEST_CLOUD", want, 16)) {   // run by t06_cloud while the mock Drive holds copies: the screen loads them from the real engine
             DlgState st; CloudUi ui; HWND d = buildCloudDialog(st, ui); loadCloud(ui, st, true);
             wchar_t b[160]; swprintf(b, 160, L"0.6 F5 GUI: screen loads status + %ls copy(ies) from the engine", want);
             check(b, ui.cs.connected && ListView_GetItemCount(ui.list) == _wtoi(want) && (int)ui.ids.size() == _wtoi(want) && text(ui.status).find(T(S_CL_ST_ON)) != std::wstring::npos);
@@ -2537,7 +2546,7 @@ static int selftest(const std::wstring& logPath) {
               wcsstr(STRINGS[S_LC_INFO].en, L"internet") && wcsstr(STRINGS[S_LC_INFO].en, L"encrypted") && *STRINGS[S_LC_INFO].ar && wcsstr(STRINGS[S_LC_CODE].en, L"%ls") && wcsstr(STRINGS[S_LC_CODE].ar, L"%ls") &&
               wcsstr(STRINGS[S_LC_RESTORE_CONFIRM].ar, L"%ls"));
         wchar_t want[16] = {0};
-        if (GetEnvironmentVariableW(L"SK_SELFTEST_CONSOLE", want, 16)) {   // run by t06_console with paired agents running: the screen loads them through the real engine
+        if (skHookVar(L"SK_SELFTEST_CONSOLE", want, 16)) {   // run by t06_console with paired agents running: the screen loads them through the real engine
             DlgState st; LcUi ui; HWND d = buildConsoleDialog(st, ui); loadConsole(ui);
             int online = 0; for (auto& p : ui.pcs) if (p.state == L"online") ++online;
             wchar_t b[160]; swprintf(b, 160, L"0.6 F6 GUI: console screen loads %ls online PC(s) from the engine", want);
@@ -2584,7 +2593,7 @@ static int selftest(const std::wstring& logPath) {
         check(L"0.7: engine licence exit codes 80-87 have plain words EN + AR", !licCodeText(82).empty() && !licCodeText(85).empty() && !licCodeText(87).empty() && licCodeText(1).empty() &&
               *STRINGS[S_LIC_ST_ENDED].ar && *STRINGS[S_LIC_E85].ar);
         wchar_t want[32] = {0};
-        if (GetEnvironmentVariableW(L"SK_SELFTEST_LICENSE", want, 32)) {   // run by t07_license: the screen loads the real engine's state
+        if (skHookVar(L"SK_SELFTEST_LICENSE", want, 32)) {   // run by t07_license: the screen loads the real engine's state
             DlgState st; LicUi ui; HWND d = buildLicenseDialog(st, ui); loadLicense(ui);
             wchar_t b[160]; swprintf(b, 160, L"0.7: Activate screen loads state '%ls' + request code from the engine", want);
             check(b, ui.li.state == want && ui.li.request.size() >= 24 && text(ui.status) == licStatusText(ui.li) && !text(ui.status).empty());
@@ -2629,7 +2638,7 @@ static int selftest(const std::wstring& logPath) {
               licCodeText(88) == T(S_LIC_ST_DUP) && licCodeText(89) == T(S_LIC_ST_BLOCKED) && *STRINGS[S_LIC_ST_DUP].ar && *STRINGS[S_LIC_ST_BLOCKED].ar && *STRINGS[S_UPD_INFO].ar &&
               t3.find(T(S_LIC_T_STOP)) != std::wstring::npos && t3.find(CREDIT) != std::wstring::npos);
         wchar_t want[32] = {0};
-        if (GetEnvironmentVariableW(L"SK_SELFTEST_UPDATE", want, 32)) {   // run by t07_online: the screen asks the real engine (local test server)
+        if (skHookVar(L"SK_SELFTEST_UPDATE", want, 32)) {   // run by t07_online: the screen asks the real engine (local test server)
             DlgState st; UpdUi ui; HWND d = buildUpdatesDialog(st, ui); std::wstring o; runEngine(L"update check --tsv", o);
             UpdState u = updParse(o); showUpdates(ui, u, engineVersion(), autoUpdateOn());
             wchar_t b[200]; swprintf(b, 200, L"0.7 F2 GUI: Updates screen loads '%ls' from the engine (version %ls)", want, engineVersion().c_str());
@@ -2639,7 +2648,7 @@ static int selftest(const std::wstring& logPath) {
     }
     {   // sec fix 9: restore-system notice after SnapKitSetup /update, EN + AR, credit kept
         wchar_t np[MAX_PATH] = {0};
-        if (GetEnvironmentVariableW(L"SK_SELFTEST_IMGNOTE", np, MAX_PATH)) {   // run by tsec9_update_image: the real note setup wrote
+        if (skHookVar(L"SK_SELFTEST_IMGNOTE", np, MAX_PATH)) {   // run by tsec9_update_image: the real note setup wrote
             ImgNote n; bool rd = readImgNote(np, n);
             for (int lang = 0; lang < 2; ++lang) {
                 setLanguage(lang); std::wstring t = imgNoteText(n);

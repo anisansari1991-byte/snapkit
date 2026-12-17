@@ -192,6 +192,21 @@ static std::wstring g_auditObj, g_auditAction;
 static bool auditWrite(const std::wstring& action, const std::wstring& result, const std::wstring& detail);
 static void tgNotify(const std::wstring& text);   // 0.5c Telegram alert (no-op when not set up)   // snapshot file chosen by pickImage (shown in the audit line)
 // settings-type commands of later 0.5c features that are audited (except their "status" / "list")
+// ---- sec fix 19 (audit M8): test / override hooks (SK_LAN_DIR, SK_LAN_VIA, SK_WINGET, SK_CLOUD_TIMEOUT ..., SK_TEST_* ...) work only in
+// TEST builds. A release build ignores them, so nothing planted in a user's environment can redirect SnapKit.
+#if SK_BUILD_IS_TEST
+static DWORD skHookVar(const wchar_t* n, wchar_t* b, DWORD cap) {
+    return GetEnvironmentVariableW(n, b, cap);
+}
+#else
+static DWORD skHookNone(wchar_t* b, DWORD cap) { if (b && cap) b[0] = 0; return 0; }
+#define skHookVar(n, b, cap) skHookNone((b), (cap))   // release: the hook name is not even in the program
+#endif
+#if SK_BUILD_IS_TEST
+static std::wstring skHookEnv(const wchar_t* n) { wchar_t b[MAX_PATH * 2] = {0}; DWORD k = skHookVar(n, b, MAX_PATH * 2); return (k && k < MAX_PATH * 2) ? std::wstring(b) : L""; }
+#else
+#define skHookEnv(n) std::wstring()
+#endif
 static const wchar_t* const SK_AUDIT_EXTRA[] = { L"watch", L"boot-key", L"rescue", L"shield", L"telegram" };
 // ---------------------------------------------------------------- ntdll helpers
 typedef LONG (NTAPI *PFN_RtlGetCompressionWorkSpaceSize)(USHORT, PULONG, PULONG);
@@ -1349,7 +1364,7 @@ static int secMigrateDir(const std::wstring& dir, int depth) {
     }
     return n;
 }
-static std::wstring secLanDir() { wchar_t b[MAX_PATH] = {0}; return GetEnvironmentVariableW(L"SK_LAN_DIR", b, MAX_PATH) ? std::wstring(b) : L""; }
+static std::wstring secLanDir() { wchar_t b[MAX_PATH] = {0}; return skHookVar(L"SK_LAN_DIR", b, MAX_PATH) ? std::wstring(b) : L""; }
 static int secMigrateSecrets() {
     std::wstring pd = pdDirRaw(); if (pd.empty() || secInPE() || !secIsAdmin()) return 0;
     std::vector<uint8_t> e; if (!secEntropy(e, true)) return 0;
@@ -1864,10 +1879,10 @@ struct SkStoreSig { char magic[8]; uint8_t id[16]; uint64_t gen; uint8_t authHas
 #pragma pack(pop)
 static_assert(sizeof(SkStoreSig) == 96, "store sig size");
 static std::wstring skEnv(const wchar_t* n) { wchar_t b[MAX_PATH * 2] = {0}; DWORD k = GetEnvironmentVariableW(n, b, MAX_PATH * 2); return (k && k < MAX_PATH * 2) ? std::wstring(b) : L""; }
-static bool skPeMode() { return secInPE() || skEnv(L"SK_TEST_PE") == L"1"; }
+static bool skPeMode() { return secInPE() || skHookEnv(L"SK_TEST_PE") == L"1"; }
 static std::wstring skExeDir() { wchar_t p[MAX_PATH] = {0}; GetModuleFileNameW(nullptr, p, MAX_PATH); std::wstring s = p; size_t k = s.find_last_of(L'\\'); return k == std::wstring::npos ? L"." : s.substr(0, k); }
 static std::wstring pcKeyImagePath() {           // where the key sits inside the restore image (next to snapkit.exe in System32)
-    if (!secInPE()) { std::wstring t = skEnv(L"SK_TEST_PE_KEY"); if (!t.empty()) return t; }
+    if (!secInPE()) { std::wstring t = skHookEnv(L"SK_TEST_PE_KEY"); if (!t.empty()) return t; }
     return skExeDir() + L"\\snapkit-pc.key";
 }
 static int g_pcKeyState = -1; static uint8_t g_pcKey[32];
@@ -2315,7 +2330,7 @@ static bool vssTestFail(const wchar_t* step) {
     if (!init) {
         init = 1;
         wchar_t b[64] = {0};
-        if (GetEnvironmentVariableW(L"SK_TEST_VSS_FAIL", b, 64) && b[0] && secIsAdmin() && !secInPE()) {
+        if (skHookVar(L"SK_TEST_VSS_FAIL", b, 64) && b[0] && secIsAdmin() && !secInPE()) {
             what = b; size_t k = what.find(L':');
             if (k != std::wstring::npos) { nth = _wtoi(what.c_str() + k + 1); what.resize(k); }
             for (auto& c : what) c = towlower(c);
@@ -3214,7 +3229,7 @@ static void setBackgroundPriority() {
 }
 static bool testNow(FILETIME& ft) {                                                // CI hook for GFS tests: SK_TEST_NOW=YYYY-MM-DD HH:MM
     wchar_t b[64] = {0};
-    if (!GetEnvironmentVariableW(L"SK_TEST_NOW", b, 64)) return false;
+    if (!skHookVar(L"SK_TEST_NOW", b, 64)) return false;
     SYSTEMTIME lt{}; unsigned y = 0, mo = 0, d = 0, h = 0, mi = 0;
     if (swscanf(b, L"%u-%u-%u %u:%u", &y, &mo, &d, &h, &mi) < 3) return false;
     lt.wYear = (WORD)y; lt.wMonth = (WORD)mo; lt.wDay = (WORD)d; lt.wHour = (WORD)h; lt.wMinute = (WORD)mi;
@@ -3306,7 +3321,7 @@ static bool pickParent(const std::wstring& dir, uint64_t serial, bool enc, const
 static void appendLog(const std::wstring& file, const std::wstring& line);
 static std::wstring nowText();
 struct UsnState { bool ok = false; uint64_t journalId = 0, nextUsn = 0, lowestUsn = 0; };
-static bool noUsnHook() { wchar_t b[8] = {0}; return GetEnvironmentVariableW(L"SK_NO_USN", b, 8) && b[0] == L'1'; }   // CI hook
+static bool noUsnHook() { wchar_t b[8] = {0}; return skHookVar(L"SK_NO_USN", b, 8) && b[0] == L'1'; }   // CI hook
 static UsnState usnQuery(const std::wstring& letter, bool create) {
     UsnState u;
     if (noUsnHook()) return u;
@@ -3669,7 +3684,7 @@ static int cmdCreate(const std::wstring& vol, const std::wstring& storeOpt, int 
     // sec fix 5 (H2): every record goes into the sealed record table (not for the old-format test hook, or SK_TEST_NO_SEAL=1)
     bool sealIt = !legacy;
 #if SK_BUILD_IS_TEST
-    if (skEnv(L"SK_TEST_NO_SEAL") == L"1") { sealIt = false; pr(L"(test) SK_TEST_NO_SEAL=1: this snapshot gets no seal, like one made before sec fix 5\n"); }
+    if (skHookEnv(L"SK_TEST_NO_SEAL") == L"1") { sealIt = false; pr(L"(test) SK_TEST_NO_SEAL=1: this snapshot gets no seal, like one made before sec fix 5\n"); }
 #endif
     batch.hashPlain = sealIt && !enc;
     std::vector<SealEnt> sealTab;
@@ -7035,7 +7050,8 @@ static int tgHttp(const std::wstring& url, const std::string& body, std::string&
     WinHttpCloseHandle(s);
     return code;
 }
-static std::wstring tgApi() { std::wstring a = setting(L"telegramapi", L"https://api.telegram.org"); while (!a.empty() && a.back() == L'/') a.pop_back(); return a; }
+static std::wstring tgApi() { if (!SK_BUILD_IS_TEST) return L"https://api.telegram.org";   // sec fix 19 (M8): release = the real Telegram server only
+    std::wstring a = setting(L"telegramapi", L"https://api.telegram.org"); while (!a.empty() && a.back() == L'/') a.pop_back(); return a; }
 static bool tgSendWith(const TgCfg& c, const std::wstring& text) {
     std::string resp;
     std::string body = "{\"chat_id\":\"" + jsonEsc(c.chat) + "\",\"text\":\"" + jsonEsc(toUtf8(text)) + "\"}";
@@ -7161,6 +7177,7 @@ static int cmdTelegram(const std::vector<std::wstring>& a) {
     if (sub == L"drives") { std::wstring v; for (size_t i = 1; i < a.size(); ++i) v += (v.empty() ? L"" : L" ") + a[i]; if (_wcsicmp(v.c_str(), L"auto") == 0) v.clear(); saveSetting(L"telegramdrives", v); pr(L"/snapshot drives = %ls\n", v.empty() ? L"auto" : v.c_str()); return 0; }
     if (sub == L"unlock") { saveSetting(L"tglock", L""); saveSetting(L"tgbad", L""); pr(L"Telegram commands unlocked.\n"); return 0; }
     if (sub == L"alert") { if (a.size() < 2) return 1; notifyUser(a[1], false); return 0; }    // sends one alert the normal way (alerts.log + Telegram)
+    if (sub == L"api" && !SK_BUILD_IS_TEST) { epr(L"ERROR: the Telegram server cannot be changed in this version (api.telegram.org over https only).\n"); return 1; }   // sec fix 19 (M8)
     if (sub == L"api") { saveSetting(L"telegramapi", a.size() >= 2 ? a[1] : L""); pr(L"Telegram API = %ls\n", tgApi().c_str()); return 0; }
     if (sub == L"test" || sub == L"send") {
         TgCfg c; if (!tgLoad(c)) { epr(L"ERROR: Telegram is not set up ('snapkit telegram set').\n"); return 1; }
@@ -8783,7 +8800,7 @@ static bool dsWriteReport(const std::wstring& path, const std::wstring& text) {
 }
 static std::wstring dsWingetExe() {
     wchar_t e[MAX_PATH] = {0};
-    if (GetEnvironmentVariableW(L"SK_WINGET", e, MAX_PATH)) return _wcsicmp(e, L"none") == 0 ? L"" : std::wstring(e);
+    if (skHookVar(L"SK_WINGET", e, MAX_PATH)) return _wcsicmp(e, L"none") == 0 ? L"" : std::wstring(e);
     // sec fix 18 (M7): never SearchPath (current folder + PATH of an elevated process): only the user's own App Installer link
     wchar_t la[MAX_PATH] = {0};
     if (GetEnvironmentVariableW(L"LOCALAPPDATA", la, MAX_PATH)) { std::wstring p = std::wstring(la) + L"\\Microsoft\\WindowsApps\\winget.exe"; if (fileExists(p)) return p; }
@@ -9217,7 +9234,8 @@ static std::string b64url(const uint8_t* p, size_t n) {
     return r;
 }
 // ---- endpoints (setting "cloudapi" = one base URL for every endpoint: the local mock server on CI)
-static std::wstring clBase() { std::wstring b = setting(L"cloudapi", L""); while (!b.empty() && b.back() == L'/') b.pop_back(); return b; }
+static std::wstring clBase() { if (!SK_BUILD_IS_TEST) return L"";   // sec fix 19 (M8): release = Google only (https)
+    std::wstring b = setting(L"cloudapi", L""); while (!b.empty() && b.back() == L'/') b.pop_back(); return b; }
 static std::wstring clEp(const wchar_t* which) {
     std::wstring b = clBase(), w = which;
     if (w == L"auth")   return b.empty() ? L"https://accounts.google.com/o/oauth2/v2/auth" : b + L"/o/oauth2/v2/auth";
@@ -9536,7 +9554,7 @@ static int clUploadOne(ClCfg& c, ClCfg& k, const uint8_t ck[32], const std::wstr
         // the header (with its random keys) is fixed now: the same container bytes are made again after an interruption
     }
     uint32_t chunk = (uint32_t)_wtoi(setting(L"cloudchunkkb", L"8192").c_str());
-    { wchar_t e[32] = {0}; if (GetEnvironmentVariableW(L"SK_CLOUD_CHUNK_KB", e, 32)) chunk = (uint32_t)_wtoi(e); }
+    { wchar_t e[32] = {0}; if (skHookVar(L"SK_CLOUD_CHUNK_KB", e, 32)) chunk = (uint32_t)_wtoi(e); }
     if (chunk < 256) chunk = 256; chunk = chunk / 256 * 256 * 1024;
     std::vector<uint8_t> buf(chunk);
     int fails = 0, lastPct = -1; uint64_t chunksSent = 0; bool restarted = false;
@@ -9698,12 +9716,12 @@ static int clLoopback(const std::string& clientId, std::string& code, std::strin
         L"&code_challenge=" + fromUtf8(b64url(h, 32)) + L"&code_challenge_method=S256";
     pr(L"Sign in to Google in the browser that opens now. If no browser opens, open this address:\nAUTH-URL: %ls\n", url.c_str());
     wchar_t nb[8] = {0};
-    if (!GetEnvironmentVariableW(L"SK_CLOUD_NOBROWSER", nb, 8)) {     // shell32 loaded at run time: the engine also runs in WinPE
+    if (!skHookVar(L"SK_CLOUD_NOBROWSER", nb, 8)) {     // shell32 loaded at run time: the engine also runs in WinPE
         typedef HINSTANCE (WINAPI *ShellExec)(HWND, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, INT);
         wchar_t ssys[MAX_PATH]; GetSystemDirectoryW(ssys, MAX_PATH);   // sec fix 18: System32 only
         if (HMODULE sh = LoadLibraryW((std::wstring(ssys) + L"\\shell32.dll").c_str())) { if (auto f = (ShellExec)GetProcAddress(sh, "ShellExecuteW")) f(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL); }
     }
-    int timeout = 300; { wchar_t t[16] = {0}; if (GetEnvironmentVariableW(L"SK_CLOUD_TIMEOUT", t, 16)) timeout = _wtoi(t); }
+    int timeout = 300; { wchar_t t[16] = {0}; if (skHookVar(L"SK_CLOUD_TIMEOUT", t, 16)) timeout = _wtoi(t); }
     DWORD t0 = GetTickCount(); int rc = 62; why = L"no answer from the browser within " + std::to_wstring(timeout) + L" s";
     while ((GetTickCount() - t0) / 1000 < (DWORD)timeout) {
         fd_set fs; FD_ZERO(&fs); FD_SET(ls, &fs); timeval tv{1, 0};
@@ -9765,10 +9783,11 @@ static int clDevice(const std::string& clientId, const std::string& secret, std:
 static std::wstring clMask(const std::string& id) { return fromUtf8(id.size() > 12 ? id.substr(0, 12) + "..." : id); }
 static int cmdCloud(const std::vector<std::wstring>& a, const std::wstring& storeOpt, int keepArg, bool yes) {
     std::wstring sub = a.empty() ? L"status" : lower(a[0]);
-    { wchar_t e[32] = {0}; if (GetEnvironmentVariableW(L"SK_CLOUD_STOP_AFTER", e, 32)) g_clStopAfter = _wcstoui64(e, nullptr, 10); }
+    { wchar_t e[32] = {0}; if (skHookVar(L"SK_CLOUD_STOP_AFTER", e, 32)) g_clStopAfter = _wcstoui64(e, nullptr, 10); }
     ClCfg c, k; bool connected = clLoadKv(clCfgPath(), c) && !c.get("refresh").empty();
     clLoadKv(clKeyPath(), k);
     std::wstring why;
+    if (sub == L"api" && !SK_BUILD_IS_TEST) { epr(L"ERROR: the cloud server cannot be changed in this version (Google Drive over https only).\n"); return 1; }   // sec fix 19 (M8)
     if (sub == L"api") { saveSetting(L"cloudapi", a.size() >= 2 ? a[1] : L""); pr(L"Cloud API = %ls\n", clBase().empty() ? L"Google (default)" : clBase().c_str()); return 0; }
     if (sub == L"keep") {
         if (a.size() < 2 || _wtoi(a[1].c_str()) < 1) { pr(L"Cloud copies kept per drive: %ls\n", setting(L"cloudkeep", L"3").c_str()); return a.size() < 2 ? 0 : 1; }
@@ -10090,9 +10109,9 @@ static void cloudAfterSnapshot(const std::vector<std::wstring>&) {}
 static const wchar_t* LAN_TASK = L"SnapKit LAN Agent";
 static const wchar_t* LAN_FW = L"SnapKit LAN Agent";
 static const int LAN_UDP = 47610, LAN_TCP = 47611, LAN_PAIR_ITERS = 100000;
-static std::wstring lanDir() { wchar_t b[MAX_PATH] = {0}; return GetEnvironmentVariableW(L"SK_LAN_DIR", b, MAX_PATH) ? std::wstring(b) : pdDir(); }
+static std::wstring lanDir() { wchar_t b[MAX_PATH] = {0}; return skHookVar(L"SK_LAN_DIR", b, MAX_PATH) ? std::wstring(b) : pdDir(); }
 static std::wstring lanName() {
-    wchar_t b[128] = {0}; if (GetEnvironmentVariableW(L"SK_LAN_NAME", b, 128)) return b;
+    wchar_t b[128] = {0}; if (skHookVar(L"SK_LAN_NAME", b, 128)) return b;
     DWORD n = 128; GetComputerNameW(b, &n); return b;
 }
 static std::wstring lanAgentPath() { return lanDir() + L"\\agent.dat"; }
@@ -10626,7 +10645,7 @@ static int lanConnect(const std::string& ip, int port, SOCKET& s, std::wstring& 
     sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons((u_short)port);
     std::string cip = ip;
     { wchar_t via[64] = {0};   // tests: SK_LAN_VIA=host:port sends every connection through a relay (tamper / capture checks)
-      if (GetEnvironmentVariableW(L"SK_LAN_VIA", via, 64)) { std::string v = toUtf8(via); size_t q = v.find(':'); if (q != std::string::npos) { cip = v.substr(0, q); a.sin_port = htons((u_short)atoi(v.substr(q + 1).c_str())); } } }
+      if (skHookVar(L"SK_LAN_VIA", via, 64)) { std::string v = toUtf8(via); size_t q = v.find(':'); if (q != std::string::npos) { cip = v.substr(0, q); a.sin_port = htons((u_short)atoi(v.substr(q + 1).c_str())); } } }
     if (inet_pton(AF_INET, cip.c_str(), &a.sin_addr) != 1) { closesocket(s); why = L"bad address " + fromUtf8(ip); return 71; }
     u_long nb = 1; ioctlsocket(s, FIONBIO, &nb);
     connect(s, (sockaddr*)&a, sizeof(a));
@@ -10714,7 +10733,7 @@ static std::vector<LanFound> lanDiscover(const std::vector<int>& ports, const st
 static std::vector<int> lanPortsArg(const std::vector<std::wstring>& a) {
     std::vector<int> v;
     for (size_t i = 0; i + 1 < a.size(); ++i) if (a[i] == L"--ports") for (auto& p : lanSplit(toUtf8(a[i + 1]), ',')) if (atoi(p.c_str()) > 0) v.push_back(atoi(p.c_str()));
-    wchar_t e[128] = {0}; if (v.empty() && GetEnvironmentVariableW(L"SK_LAN_PORTS", e, 128)) for (auto& p : lanSplit(toUtf8(e), ',')) if (atoi(p.c_str()) > 0) v.push_back(atoi(p.c_str()));
+    wchar_t e[128] = {0}; if (v.empty() && skHookVar(L"SK_LAN_PORTS", e, 128)) for (auto& p : lanSplit(toUtf8(e), ',')) if (atoi(p.c_str()) > 0) v.push_back(atoi(p.c_str()));
     if (v.empty()) v.push_back(_wtoi(setting(L"lanudp", std::to_wstring(LAN_UDP)).c_str()));
     return v;
 }

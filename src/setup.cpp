@@ -36,6 +36,15 @@
 #include "setup_res.h"
 #include "sk_crypto.h"
 #include "sk_build.h"   // sec fix 4 (H4): the banner says "TEST BUILD" in a TEST build; release builds show nothing extra
+// sec fix 19 (audit M8): test hooks from the environment only in TEST builds (a release build ignores them)
+#if SK_BUILD_IS_TEST
+static DWORD skHookVar(const wchar_t* n, wchar_t* b, DWORD cap) {
+    return GetEnvironmentVariableW(n, b, cap);
+}
+#else
+static DWORD skHookNone(wchar_t* b, DWORD cap) { if (b && cap) b[0] = 0; return 0; }
+#define skHookVar(n, b, cap) skHookNone((b), (cap))   // release: the hook name is not even in the program
+#endif
 
 using std::wstring;
 
@@ -490,7 +499,7 @@ static void scanImage(const wstring& dir, int depth, std::map<wstring, bool>& ca
 // just before the image is saved. "<file>.waiting" tells the test that setup has reached the point.
 static void testHold(const wchar_t* var) {
     wchar_t b[MAX_PATH] = {0};
-    if (!GetEnvironmentVariableW(var, b, MAX_PATH) || !b[0]) return;
+    if (!skHookVar(var, b, MAX_PATH) || !b[0]) return;
     wprintf(L"  (test) holding until %ls exists\n", b);
     writeText(wstring(b) + L".waiting", "waiting");
     for (int i = 0; i < 1200 && !exists(b); ++i) Sleep(500);
@@ -633,10 +642,10 @@ static bool findInDiscRoot(const wstring& root, const wstring& work, wstring& ou
 static bool findWinREAnywhere(const wstring& work, wstring& wimOut, bool& reDisabledByUs) {
     reDisabledByUs = false; g_pathUsed.clear();
     wstring local = g_sys + L"\\Recovery\\Winre.wim";
-    bool skipLocal0 = false; { wchar_t e[16]; if (GetEnvironmentVariableW(L"SK_WINRE_NOLOCAL", e, 16)) skipLocal0 = true; }   // test switch: pretend this PC has no recovery
+    bool skipLocal0 = false; { wchar_t e[16]; if (skHookVar(L"SK_WINRE_NOLOCAL", e, 16)) skipLocal0 = true; }   // test switch: pretend this PC has no recovery
     if (!skipLocal0 && exists(local)) { wimOut = local; g_pathUsed = L"This PC's own Windows Recovery image."; return true; }
-    wstring arg = g_winreArg; { wchar_t e[1024]; if (arg.empty() && GetEnvironmentVariableW(L"SK_WINRE_SRC", e, 1024)) arg = e; }
-    bool skipLocal = false; { wchar_t e[16]; if (GetEnvironmentVariableW(L"SK_WINRE_NOLOCAL", e, 16)) skipLocal = true; }
+    wstring arg = g_winreArg; { wchar_t e[1024]; if (arg.empty() && skHookVar(L"SK_WINRE_SRC", e, 1024)) arg = e; }
+    bool skipLocal = false; { wchar_t e[16]; if (skHookVar(L"SK_WINRE_NOLOCAL", e, 16)) skipLocal = true; }
     if (!skipLocal) {
         // 2. where reagentc says it is
         wstring info; run(L"\"" + g_sys + L"\\reagentc.exe\" /info", &info, false);
@@ -794,7 +803,7 @@ static void injectPcKey(const wstring& work, const wstring& wim, const wstring& 
 // Test hook (an admin's own environment only, like SK_SETUP_TEST_HOLD): SK_SETUP_TEST_IMGFAIL = mount | commit | swap.
 enum ImgResult { IMG_REFRESHED, IMG_CURRENT, IMG_NOENTRY, IMG_FAILED };
 static wstring g_imgWhy;   // plain reason when IMG_FAILED
-static wstring testFail() { wchar_t b[32] = {0}; GetEnvironmentVariableW(L"SK_SETUP_TEST_IMGFAIL", b, 32); return lowerW(b); }
+static wstring testFail() { wchar_t b[32] = {0}; skHookVar(L"SK_SETUP_TEST_IMGFAIL", b, 32); return lowerW(b); }
 static wstring hexWof(const uint8_t* p) { std::string h = hexA(p, 32); return wstring(h.begin(), h.end()); }
 static bool readSmall(const wstring& path, std::string& out, size_t maxLen = 65536) {
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
