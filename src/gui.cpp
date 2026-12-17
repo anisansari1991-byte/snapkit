@@ -93,6 +93,8 @@ enum Str {
     S_TRUST_STORE, S_TRUST_WHERE, S_TRUST_CONFIRM, S_TRUST_WORKING, S_TRUST_OK, S_TRUST_NOT_STORE, S_TRUST_ADMIN, S_TRUST_PW, S_TRUST_FAIL,
     // sec fix 13 (M1): office agent off until allowed; new PCs show no name before pairing
     S_LC_AGENT_OFF, S_LC_AGENT_OFF_CONFIRM, S_LC_AGENT_OFF_DONE, S_LC_NEWPC,
+    // sec fix 15 (M3): remote restore password lockout
+    S_LC_PW_WRONG, S_LC_PW_LOCKED,
     S_COUNT
 };
 struct StrRow { Str id; const wchar_t* en; const wchar_t* ar; };
@@ -505,6 +507,10 @@ static const StrRow STRINGS[] = {
      L"هل تريد إيقاف وكيل المكتب على هذا الجهاز؟ لن تتمكن وحدات التحكم من رؤية هذا الجهاز أو إدارته حتى تضغط \"هذا الجهاز: السماح لوحدة تحكم\" مرة أخرى. تبقى عمليات الإقران محفوظة."},
     {S_LC_AGENT_OFF_DONE, L"The office agent is off on this PC. Nothing on the network can reach SnapKit here.", L"وكيل المكتب متوقف على هذا الجهاز. لا يمكن لأي شيء على الشبكة الوصول إلى SnapKit هنا."},
     {S_LC_NEWPC, L"New PC (name shows after adding)", L"جهاز جديد (يظهر الاسم بعد الإضافة)"},
+    {S_LC_PW_WRONG, L"Wrong restore password for %ls. After 5 wrong passwords in a row, remote restores of that PC are blocked for 15 minutes.",
+     L"كلمة مرور الاستعادة غير صحيحة لـ %ls. بعد 5 كلمات مرور خاطئة متتالية تُمنع الاستعادة عن بُعد لذلك الجهاز لمدة 15 دقيقة."},
+    {S_LC_PW_LOCKED, L"Too many wrong restore passwords for %ls. Remote restores of that PC are blocked for 15 minutes, and that PC shows an alert. Try again later or restore at that PC.",
+     L"كلمات مرور استعادة خاطئة كثيرة لـ %ls. الاستعادة عن بُعد لذلك الجهاز ممنوعة لمدة 15 دقيقة، ويظهر تنبيه على ذلك الجهاز. حاول لاحقاً أو قم بالاستعادة من ذلك الجهاز."},
 };
 static int g_lang = 0;                       // 0 English, 1 Arabic
 static const wchar_t* T(Str id) {
@@ -1955,7 +1961,8 @@ static void actConsole() {
             old = SetCursor(LoadCursor(nullptr, IDC_WAIT)); rc = runEngine(consoleArgs(L"restore", pc.addr, quoteArg(num) + L" --yes"), o, {{L"SK_PASSWORD", hexPw(v[0])}}); SetCursor(old);
             SecureZeroMemory(&v[0][0], v[0].size() * sizeof(wchar_t));
             appendLog(o);
-            msg(h, rc ? F(S_FAILED, rc) + L"\n" + o : (o.find(L"started on") != std::wstring::npos ? F(S_LC_STARTED, pc.name.c_str()) : o), rc ? MB_ICONERROR : MB_ICONINFORMATION);
+            if (rc == 20 || rc == 77) msg(h, F(rc == 20 ? S_LC_PW_WRONG : S_LC_PW_LOCKED, pc.name.c_str()), MB_ICONERROR);   // sec fix 15
+            else msg(h, rc ? F(S_FAILED, rc) + L"\n" + o : (o.find(L"started on") != std::wstring::npos ? F(S_LC_STARTED, pc.name.c_str()) : o), rc ? MB_ICONERROR : MB_ICONINFORMATION);
             loadConsole(ui); return false;
         }
         if (id == 406) {
@@ -2476,6 +2483,9 @@ static int selftest(const std::wstring& logPath) {
                   ad.size() == 2 && ad[0] == L"10.0.0.7:47611" && sr[1][2] == T(S_LC_YES) && std::wstring(T(S_LC_ADD_WHERE)).find(L"192.168.1.20") != std::wstring::npos &&
                   (lang == 0 || (*STRINGS[S_LC_AGENT_OFF].ar && *STRINGS[S_LC_AGENT_OFF_CONFIRM].ar && *STRINGS[S_LC_NEWPC].ar)));
         }
+        check((std::wstring(L"sec15: remote restore wrong-password and 15-minute block messages - ") + L_).c_str(),
+              F(S_LC_PW_WRONG, L"PC9").find(L"PC9") != std::wstring::npos && F(S_LC_PW_LOCKED, L"PC9").find(L"PC9") != std::wstring::npos &&
+              F(S_LC_PW_LOCKED, L"PC9").find(L"15") != std::wstring::npos && (lang == 0 || (*STRINGS[S_LC_PW_WRONG].ar && *STRINGS[S_LC_PW_LOCKED].ar)));
         check((std::wstring(L"sec14: Add PC asks for the 12-character pairing code (ABCD-EFGH-JKLM) - ") + L_).c_str(),
               std::wstring(T(S_LC_ADD_CODE)).find(L"ABCD-EFGH-JKLM") != std::wstring::npos && std::wstring(T(S_LC_ADD_CODE)).find(L"12") != std::wstring::npos);
         DestroyWindow(d);

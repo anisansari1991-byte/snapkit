@@ -35,6 +35,8 @@
 #                                                  tests/t06_console.ps1, or the changed-test rule below selects it too)
 #                                                  sec fix 14 (M2 ECDH pairing + forward-secret sessions, SKLAN2) ->
 #                                                  tsec14_pair only (t06_console updated in an earlier commit of the push)
+#                                                  sec fix 15 (M3 console powers: stores of that PC only, restore
+#                                                  password lockout) -> tsec15_console only
 #   "vss fix" (VSS snapshot-set fixes)          -> tests/tvss_*.ps1 + t06_clone (+ build + smoke)
 #   changed tests/t05b_X.ps1 / t05c_X / t06_X / tsecN_X -> that test
 #   nothing matched                             -> build + Windows smoke check only

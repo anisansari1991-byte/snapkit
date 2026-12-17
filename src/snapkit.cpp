@@ -9945,6 +9945,12 @@ static void cloudAfterSnapshot(const std::vector<std::wstring>&) {}
 // and the code is now 12 characters (60 bits: ABCD-EFGH-JKLM), out of reach. Session key = HMAC(K, transcript incl.
 // both ephemeral points + SHA-256 of the ephemeral ECDH secret): forward secrecy - a K stolen later cannot open
 // recorded sessions (restore passwords included). Pairings made by older versions (SKLAN1) must be made again.
+// sec fix 15 (audit M3, 2026-12-17): fewer SYSTEM powers for a paired console. "snapshot --store" takes only a store
+// that already exists on that PC (its number in 'snapkit stores', or the same store folder / drive / NAS share), never a
+// free path: a console can no longer send a whole-disk image to its own share (nor make the PC's machine account log
+// on to a foreign server - the path is compared as text before anything touches the network). Remote restore password
+// tries: after 5 wrong ones in a row the PC refuses remote restores for 15 minutes (kept in agent.dat, so a restart of
+// the agent does not reset it), raises an alert (alerts.log, popup, Telegram when set up) and writes the audit log.
 #if SKF_LAN
 #include <iphlpapi.h>
 static const wchar_t* LAN_TASK = L"SnapKit LAN Agent";
@@ -10192,6 +10198,48 @@ static std::string lanStatus() {
     return o;
 }
 static bool lanDriveArg(const std::string& s) { return s.size() == 2 && isalpha((unsigned char)s[0]) && s[1] == ':'; }
+// sec fix 15: a store named by the console must be one of THIS PC's stores ("" = refused). Accepts the number shown
+// by 'snapkit stores' (1, 2, ...), "X:" (= X:\snapkit), or the same folder / NAS share text. Compared as text first,
+// so a foreign \\server\share is refused before anything opens it.
+static std::wstring lanStoreOf(const std::string& want) {
+    auto st = allStores();
+    if (!want.empty() && want.size() <= 3 && want.find_first_not_of("0123456789") == std::string::npos) {
+        int n = atoi(want.c_str()); return n >= 1 && n <= (int)st.size() ? st[(size_t)n - 1] : L"";
+    }
+    std::wstring w = fromUtf8(want);
+    while (w.size() > 3 && (w.back() == L'\\' || w.back() == L'/')) w.pop_back();
+    if (w.size() == 2 && w[1] == L':') w = normLetter(w) + L"\\" + STORE_DIR;
+    else if (w.size() == 3 && w[1] == L':' && w[2] == L'\\') w = normLetter(w.substr(0, 2)) + L"\\" + STORE_DIR;
+    if (isUnc(w)) { std::wstring k = lower(nasStoreDir(w)); for (auto& d : st) if (isUnc(d) && lower(d) == k) return d; return L""; }
+    if (w.size() < 3 || w[1] != L':' || w.find(L"..") != std::wstring::npos) return L"";
+    std::wstring vw = volumeOf(w); if (vw.empty()) return L"";
+    std::wstring kw = lower(vw + w.substr(3));
+    for (auto& d : st) {
+        if (isUnc(d)) continue;
+        std::wstring kd = (d.size() >= 3 && d[1] == L':') ? lower(volumeOf(d) + d.substr(3)) : lower(d);
+        if (kd == kw) return d;
+    }
+    return L"";
+}
+// sec fix 15: remote restore password lockout (5 wrong in a row -> 15 minutes), state in agent.dat
+static const int LAN_PW_TRIES = 5; static const uint64_t LAN_PW_LOCK = 15ull * 60 * 10000000ull;
+static uint64_t lanPwLockedUntil() { ClCfg c; clLoadKv(lanAgentPath(), c); uint64_t u = _strtoui64(c.get("rpw_lock").c_str(), nullptr, 10); return u > nowFt() ? u : 0; }
+static int lanPwFailed(const std::wstring& by) {                  // returns the number of wrong tries in a row
+    ClCfg c; clLoadKv(lanAgentPath(), c);
+    int n = atoi(c.get("rpw_fail").c_str()) + 1;
+    if (n >= LAN_PW_TRIES) {
+        c.v["rpw_lock"] = std::to_string(nowFt() + LAN_PW_LOCK); c.v["rpw_fail"] = "0";
+        lanSave(lanAgentPath(), c);
+        std::wstring text = L"OFFICE CONSOLE: " + std::to_wstring(LAN_PW_TRIES) + L" wrong restore passwords in a row from " + by +
+                            L". Remote restores of this PC are blocked for 15 minutes. If this was not you, check the office console PC.";
+        watchLog(text); notifyUser(text, true);
+        auditWrite(L"console", L"fail(77)", L"remote restore locked for 15 minutes after " + std::to_wstring(LAN_PW_TRIES) + L" wrong passwords (from " + by + L")");
+        return n;
+    }
+    c.v["rpw_fail"] = std::to_string(n); lanSave(lanAgentPath(), c);
+    return n;
+}
+static void lanPwOk() { ClCfg c; clLoadKv(lanAgentPath(), c); if (!c.get("rpw_fail").empty() || !c.get("rpw_lock").empty()) { c.v.erase("rpw_fail"); c.v.erase("rpw_lock"); lanSave(lanAgentPath(), c); } }
 static bool lanSafePath(const std::string& s) { return !s.empty() && s.size() < 260 && s.find('"') == std::string::npos && s.find('\n') == std::string::npos; }
 // one command from a paired console; returns "<rc>\n<body>"
 static std::string lanDo(const std::vector<std::string>& a, const std::wstring& by) {
@@ -10219,7 +10267,14 @@ static std::string lanDo(const std::vector<std::string>& a, const std::wstring& 
     if (cmd == "snapshot") {   // snapshot [drives...] [--store <s>]
         std::wstring drives, store;
         for (size_t i = 1; i < a.size(); ++i) {
-            if (a[i] == "--store" && i + 1 < a.size()) { if (!lanSafePath(a[i + 1])) return res(1, "bad store"); store = fromUtf8(a[++i]); }
+            if (a[i] == "--store" && i + 1 < a.size()) {   // sec fix 15: only a store of this PC, never a free path
+                if (!lanSafePath(a[i + 1])) return res(1, "bad store");
+                store = lanStoreOf(a[++i]);
+                if (store.empty()) {
+                    auditWrite(L"console", L"fail(78)", L"snapshot refused: '" + fromUtf8(a[i]) + L"' is not a snapshot store of this PC (from " + by + L")");
+                    return res(78, "Refused: that is not a snapshot store of this PC. Use the number of one of its stores (Stores and disks on that PC), or leave it empty for the usual store.");
+                }
+            }
             else if (lanDriveArg(a[i])) drives += (drives.empty() ? L"" : L" ") + fromUtf8(a[i]);
             else return res(1, "bad drive " + a[i]);
         }
@@ -10230,10 +10285,22 @@ static std::string lanDo(const std::vector<std::string>& a, const std::wstring& 
     if (cmd == "restore") {    // restore <#> <password-hex> [target]
         if (a.size() < 3 || a[1].empty() || a[1].find_first_not_of("0123456789") != std::string::npos) return res(1, "usage: restore <#> <password> [target]");
         std::wstring pw = lanUnhexS(a[2]);
+        if (uint64_t until = lanPwLockedUntil()) {   // sec fix 15: too many wrong passwords - wait
+            uint64_t mins = (until - nowFt()) / 600000000ull + 1;
+            auditWrite(L"console", L"fail(77)", L"restore " + fromUtf8(a[1]) + L" refused: remote restore locked (from " + by + L")");
+            if (!pw.empty()) SecureZeroMemory(&pw[0], pw.size() * sizeof(wchar_t));
+            return res(77, "Too many wrong restore passwords. Remote restores of this PC are blocked for " + std::to_string(mins) + " more minute(s).");
+        }
         if (lanSelf(L"password status", out) != 0) { auditWrite(L"console", L"fail(75)", L"restore " + fromUtf8(a[1]) + L" refused: no restore password (from " + by + L")");
             return res(75, "No restore password is set on this PC. Set one on that PC first - a remote restore always needs it."); }
         out.clear();
-        if (pw.empty() || lanSelf(L"password check", out, pw) != 0) { auditWrite(L"console", L"fail(20)", L"restore " + fromUtf8(a[1]) + L" wrong password (from " + by + L")"); return res(20, "Wrong restore password."); }
+        if (pw.empty() || lanSelf(L"password check", out, pw) != 0) {
+            auditWrite(L"console", L"fail(20)", L"restore " + fromUtf8(a[1]) + L" wrong password (from " + by + L")");
+            int n = lanPwFailed(by);
+            if (n >= LAN_PW_TRIES) return res(77, "Wrong restore password. That was the " + std::to_string(LAN_PW_TRIES) + "th wrong one in a row: remote restores of this PC are now blocked for 15 minutes.");
+            return res(20, "Wrong restore password (" + std::to_string(LAN_PW_TRIES - n) + " more tr" + (LAN_PW_TRIES - n == 1 ? "y" : "ies") + " before a 15-minute block).");
+        }
+        lanPwOk();
         std::string list; lanSelf(L"list --tsv", list); std::string drive;
         for (auto& l : lanSplit(list, '\n')) { auto f = lanSplit(l, '\t'); if (f.size() >= 3 && f[0] == a[1]) drive = f[2]; }
         if (drive.empty()) return res(6, "No snapshot #" + a[1] + " on this PC.");
