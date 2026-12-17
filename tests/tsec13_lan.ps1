@@ -95,10 +95,11 @@ Start-Sleep 2
 $r = InDir "$s13\c" { Run $sk @('console', 'scan', '--ports', '47710,47740', '--tsv') }
 $l = InDir "$s13\c" { Run $sk @('console', 'list', '--tsv') }
 Stop-Job $fake -ErrorAction SilentlyContinue; Remove-Job $fake -Force -ErrorAction SilentlyContinue
-Result 'sec13 C6: a forged discovery answer does not move the paired PC (address changes only after the key is proved)' ($pid13.Count -ge 5 -and $l.out -match "`t127\.0\.0\.1`t47711`t" -and $l.out -notmatch '47799') ($l.out)
+# (the real agent's own answer may legitimately move it from 127.0.0.1 to this PC's LAN address: that one proves the key)
+Result 'sec13 C6: a forged discovery answer does not move the paired PC (address changes only after the key is proved)' ($pid13.Count -ge 5 -and $l.out -match "`tSEC13-PC`t(127\.0\.0\.1|$([regex]::Escape("$myIp")))`t47711`t" -and $l.out -notmatch '47799') ($l.out)
 $r = InDir "$s13\c" { Run $sk @('console', 'scan', '--ports', '47710', '--tsv') }
 Result 'sec13 C7: after pairing Find PCs shows the stored name' ($r.out -match "SEC13-PC`t[0-9.]+`t47711`tpaired") ($r.out)
-$r = InDir "$s13\c" { Run $sk @('console', 'status', '127.0.0.1:47711', '--tsv') }
+$r = InDir "$s13\c" { Run $sk @('console', 'status', 'SEC13-PC', '--tsv') }
 Result 'sec13 C8: commands still work after all that' ($r.code -eq 0 -and $r.out -match "`tonline`t")
 
 # ---- D. update keeps the agent on while a console is paired
