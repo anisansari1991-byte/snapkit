@@ -46,12 +46,12 @@ $relay = {
         while ((Get-Date) -lt $end) {
             if ($a.Poll(20000, [Net.Sockets.SelectMode]::SelectRead)) {
                 $n = $a.Receive($buf); if ($n -le 0) { break }
-                if ($mode -eq 'req' -and $up -le 120 -and $up + $n -gt 120) { $buf[120 - $up] = $buf[120 - $up] -bxor 0x5A }   # HELLO frame is 114 bytes; byte 120 is in the ciphertext
+                if ($mode -eq 'req' -and $up -le 250 -and $up + $n -gt 250) { $buf[250 - $up] = $buf[250 - $up] -bxor 0x5A }   # sec fix 14: HELLO frame is 4 + 239 bytes (ECDH point); byte 250 is in the ciphertext
                 $up += $n; $cap.Write($buf, 0, $n); [void]$b.Send($buf, 0, $n, [Net.Sockets.SocketFlags]::None)
             }
             if ($b.Poll(20000, [Net.Sockets.SelectMode]::SelectRead)) {
                 $n = $b.Receive($buf); if ($n -le 0) { break }
-                if ($mode -eq 'ans' -and $down -le 119 -and $down + $n -gt 119) { $buf[119 - $down] = $buf[119 - $down] -bxor 0x5A }   # CHAL frame is 113 bytes
+                if ($mode -eq 'ans' -and $down -le 248 -and $down + $n -gt 248) { $buf[248 - $down] = $buf[248 - $down] -bxor 0x5A }   # sec fix 14: CHAL frame is 4 + 238 bytes
                 $down += $n; $cap.Write($buf, 0, $n); [void]$a.Send($buf, 0, $n, [Net.Sockets.SocketFlags]::None)
             }
         }
@@ -77,14 +77,14 @@ Result 'scan (UDP discovery) finds both PCs (LAN address preferred over 127.0.0.
 $r = Run $sk @('console','scan','--ports',$ports); Result 'scan (plain text) explains how to pair' ($r.out -match 'Allow an office console' -and $r.out -match 'console pair')
 
 # ---- pairing
-$r = Run $sk @('console','pair','127.0.0.1:47611','ABCD-EFGH'); Result 'pair without an active code on that PC: refused (74)' ($r.code -eq 74 -and $r.out -match 'Allow an office console')
+$r = Run $sk @('console','pair','127.0.0.1:47611','ABCD-EFGH-JKLM'); Result 'pair without an active code on that PC: refused (74)' ($r.code -eq 74 -and $r.out -match 'Allow an office console')
 $r = Run $sk @('agent','pair','--tsv'); $codeA = (($r.out -split "`n")[0] -split "`t")[0]
-Result 'agent pair: one-time code shown on the PC (XXXX-XXXX, 10 minutes)' ($r.code -eq 0 -and $codeA -match '^[A-Z2-7]{4}-[A-Z2-7]{4}$' -and $r.out -match "`t10`t") $codeA
+Result 'agent pair: one-time code shown on the PC (XXXX-XXXX-XXXX since sec fix 14, 10 minutes)' ($r.code -eq 0 -and $codeA -match '^[A-Z2-7]{4}-[A-Z2-7]{4}-[A-Z2-7]{4}$' -and $r.out -match "`t10`t") $codeA
 $raw = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$pd\agent.dat"))
 Result 'agent.dat is DPAPI-encrypted (code not in clear)' ($raw.Length -gt 50 -and $raw -notmatch $codeA.Replace('-', ''))
-$bad = if ($codeA -ne 'AAAA-AAAA') { 'AAAA-AAAA' } else { 'BBBB-BBBB' }
+$bad = if ($codeA -ne 'AAAA-AAAA-AAAA') { 'AAAA-AAAA-AAAA' } else { 'BBBB-BBBB-BBBB' }
 $r = Run $sk @('console','pair','127.0.0.1:47611',$bad); Result 'pair with a wrong code: refused (73)' ($r.code -eq 73 -and $r.out -match 'wrong pairing code')
-$r = Run $sk @('console','pair','127.0.0.1:47611','12'); Result 'pair: a code that is not 8 characters is refused before connecting (73)' ($r.code -eq 73)
+$r = Run $sk @('console','pair','127.0.0.1:47611','12'); Result 'pair: a code that is not 12 characters is refused before connecting (73)' ($r.code -eq 73)
 # pair OFFICE-PC1 through the capturing relay (connection 1 = pairing, connection 2 = a status call)
 $job = Start-Job -ScriptBlock $relay -ArgumentList 47631, 47611, @('cap', 'cap'), "$lt\capture.bin"
 $okR = WaitPort 47631 40
@@ -95,8 +95,8 @@ Result 'status of OFFICE-PC1 over the encrypted channel: online' ($s.Count -ge 1
 Wait-Job $job -Timeout 60 | Out-Null; Receive-Job $job -ErrorAction SilentlyContinue | Out-Null; Remove-Job $job -Force -ErrorAction SilentlyContinue
 $capT = if (Test-Path "$lt\capture.bin") { [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$lt\capture.bin")) } else { '' }
 Log "  captured $($capT.Length) bytes"
-Result 'on the wire: pairing handshake seen, the code itself never sent' ($capT.Length -gt 300 -and $capT -match 'SKLAN1 PAIR' -and $capT -match 'SKLAN1 PPROOF' -and $capT -notmatch $codeA.Replace('-', '') -and $capT -notmatch [regex]::Escape($codeA))
-Result 'on the wire: commands and answers encrypted (no "status", PC name, snapshot data or Windows name in clear)' ($capT -match 'SKLAN1 HELLO' -and $capT -match 'SKLAN1 CHAL' -and $capT -notmatch 'status' -and
+Result 'on the wire: pairing handshake seen, the code itself never sent' ($capT.Length -gt 300 -and $capT -match 'SKLAN2 PAIR' -and $capT -match 'SKLAN2 PPROOF' -and $capT -notmatch $codeA.Replace('-', '') -and $capT -notmatch [regex]::Escape($codeA))
+Result 'on the wire: commands and answers encrypted (no "status", PC name, snapshot data or Windows name in clear)' ($capT -match 'SKLAN2 HELLO' -and $capT -match 'SKLAN2 CHAL' -and $capT -notmatch 'status' -and
     $capT -notmatch 'OFFICE-PC1' -and $capT -notmatch 'snapshots' -and $capT -notmatch 'Windows')
 $r = Run $sk @('console','pair','127.0.0.1:47611',$codeA); Result 'the code works only once (74 afterwards)' ($r.code -eq 74)
 $r = AsB { Run $sk @('agent','pair','--tsv') }; $codeB = (($r.out -split "`n")[0] -split "`t")[0]
