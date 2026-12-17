@@ -83,8 +83,58 @@ jobs:
           name: snapkit-ci-release-dummy
           path: out-release/*.exe
           retention-days: 1
-  test:
+  android:
+    # 0.7 F3: the two Android apps (SnapKit Master + SnapKit Key Maker), plain Java without Gradle, built with the Android SDK
+    # command-line tools of the runner (aapt2, d8, zipalign, apksigner). Runs only when t07_apk is selected ("0.7 feature 3"
+    # in the head commit, a change under android/, [test:apk]) or for [full]. APKs are throw-away artifacts (1 day), never
+    # released from here. Signing: the fixed keystore from the secrets SK_APK_KEYSTORE_B64 + SK_APK_KEYSTORE_PASS when they
+    # exist, otherwise a throw-away key (android/build.sh says so in the log).
     needs: build
+    if: needs.build.outputs.full == '1' || contains(format(',{0},', needs.build.outputs.only), ',apk,')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4.4.0 (sec fix 26: pinned to a commit)
+      - name: Build the Android apps + skcore-cli.jar (no Gradle)
+        env:
+          SK_APK_KEYSTORE_B64: ${{ secrets.SK_APK_KEYSTORE_B64 }}
+          SK_APK_KEYSTORE_PASS: ${{ secrets.SK_APK_KEYSTORE_PASS }}
+        run: |
+          set -e
+          java -version 2>&1 | head -1
+          SDK=${ANDROID_SDK_ROOT:-$ANDROID_HOME}
+          SDKM=$SDK/cmdline-tools/latest/bin/sdkmanager
+          [ -f "$SDK/platforms/android-34/android.jar" ] || (yes | "$SDKM" "platforms;android-34" > /dev/null)
+          BT=$(ls -d "$SDK"/build-tools/3[4-9].* 2>/dev/null | sort -V | tail -1)
+          if [ -z "$BT" ]; then yes | "$SDKM" "build-tools;34.0.0" > /dev/null; BT=$SDK/build-tools/34.0.0; fi
+          echo "build-tools: $BT"; echo "BT=$BT" >> "$GITHUB_ENV"
+          if [ -n "$SK_APK_KEYSTORE_B64" ] && [ -n "$SK_APK_KEYSTORE_PASS" ]; then
+            echo "$SK_APK_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/sk.p12"; export SK_APK_KEYSTORE="$RUNNER_TEMP/sk.p12"; echo "signing with the fixed keystore (secret)"
+          else unset SK_APK_KEYSTORE_PASS; fi
+          ANDROID_JAR="$SDK/platforms/android-34/android.jar" BUILD_TOOLS="$BT" bash android/build.sh out-android
+          rm -f "$RUNNER_TEMP/sk.p12"
+      - name: Linux checks - phone licence code self-test + keys read by the engine format code (OpenSSL)
+        run: |
+          dpkg -s libssl-dev > /dev/null 2>&1 || sudo apt-get install -y -qq libssl-dev
+          bash tests/unit/apk_check.sh out-android/skcore-cli.jar
+      - name: APK checks (package, SDK levels, signature, no private keys inside)
+        run: bash tests/unit/apk_inspect.sh out-android "$BT"
+      - name: Hand the APKs over (throw-away, 1 day)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02   # v4.6.2 (sec fix 26)
+        with:
+          name: snapkit-apks
+          path: out-android/*.apk
+          retention-days: 1
+      - name: Hand skcore-cli.jar to the Windows test (throw-away, 1 day)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02   # v4.6.2 (sec fix 26)
+        with:
+          name: skcore-cli
+          path: out-android/skcore-cli.jar
+          retention-days: 1
+  test:
+    needs: [build, android]
+    # runs after the android job, or without it when that job was skipped (no Android test selected)
+    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.android.result == 'success' || needs.android.result == 'skipped') }}
     runs-on: windows-latest
     timeout-minutes: 90
     env:
@@ -101,6 +151,11 @@ jobs:
         with:
           name: snapkit-ci-release-dummy
           path: out-release
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093   # v4.3.0 (sec fix 26)
+        if: needs.android.result == 'success'
+        with:
+          name: skcore-cli
+          path: out-android
       - name: Run SnapKit tests
         shell: pwsh
         run: ./tests/run-tests.ps1

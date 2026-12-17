@@ -8,3 +8,10 @@ libzstd*.a
 zstd_obj*/
 src/setup_build.rc
 out-release/
+out-android/
+# Android signing keystore + its password never go into git (backup lives only in the project workspace)
+*.p12
+*.jks
+*.keystore
+*.pass.txt
+snapkit-apk-signing*

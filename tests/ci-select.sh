@@ -42,6 +42,10 @@
 #                                                  sec fix 17 (M6 reset codes cannot be replayed) -> tsec17_reset only
 #                                                  sec fix 28 (MSI installs paused again: msiexec / wusa from System32)
 #                                                  -> tsec28_msi only (tsec25_watch unchanged, not run)
+#   "0.7 feature 3: " (Android apps)           -> t07_apk (T07[2]); the workflow's android job runs only when apk is
+#                                                  selected (or [full]): builds both APKs + skcore-cli.jar, Linux checks
+#                                                  tests/unit/apk_check.sh, then the Windows test cross-checks with the engine
+#                                                  (changes under android/ alone select it too)
 #   "vss fix" (VSS snapshot-set fixes)          -> tests/tvss_*.ps1 + t06_clone (+ build + smoke)
 #   changed tests/t05b_X.ps1 / t05c_X / t06_X / tsecN_X -> that test
 #   nothing matched                             -> build + Windows smoke check only
@@ -85,6 +89,7 @@ else
   fi
   # test files changed by the head commit only (not the whole push range)
   if git cat-file -e "$AFTER~1^{commit}" 2>/dev/null; then
+    git diff --name-only "$AFTER~1" "$AFTER" | grep -qE '^android/|^tests/unit/(apk_check\.sh|lic_java_check\.cpp)$' && add apk
     add $(git diff --name-only "$AFTER~1" "$AFTER" | sed -nE 's#^tests/t0(5b|5c|6|7)_([A-Za-z0-9-]+)\.ps1$#\2#p')
     add $(git diff --name-only "$AFTER~1" "$AFTER" | sed -nE 's#^tests/t((sec[0-9]+|vss|fix)_[A-Za-z0-9-]+)\.ps1$#\1#p')
   fi

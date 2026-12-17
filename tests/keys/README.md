@@ -51,3 +51,10 @@ How Anis supplies the real PUBLIC keys at release time (the key pairs are not ge
    ```
 3. `SK_RELEASE_KEYS_FILE=~/snapkit-release-keys.env ./build.sh release` (or the same names as environment variables).
    The build refuses a keys file inside the repo or one that contains a private key.
+
+# Android apps (0.7 F3)
+
+The CI builds of the Key Maker app carry the TEST licence master PUBLIC key (from `src/sk_build.h`) and show "TEST BUILD".
+`tests/unit/apk_check.sh` and `tests/t07_apk.ps1` import `test-license-master-private.txt` into the Master app code
+(skcore-cli.jar) to sign test credit packs. The APK signing keystore is NOT here: it lives only outside git (owner backup)
+and, when set, in the GitHub Actions secrets SK_APK_KEYSTORE_B64 / SK_APK_KEYSTORE_PASS.
