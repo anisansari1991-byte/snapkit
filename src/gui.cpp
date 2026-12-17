@@ -113,6 +113,7 @@ enum Str {
     S_ADD_STORE, S_ADD_STORE_PICK, S_ADD_STORE_DEF, S_ADD_STORE_NONE, S_COL_FS,
     S_STORE_ENC, S_STORE_ENC_ASK, S_STORE_ENC_PW, S_NAS_REMOVE, S_NAS_REMOVE_ASK, S_NAS_NOT, S_RESCUE_USB, S_RUSB_PICK, S_RUSB_CONFIRM, S_RUSB_NONE,
     S_VERIFY_ALL, S_VERIFY_LOG, S_SHIELD_RESUME, S_SHIELD_RESUME_ASK, S_SHIELD_NONE, S_TG_OFF, S_TG_OFF_ASK, S_TG_ST_NONE, S_TG_ST_SET, S_W_ON, S_W_OFF,
+    S_TIMING_LOG,
     S_COUNT
 };
 struct StrRow { Str id; const wchar_t* en; const wchar_t* ar; };
@@ -568,6 +569,7 @@ static const StrRow STRINGS[] = {
     {S_TG_ST_SET, L"Now: set up (chat %ls). Commands: %ls.", L"الحالة الآن: مُعد (المحادثة %ls). الأوامر: %ls."},
     {S_W_ON, L"on", L"مفعّلة"},
     {S_W_OFF, L"off", L"متوقفة"},
+    {S_TIMING_LOG, L"Timing log", L"سجل الوقت"},   // feature timing: how long each snapshot / restore took
 };
 static int g_lang = 0;                       // 0 English, 1 Arabic
 static const wchar_t* T(Str id) {
@@ -1518,6 +1520,7 @@ static HWND buildHealthDialog(DlgState& st, HealthUi& ui) {
     addCtl(ui.d, L"BUTTON", T(S_REFRESH), WS_TABSTOP, 12, H - 50, 120, 32, 300);
     addCtl(ui.d, L"BUTTON", T(S_VERIFY_ALL), WS_TABSTOP, 140, H - 50, 240, 32, 301);   // gui pass 1: verify-all
     addCtl(ui.d, L"BUTTON", T(S_VERIFY_LOG), WS_TABSTOP, 388, H - 50, 180, 32, 302);   // gui pass 1: verify-log
+    addCtl(ui.d, L"BUTTON", T(S_TIMING_LOG), WS_TABSTOP, 576, H - 50, 104, 32, 303);   // feature timing: timing-log
     addCtl(ui.d, L"BUTTON", T(S_CLOSE), WS_TABSTOP | BS_DEFPUSHBUTTON, W - 132, H - 50, 120, 32, IDCANCEL);
     return ui.d;
 }
@@ -1539,6 +1542,7 @@ static void actHealth() {
     st.onCommand = [&](HWND h, int id) {
         if (id == 300) { loadHealth(ui); return false; }
         if (id == 302) { std::wstring o; int rc = runEngine(L"verify-log 50", o); textDialog(h, T(S_VERIFY_LOG), rc > 1 || rc < 0 ? F(S_FAILED, rc) + L"\n" + o : o); return false; }   // 1 = nothing checked yet (the text says so)
+        if (id == 303) { std::wstring o; int rc = runEngine(L"timing-log 50", o); textDialog(h, T(S_TIMING_LOG), rc > 1 || rc < 0 ? F(S_FAILED, rc) + L"\n" + o : o); return false; }   // 1 = nothing timed yet
         if (id == 301) { verifyAll = true; return true; }
         return true;
     };
@@ -2443,7 +2447,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if ((int)w == 59 && !g_selftest) msg(h, T(S_UNSAFE_MSG), MB_ICONWARNING);                        // sec fix 8
         if (!g_selftest && !licCodeText((int)w).empty() && msg(h, licCodeText((int)w) + L"\n\n" + T(S_LIC_OPEN), MB_YESNO | MB_ICONWARNING) == IDYES) actLicense();
         return 0;
-    case WM_APP_START: refresh(); if (!g_selftest) showImageNotice(h); return 0;   // sec fix 9: restore system updated / not
+    case WM_APP_START: refresh(); if (!g_selftest) { showImageNotice(h); std::wstring o; if (runEngine(L"timing-log last-restore", o) == 0) appendLog(o); } return 0;   // feature timing: "Last restore: took ..." (also after a boot restore)   // sec fix 9: restore system updated / not
     case WM_CLOSE: DestroyWindow(h); return 0;
     case WM_DESTROY: PostQuitMessage(0); return 0;
     }

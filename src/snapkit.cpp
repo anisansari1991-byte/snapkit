@@ -3012,6 +3012,101 @@ private:
     HANDLE h_; uint32_t sec_; uint64_t cur_ = ~0ull; std::vector<uint8_t> buf_;
 };
 
+
+// ---------------------------------------------------------------- feature timing (2026-12-17): time + size of every snapshot / restore
+// Log only (Anis 2026-12-17: simplest path, no snapshot format change - old and new .ski files are byte-for-byte the same format).
+// Every snapshot / restore prints one "Time: took h:mm:ss, ..." line, adds the numbers to its audit entry
+// and appends one line to the plain timing log:  ProgramData\SnapKit\timing.log  (running Windows)  and, for restores, also
+// <store>\timing.log (the boot restore runs in WinPE, whose ProgramData is lost at restart; the store is kept).
+// "snapkit timing-log [N]" shows both merged; "snapkit timing-log last-restore [--tsv]" shows the newest restore.
+static void appendLog(const std::wstring& file, const std::wstring& line);
+static std::wstring g_auditTiming;        // added to the audit entry of this command
+static uint64_t tmNowFt() { FILETIME f; GetSystemTimeAsFileTime(&f); return ((uint64_t)f.dwHighDateTime << 32) | f.dwLowDateTime; }
+static std::wstring tmDur(uint64_t ms) {
+    uint64_t s = (ms + 500) / 1000; wchar_t b[40];
+    swprintf(b, 40, L"%llu:%02u:%02u", (unsigned long long)(s / 3600), (unsigned)(s / 60 % 60), (unsigned)(s % 60)); return b;
+}
+static std::wstring tmSec(uint64_t ft) {       // local time with seconds
+    FILETIME f; f.dwLowDateTime = (DWORD)ft; f.dwHighDateTime = (DWORD)(ft >> 32);
+    FILETIME lf; SYSTEMTIME st; FileTimeToLocalFileTime(&f, &lf); FileTimeToSystemTime(&lf, &st);
+    wchar_t b[40]; swprintf(b, 40, L"%04u-%02u-%02u %02u:%02u:%02u", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond); return b;
+}
+static std::wstring tmSpeed(uint64_t bytes, uint64_t ms) {
+    if (ms == 0) ms = 1;
+    double v = bytes / 1048576.0 / (ms / 1000.0); wchar_t b[32];
+    swprintf(b, 32, v >= 10 ? L"%.0f MB/s" : L"%.1f MB/s", v); return b;
+}
+static void tmAppendTo(const std::wstring& path, const std::wstring& line) {
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa) && (fa.nFileSizeHigh || fa.nFileSizeLow > 2u * 1024 * 1024)) {
+        std::wstring old = path.substr(0, path.size() - 4) + L".old.log"; MoveFileExW(path.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING);
+    }
+    HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    std::string u = toUtf8(line + L"\r\n"); DWORD w; WriteFile(h, u.data(), (DWORD)u.size(), &w, nullptr); CloseHandle(h);
+}
+// kind: "snapshot", "restore (windows)", "restore (boot)", "file restore", "restore deleted"
+// one log line:  end | kind | drive | start ... | took h:mm:ss | <dataWord> X GB | <diskWord> Y GB | Z MB/s | file
+static void tmRecord(const std::wstring& kind, const std::wstring& drive, uint64_t startFt, uint64_t endFt, uint64_t ms,
+                     const wchar_t* dataWord, uint64_t data, const wchar_t* diskWord, uint64_t disk, const std::wstring& file,
+                     const std::wstring& storeDir) {
+    std::wstring sp = tmSpeed(data, ms);
+    std::wstring diskTxt = diskWord ? std::wstring(diskWord) + L" " + gb(disk) : L"-";
+    pr(L"Time: took %ls, %ls %ls, %ls, %ls  (start %ls, end %ls)\n", tmDur(ms).c_str(), dataWord, gb(data).c_str(),
+       diskWord ? diskTxt.c_str() : L"-", sp.c_str(), tmSec(startFt).c_str(), tmSec(endFt).c_str());
+    std::wstring line = tmSec(endFt) + L" | " + kind + L" | " + (drive.empty() ? L"-" : drive) + L" | start " + tmSec(startFt) + L" | took " + tmDur(ms) +
+                        L" | " + dataWord + L" " + gb(data) + L" | " + diskTxt + L" | " + sp + L" | " + (file.empty() ? L"-" : nameOf(file));
+    for (auto& ch : line) if (ch < 32) ch = L' ';
+    if (!g_auditTiming.empty()) g_auditTiming += L";";
+    g_auditTiming += L" took " + tmDur(ms) + L", " + dataWord + L" " + gb(data) + (diskWord ? L", " + diskTxt : L"") + L", " + sp;
+    appendLog(L"timing.log", line);
+    if (!storeDir.empty()) tmAppendTo(storeDir + L"\\timing.log", line);
+}
+static std::vector<std::wstring> tmSplit(const std::wstring& l) {
+    std::vector<std::wstring> f; size_t a = 0;
+    for (;;) { size_t b = l.find(L" | ", a); f.push_back(l.substr(a, b == std::wstring::npos ? std::wstring::npos : b - a)); if (b == std::wstring::npos) break; a = b + 3; }
+    return f;
+}
+static std::vector<std::wstring> tmAllLines(const std::wstring& storeOpt) {
+    std::vector<std::wstring> files; files.push_back(pdDir() + L"\\timing.log");
+    bool autoSt = storeOpt.empty() || _wcsicmp(storeOpt.c_str(), L"auto") == 0;   // no store connected: ProgramData log only (never exit 4)
+    for (auto& d : autoSt ? allStores() : readStores(storeOpt)) files.push_back(d + L"\\timing.log");
+    std::vector<std::wstring> lines;
+    for (auto& fp : files) {
+        std::vector<uint8_t> b; if (!readBytes(fp, b, 4u << 20)) continue;
+        std::wstring t = fromUtf8(std::string(b.begin(), b.end())); size_t a = 0;
+        while (a < t.size()) {
+            size_t e = t.find(L'\n', a); std::wstring l = t.substr(a, e == std::wstring::npos ? std::wstring::npos : e - a);
+            while (!l.empty() && (l.back() == L'\r' || l.back() == L' ')) l.pop_back();
+            if (tmSplit(l).size() >= 9) lines.push_back(l);
+            if (e == std::wstring::npos) break; a = e + 1;
+        }
+    }
+    std::sort(lines.begin(), lines.end());
+    lines.erase(std::unique(lines.begin(), lines.end()), lines.end());     // a Windows restore is in ProgramData + the store
+    return lines;
+}
+static int cmdTimingLog(const std::wstring& storeOpt, const std::vector<std::wstring>& a) {
+    auto lines = tmAllLines(storeOpt);
+    if (!a.empty() && a[0] == L"last-restore") {
+        for (size_t i = lines.size(); i-- > 0;) {
+            auto f = tmSplit(lines[i]);
+            if (f[1].rfind(L"restore (", 0) != 0) continue;
+            std::wstring took = f[4].size() > 5 ? f[4].substr(5) : f[4], data = f[5].find(L' ') != std::wstring::npos ? f[5].substr(f[5].find(L' ') + 1) : f[5];
+            if (g_opt.tsv) pr(L"%ls\t%ls\t%ls\t%ls\t%ls\t%ls\n", f[0].c_str(), took.c_str(), data.c_str(), f[7].c_str(), f[2].c_str(), f[1].c_str());
+            else pr(L"Last restore: took %ls, %ls, %ls  (%ls, %ls, %ls)\n", took.c_str(), data.c_str(), f[7].c_str(), f[0].c_str(), f[2].c_str(), f[1].c_str());
+            return 0;
+        }
+        if (!g_opt.tsv) pr(L"No restore recorded yet.\n");
+        return 1;
+    }
+    size_t n = a.empty() ? 50 : (size_t)std::max(1, _wtoi(a[0].c_str()));
+    if (lines.empty()) { pr(L"No snapshot or restore timed yet (timing.log is empty).\n"); return 1; }
+    pr(L"Timing log (newest last): end | what | drive | start | took | data | on disk | speed | file\n");
+    for (size_t i = lines.size() > n ? lines.size() - n : 0; i < lines.size(); ++i) pr(L"%ls\n", lines[i].c_str());
+    pr(L"Files: %ls\\timing.log (+ timing.log in each store)\n", pdDir().c_str());
+    return 0;
+}
 // ---------------------------------------------------------------- 0.5b exclude list: Skip and Keep
 // %ProgramData%\SnapKit\exclude.txt (copied into every store for the WinPE restore menu). One rule per line:
 //   skip <path>   the data of these files is not saved (stored as zeros; the files exist but are empty of data after restore)
@@ -3441,6 +3536,7 @@ static int usnUnchanged(const std::wstring& letter, const SkHeader& parent, std:
 // ---------------------------------------------------------------- create
 static int cmdCreate(const std::wstring& vol, const std::wstring& storeOpt, int keep, const std::wstring& desc) {
     licGuard(L"snapshot");   // 0.7: second licence check inside the snapshot code itself
+    const uint64_t tmStart = tmNowFt(); const ULONGLONG tmTick0 = GetTickCount64();   // feature timing: whole snapshot incl. VSS
     const bool novss = g_opt.novss;
     if (isWow64() && !novss) { epr(L"ERROR: 64-bit Windows detected. Use snapkit64.exe (VSS needs matching bitness).\n"); return 5; }
     std::wstring letter = normLetter(vol);
@@ -3692,7 +3788,7 @@ static int cmdCreate(const std::wstring& vol, const std::wstring& storeOpt, int 
     if (legacy) { pWs(FMT_LZNT1, &wsBuf, &wsFrag); ws = bigAlloc(wsBuf ? wsBuf : 4096); }
     uint8_t* encBuf = (uint8_t*)bigAlloc(cap + MAX_STORED_EXTRA);
     std::vector<MapEnt> map(legacy ? 0 : (size_t)totalChunks, MapEnt{0, 0, 0});
-    uint64_t stored = 0, bytesOut = sizeof(H), done = 0, inherited = 0;
+    uint64_t stored = 0, bytesOut = sizeof(H), done = 0, inherited = 0, readTotal = 0;
     DWORD t0 = GetTickCount();
     if (nthreads > 1) pr(L"Compression: zstd level %d (%ls), %d threads\n", level, levelName(level).c_str(), nthreads);
     else if (!legacy) pr(L"Compression: zstd level %d (%ls)\n", level, levelName(level).c_str());
@@ -3740,6 +3836,7 @@ static int cmdCreate(const std::wstring& vol, const std::wstring& storeOpt, int 
             // read in a loop; the last bytes of a shadow device can come back short at the volume end
             DWORD got = 0, total = 0;
             while (total < n && ReadFile(hv, raw + total, n - total, &got, nullptr) && got) total += got;
+            readTotal += n;                                                            // feature timing: used data read
             if (total < n) {
                 if (off + n < volBytes - 64ull * 1024 * 1024) die(L"read snapshot");   // short read in the middle = real error
                 memset(raw + total, 0, n - total);                                      // tail beyond readable end: zero-fill
@@ -3804,6 +3901,7 @@ static int cmdCreate(const std::wstring& vol, const std::wstring& storeOpt, int 
         sealPut(H, sl);
     }
     H.storedChunks = stored; H.storedBytes = bytesOut; H.complete = 1; ++g_licSnapsMade;
+    const uint64_t tmEnd = tmNowFt(); const uint64_t tmMs = GetTickCount64() - tmTick0;
     if (sealIt && !sameAsParent && !sealMacs(H, enc ? kdkNew : nullptr)) epr(L"WARNING: no seal key on this PC - the snapshot is not sealed.\n");
     SecureZeroMemory(kdkNew, 32);
     if (!seekTo(ho, 0) || !writeAll(ho, &H, sizeof(H))) die(L"finalize header");
@@ -3830,6 +3928,7 @@ static int cmdCreate(const std::wstring& vol, const std::wstring& storeOpt, int 
     pr(L"\nDone: %ls  (%ls, %.1f%% of used data, %.0f s)%ls\n", outPath.c_str(), gb(bytesOut).c_str(),
             usedCount ? bytesOut * 100.0 / (usedCount * (double)CHUNK) : 0.0, sec, inc ? L"  [incremental]" : L"");
     if (inc) pr(L"  %llu of %llu chunks unchanged since the parent (not stored again).\n", (unsigned long long)inherited, (unsigned long long)usedCount);
+    tmRecord(L"snapshot", letter, tmStart, tmEnd, tmMs, L"read", readTotal, L"on disk", bytesOut, outPath, L"");   // feature timing
 
     // retention policy when no --keep was given: GFS (7 daily / 4 weekly / 12 monthly by default)
     if (SKF_GFS && keep < 0 && lower(setting(L"retention", L"gfs")) == L"gfs") {
@@ -3862,7 +3961,7 @@ static std::wstring pickImage(const std::vector<std::wstring>& dirs, const std::
 // 0.5c delta restore (hTarget given, delta on): each chunk of the target is read first; when its XXH64 + CRC32 fingerprint
 // equals the snapshot's chunk map entry (0.5b+ images) or its bytes equal the decoded chunk (older images), it is skipped.
 // Only differing chunks are written, so the result is the same as writing every chunk. --full writes every chunk.
-static uint64_t g_restWritten = 0, g_restTotal = 0, g_restBytes = 0;
+static uint64_t g_restWritten = 0, g_restTotal = 0, g_restBytes = 0, g_restData = 0;   // g_restData: feature timing, drive data restored (written + already identical)
 static int g_procSeal = SS_LEGACY;   // sec fix 5: seal state of the snapshot processImage opened last (worst of its chain)
 static bool processImage(const std::wstring& path, HANDLE hTarget, SkHeader* outH, bool delta = false, int mode = AM_STRICT) {
     Chain c; std::wstring err;
@@ -3880,7 +3979,7 @@ static bool processImage(const std::wstring& path, HANDLE hTarget, SkHeader* out
     auto tick = [&]() { uint64_t p = ++done * 100 / (total ? total : 1); if (p != lastPct) { lastPct = p; pr(L"\r  %3llu%%   ", (unsigned long long)p); } };
     bool ok = true;
     uint8_t* cur = (delta && hTarget != INVALID_HANDLE_VALUE) ? (uint8_t*)bigAlloc(H.chunkSize) : nullptr;
-    g_restWritten = g_restTotal = g_restBytes = 0;
+    g_restWritten = g_restTotal = g_restBytes = g_restData = 0;
     for (size_t i = 0; i < c.src.size() && ok; ++i) {
         if (c.src[i] < 0) continue;
         uint32_t rs = 0;
@@ -3891,6 +3990,7 @@ static bool processImage(const std::wstring& path, HANDLE hTarget, SkHeader* out
             clen = (uint32_t)std::min<uint64_t>(H.chunkSize, H.volumeBytes > at ? H.volumeBytes - at : 0);
             haveCur = clen && seekTo(hTarget, at) && readAll(hTarget, cur, clen);
             if (haveCur && !c.map.empty() && xxh64(cur, clen) == c.map[i].hash && pCrc(0, cur, clen) == c.map[i].crc) {
+                g_restData += clen;
                 tick();
                 continue;                                     // same content already on the target
             }
@@ -3899,6 +3999,7 @@ static bool processImage(const std::wstring& path, HANDLE hTarget, SkHeader* out
             epr(L"ERROR: %ls at chunk %llu (%ls)\n", e, (unsigned long long)i, nameOf(c.imgs[(size_t)c.src[i]]->path).c_str()); ok = false; break;
         }
         if (hTarget != INVALID_HANDLE_VALUE) {
+            g_restData += rs;
             bool same = cur && haveCur && c.map.empty() && rs == clen && memcmp(cur, raw, rs) == 0;
             if (!same) {
                 if (!seekTo(hTarget, (uint64_t)i * H.chunkSize) || !writeAll(hTarget, raw, rs)) die(L"write to target volume");
@@ -3945,6 +4046,7 @@ static int cmdRestore(const std::wstring& storeOpt, const std::wstring& sel, con
         wchar_t ans[16] = {0}; fgetws(ans, 16, stdin);
         if (wcsncmp(ans, L"YES", 3) != 0) { pr(L"Cancelled.\n"); return 1; }
     }
+    const uint64_t tmStart = tmNowFt(); const ULONGLONG tmTick0 = GetTickCount64();   // feature timing: check + write (not the questions)
     if (!processImage(img, INVALID_HANDLE_VALUE, nullptr)) { epr(L"Image check failed, nothing was written.\n"); return g_lastErr ? g_lastErr : 8; }
 
     // Keep list: current files that must survive the restore
@@ -3983,6 +4085,11 @@ static int cmdRestore(const std::wstring& storeOpt, const std::wstring& sel, con
         CreateDirectoryW(pdDir().c_str(), nullptr);
         hf = CreateFileW(restoredFlag(pdDir(), H.volumeSerial).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
         if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
+    }
+    if (ok) {   // feature timing: Time line + timing.log (ProgramData and the store: the boot restore's ProgramData is lost at restart)
+        uint64_t ms = GetTickCount64() - tmTick0;
+        tmRecord(secInPE() ? L"restore (boot)" : L"restore (windows)", H.sourceLetter, tmStart, tmNowFt(), ms, L"restored", g_restData,
+                 L"written", g_restBytes, img, dirOf(img));
     }
     pr(ok ? L"Restore finished. Reboot now.\n" : L"RESTORE FAILED - volume may be inconsistent; try again or pick another snapshot.\n");
     return ok ? 0 : 10;
@@ -5719,6 +5826,7 @@ static void auditFinish(int rc) {
     if (g_auditAction == L"password-check" && rc == 0) return;   // only wrong password checks are worth a line
     std::wstring det = g_auditDetail;
     if (!g_auditObj.empty()) det += L"  [" + nameOf(g_auditObj) + L"]";
+    if (!g_auditTiming.empty()) det += L"  [time:" + g_auditTiming + L"]";   // feature timing
     auditWrite(g_auditAction, rc == 0 ? L"ok" : L"fail(" + std::to_wstring(rc) + L")", det);
     if (SKF_TELEGRAM && g_auditAction == L"create" && rc != 0) tgNotify(L"Snapshot FAILED (code " + std::to_wstring(rc) + L"): " + det);
 }
@@ -11571,7 +11679,7 @@ static bool licFree(const std::wstring& cmd, const std::vector<std::wstring>& a)
     std::wstring s0 = a.empty() ? L"" : lower(a[0]);
     static const wchar_t* freeCmds[] = { L"license", L"licenses", L"about", L"--version", L"help", L"selftest", L"list", L"info", L"stores", L"volumes", L"disks",
         L"diskof", L"checkdisk", L"copy-boot", L"store-init", L"store-plan", L"store-map", L"config", L"exclude", L"retention", L"schedule", L"password",
-        L"reset-request", L"reset-apply", L"secure", L"cert-clean", L"menu-ask", L"boot-unlock", L"pc-key", L"store-register", L"nas-add", L"nas-list", L"nas-remove", L"audit", L"verify-log", L"space", L"update", L"online" };   // update / online check themselves
+        L"reset-request", L"reset-apply", L"secure", L"cert-clean", L"menu-ask", L"boot-unlock", L"pc-key", L"store-register", L"nas-add", L"nas-list", L"nas-remove", L"audit", L"verify-log", L"timing-log", L"space", L"update", L"online" };   // update / online check themselves
     for (auto* c : freeCmds) if (cmd == c) return true;
     static const wchar_t* offSubs[] = { L"status", L"off", L"remove", L"clear", L"disconnect", L"unpair", L"list" };
     if (cmd == L"agent" || cmd == L"shield" || cmd == L"watch" || cmd == L"rescue" || cmd == L"boot-key" || cmd == L"telegram" || cmd == L"cloud" || cmd == L"console")
@@ -12272,6 +12380,7 @@ L"                  [--tag manual|pre-install|scheduled]  (manual + pre-install:
 L"                  [--skip-if-unchanged]  (scheduled only: no new snapshot when nothing changed; config skipunchanged)\n"
 L"  snapkit list    [--store ...] [--tsv]          (Type: full / inc<parent#>; full* = older LZNT1 image)\n"
 L"  snapkit verify  <#|file>        snapkit verify-all [--log] [--notify]      snapkit verify-log [N]\n"
+L"  snapkit timing-log [N] | last-restore [--tsv]   (how long each snapshot / restore took: start, end, GB, MB/s)\n"
 L"  snapkit restore <#|file> [--target auto|<letter>] [--yes] [--no-keep] [--store ...] [--trust-unverified]\n"
 L"  snapkit trust <#|file|all> [--yes]   snapkit trust-check <#>   (seal: snapshots not sealed by this PC - older format or\n"
 L"                  another PC - are refused (exit 46) until trusted; a snapshot changed outside SnapKit is always refused (47))\n"
@@ -12489,6 +12598,7 @@ static int dispatch(const std::wstring& cmd, std::vector<std::wstring>& poss, co
     if (SKF_GFS && cmd == L"retention") return cmdRetention(poss);
     if (SKF_GFS && cmd == L"prune")     return cmdPrune(store);
     if (SKF_VERIFY && cmd == L"verify-all") return cmdVerifyAll(store);
+    if (cmd == L"timing-log") return cmdTimingLog(store, poss);   // feature timing
     if (SKF_VERIFY && cmd == L"verify-log") return cmdVerifyLog(pos.empty() ? 20 : _wtoi(pos.c_str()));
     if (SKF_VERIFY && cmd == L"schedule")   return cmdSchedule(poss);
     if (SKF_STOREMAP && cmd == L"store-map")  return cmdStoreMap(poss);
