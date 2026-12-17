@@ -4523,12 +4523,15 @@ static int cmdInfo(const std::wstring& storeOpt, const std::wstring& sel) {
         if (hr == 2) die(L"open image");
         if (hr) { epr(L"ERROR: %ls\n", why.c_str()); return hr; } }
     // machine readable, for rescue.cmd:  for /f "tokens=1,* delims==" %a in ('snapkit info 3') do set SK_%a=%b
-    pr(L"FILE=%ls\nLETTER=%ls\nSIZE_MB=%llu\nLABEL=%ls\nDATE=%ls\n", img.c_str(), H.sourceLetter,
-            (unsigned long long)((H.volumeBytes + 1048575) / 1048576), H.sourceLabel, fmtTime(H.createdFileTime).c_str());
+    // sec fix 21 (audit L8): every text value is made safe for cmd before printing: no line breaks / control characters and
+    // none of " & | < > ^ % ! (a crafted volume label or path could otherwise add a line like TRUST_UNVERIFIED=1 in rescue.cmd)
+    auto cmdSafe = [](std::wstring v) { for (auto& ch : v) if (ch < 32 || ch == 127 || wcschr(L"\"&|<>^%!", ch)) ch = L'_'; return v; };
+    pr(L"FILE=%ls\nLETTER=%ls\nSIZE_MB=%llu\nLABEL=%ls\nDATE=%ls\n", cmdSafe(img).c_str(), cmdSafe(H.sourceLetter).c_str(),
+            (unsigned long long)((H.volumeBytes + 1048575) / 1048576), cmdSafe(H.sourceLabel).c_str(), fmtTime(H.createdFileTime).c_str());
     std::wstring parent;
     if (isIncremental(H)) { parent = findImageById(H.parentId, dirOf(img)); if (parent.empty()) parent = L"MISSING (taken " + fmtTime(H.parentTime) + L")"; }
     pr(L"FORMAT=%u\nKIND=%ls\nPARENT=%ls\nDEPTH=%u\nCOMPRESSION=%ls\nLEVEL=%d\nSTORED_MB=%llu\nUSED_CHUNKS=%llu\nINHERITED_CHUNKS=%llu\nEXCLUDED_CHUNKS=%llu\nENCRYPTED=%d\nLOCKED=%d\nORIGIN=%ls\n",
-       H.version, H.version != SK_VERSION3 ? L"full" : (isIncremental(H) ? L"incremental" : L"full"), parent.c_str(), H.chainDepth,
+       H.version, H.version != SK_VERSION3 ? L"full" : (isIncremental(H) ? L"incremental" : L"full"), cmdSafe(parent).c_str(), H.chainDepth,
        H.version == SK_VERSION3 ? L"zstd" : L"lznt1", H.compLevel, (unsigned long long)(H.storedBytes >> 20),
        (unsigned long long)H.usedChunks, (unsigned long long)H.inheritedChunks, (unsigned long long)H.excludedChunks,
        (H.attrFlags & HF_ENCRYPTED) ? 1 : 0, (H.attrFlags & HF_LOCKED) ? 1 : 0, originName(H.origin));

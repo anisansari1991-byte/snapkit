@@ -36,7 +36,8 @@ if not defined AUTO for %%v in (BAD EMPTY EOF) do if "!SNAP!"=="%%v" (echo Not a
 if defined AUTO for /f "delims=0123456789" %%x in ("!SNAP!") do if not exist "!SNAP!" (echo Not a snapshot number or file. & exit /b 1)
 set SK_SIZE_MB=
 set SK_FILE=
-for /f "tokens=1,* delims==" %%a in ('%SK% info %SNAP%') do set "SK_%%a=%%b"
+rem sec fix 21 (L8): only the four values this script needs are taken from "snapkit info" (never SK_TRUST_UNVERIFIED etc.)
+for /f "tokens=1,* delims==" %%a in ('%SK% info %SNAP%') do for %%k in (FILE LETTER SIZE_MB DATE) do if /i "%%a"=="%%k" set "SK_%%a=%%b"
 if not defined SK_SIZE_MB (echo Snapshot %SNAP% not found. & exit /b 2)
 rem sec fix 5 (audit H2): a changed snapshot is refused; one without this PC's seal only after YES (or SK_TRUST_UNVERIFIED=1,
 rem set by the boot screen after its own confirmation)
