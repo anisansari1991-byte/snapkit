@@ -12,7 +12,7 @@ $py22 = (Get-Command python -ErrorAction SilentlyContinue).Source; if (-not $py2
 $mock22 = Start-Process $py22 -ArgumentList @((Join-Path $PSScriptRoot 'mock_telegram.py'), '8766', $tok22, $md22) -PassThru -WindowStyle Hidden
 Start-Sleep 3
 function Sent22() { if (Test-Path "$md22\sent.jsonl") { @(Get-Content "$md22\sent.jsonl" | ForEach-Object { ($_ | ConvertFrom-Json) }) } else { @() } }
-function Ups22($list) { $list | ConvertTo-Json -Depth 6 | Set-Content "$md22\updates.json" -Encoding utf8 }
+function Ups22($list) { ConvertTo-Json -InputObject @($list) -Depth 6 | Set-Content "$md22\updates.json" -Encoding utf8 }
 function Msg22($id, $chat, $type, $from, $text, $mid) { @{ update_id = $id; message = @{ message_id = $mid; from = @{ id = $from }; chat = @{ id = $chat; type = $type }; text = $text } } }
 Run $sk @('telegram', 'api', 'http://127.0.0.1:8766') | Out-Null
 $env:SK_TG_TOKEN = $tok22; $env:SK_TG_PIN = '246813'
