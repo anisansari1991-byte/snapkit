@@ -7061,6 +7061,12 @@ static bool tgSendWith(const TgCfg& c, const std::wstring& text) {
     int code = tgHttp(tgApi() + L"/bot" + fromUtf8(c.token) + L"/sendMessage", body, resp);
     return code == 200;
 }
+// sec fix 22 (audit L1): the message that carried the PIN is deleted from the chat right after it was read (best effort)
+static void tgDeleteMsg(const TgCfg& c, long long msgId) {
+    if (msgId <= 0) return;
+    std::string resp, body = "{\"chat_id\":\"" + jsonEsc(c.chat) + "\",\"message_id\":" + std::to_string(msgId) + "}";
+    tgHttp(tgApi() + L"/bot" + fromUtf8(c.token) + L"/deleteMessage", body, resp);
+}
 static void tgNotify(const std::wstring& text) {      // called for every alert; silent when Telegram is not set up
     TgCfg c; if (!tgLoad(c)) return;
     wchar_t pc[64] = {0}; DWORD n = 64; GetComputerNameW(pc, &n);
@@ -7090,23 +7096,30 @@ static std::wstring tgStatusText() {
     t += L"\nShield: " + setting(L"shield", L"off") + L", install watcher: " + setting(L"watch", L"off");
     return t;
 }
-static int tgHandle(TgCfg& c, const std::string& chat, const std::string& text) {
+static int tgHandle(TgCfg& c, const std::string& chat, const std::string& text, long long msgId = 0) {
     if (chat != c.chat) return 0;                                         // other chats are ignored silently
     std::string cmd = text, pin; size_t sp = text.find(' ');
     if (sp != std::string::npos) { cmd = text.substr(0, sp); pin = text.substr(sp + 1); while (!pin.empty() && pin.back() == ' ') pin.pop_back(); }
     size_t at = cmd.find('@'); if (at != std::string::npos) cmd = cmd.substr(0, at);
+    if (!pin.empty()) tgDeleteMsg(c, msgId);                              // sec fix 22: the PIN does not stay in the chat
     if (cmd != "/status" && cmd != "/snapshot") { tgSendWith(c, L"SnapKit commands: /status <PIN>, /snapshot <PIN>"); return 0; }
     uint64_t lockUntil = _wcstoui64(setting(L"tglock", L"0").c_str(), nullptr, 10);
-    if (lockUntil && nowFt() < lockUntil) { tgSendWith(c, L"Too many wrong PINs - commands are locked for 15 minutes."); return 0; }
+    std::wstring lockMin = setting(L"tglockmin", L"15");
+    if (lockUntil && nowFt() < lockUntil) { tgSendWith(c, L"Too many wrong PINs - commands are locked for " + lockMin + L" minutes."); return 0; }
     if (c.pinHash.empty() || pin.empty() || !pinMatches(pin, c.pinSalt, c.pinHash)) {
         int bad = _wtoi(setting(L"tgbad", L"0").c_str()) + 1;
-        if (bad >= 5) { saveSetting(L"tglock", std::to_wstring(nowFt() + 15ull * 60 * 10000000ull)); saveSetting(L"tgbad", L"0"); }
+        if (bad >= 5) {   // sec fix 22: every new lock lasts twice as long (15, 30, 60 ... minutes, at most 24 hours) until a right PIN
+            int locks = _wtoi(setting(L"tglocks", L"0").c_str());
+            uint64_t mins = 15ull << (locks > 6 ? 6 : locks); if (mins > 1440) mins = 1440;
+            saveSetting(L"tglock", std::to_wstring(nowFt() + mins * 60 * 10000000ull)); saveSetting(L"tgbad", L"0");
+            saveSetting(L"tglocks", std::to_wstring(locks + 1)); saveSetting(L"tglockmin", std::to_wstring(mins));
+        }
         else saveSetting(L"tgbad", std::to_wstring(bad));
         tgSendWith(c, c.pinHash.empty() ? L"No PIN is set on the PC - commands are off." : L"Wrong PIN.");
         auditWrite(L"telegram", L"fail(pin)", fromUtf8(cmd));
         return 0;
     }
-    saveSetting(L"tgbad", L"0");
+    saveSetting(L"tgbad", L"0"); saveSetting(L"tglocks", L"");
     if (cmd == "/status") { tgSendWith(c, tgStatusText()); auditWrite(L"telegram", L"ok", L"/status"); return 1; }
     wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
     std::wstring line = L"\"" + std::wstring(exe) + L"\" create auto --tag manual --background --desc \"Telegram\"";
@@ -7143,10 +7156,16 @@ static int tgListen(int forSeconds) {
                 if (ch == '"') inStr = true; else if (ch == '{') ++depth; else if (ch == '}' && --depth == 0) break;
             }
             std::string seg = resp.substr(b, i - b + 1);
-            long long uid = 0, chat = 0; std::string text;
+            long long uid = 0, chat = 0, from = 0, msgId = 0; std::string text, ctype;
             if (!jsonNum(seg, 0, "update_id", uid)) continue;
-            size_t cp = seg.find("\"chat\"");
-            if (cp != std::string::npos && jsonNum(seg, cp, "id", chat) && jsonStr(seg, 0, "text", text)) handled += tgHandle(c, std::to_string(chat), text);
+            size_t cp = seg.find("\"chat\""), fp = seg.find("\"from\"");
+            // sec fix 22 (audit L1): only a PRIVATE chat with the bot, and only when the sender is that chat's owner
+            // (in a private chat the chat id is the user id) - group / channel messages are ignored
+            if (cp != std::string::npos) jsonStr(seg, cp, "type", ctype);
+            if (fp != std::string::npos) jsonNum(seg, fp, "id", from);
+            jsonNum(seg, 0, "message_id", msgId);
+            if (cp != std::string::npos && jsonNum(seg, cp, "id", chat) && jsonStr(seg, 0, "text", text) && ctype == "private" && from == chat)
+                handled += tgHandle(c, std::to_string(chat), text, msgId);
             saveSetting(L"tgoffset", std::to_wstring(uid + 1));
         }
         if (forSeconds > 0) Sleep(500);
@@ -7163,6 +7182,8 @@ static int cmdTelegram(const std::vector<std::wstring>& a) {
         std::wstring tok;
         if (!envPassword(L"SK_TG_TOKEN", tok) && !(stdinIsConsole() && readHidden(L"Bot token: ", tok))) { epr(L"ERROR: give the bot token in SK_TG_TOKEN (or type it).\n"); return 1; }
         if (g_opt.chat.empty()) { epr(L"ERROR: --chat <chat id> is needed.\n"); return 1; }
+        {   bool num = g_opt.chat.size() <= 15; for (wchar_t ch : g_opt.chat) if (!iswdigit(ch)) num = false;   // sec fix 22 (L1)
+            if (!num) { epr(L"ERROR: the chat id must be YOUR private chat with the bot (a positive number, like 123456789). Group chats are not allowed.\n"); return 1; } }
         std::string t = toUtf8(tok);
         if (t.find(':') == std::string::npos || t.size() < 20) { epr(L"ERROR: that does not look like a bot token (it is like 123456789:AA...).\n"); return 1; }
         TgCfg c; c.token = t; c.chat = toUtf8(g_opt.chat);
@@ -7178,7 +7199,7 @@ static int cmdTelegram(const std::vector<std::wstring>& a) {
     if (sub == L"clear") { DeleteFileW(tgPath().c_str()); for (auto* k : {L"tgoffset", L"tglock", L"tgbad"}) saveSetting(k, L""); pr(L"Telegram settings removed.\n"); return 0; }
     if (sub == L"store") { saveSetting(L"telegramstore", a.size() >= 2 && _wcsicmp(a[1].c_str(), L"default") != 0 ? a[1] : L""); pr(L"/snapshot store = %ls\n", setting(L"telegramstore", L"default").c_str()); return 0; }
     if (sub == L"drives") { std::wstring v; for (size_t i = 1; i < a.size(); ++i) v += (v.empty() ? L"" : L" ") + a[i]; if (_wcsicmp(v.c_str(), L"auto") == 0) v.clear(); saveSetting(L"telegramdrives", v); pr(L"/snapshot drives = %ls\n", v.empty() ? L"auto" : v.c_str()); return 0; }
-    if (sub == L"unlock") { saveSetting(L"tglock", L""); saveSetting(L"tgbad", L""); pr(L"Telegram commands unlocked.\n"); return 0; }
+    if (sub == L"unlock") { saveSetting(L"tglock", L""); saveSetting(L"tgbad", L""); saveSetting(L"tglocks", L""); pr(L"Telegram commands unlocked.\n"); return 0; }
     if (sub == L"alert") { if (a.size() < 2) return 1; notifyUser(a[1], false); return 0; }    // sends one alert the normal way (alerts.log + Telegram)
     if (sub == L"api" && !SK_BUILD_IS_TEST) { epr(L"ERROR: the Telegram server cannot be changed in this version (api.telegram.org over https only).\n"); return 1; }   // sec fix 19 (M8)
     if (sub == L"api") { saveSetting(L"telegramapi", a.size() >= 2 ? a[1] : L""); pr(L"Telegram API = %ls\n", tgApi().c_str()); return 0; }
