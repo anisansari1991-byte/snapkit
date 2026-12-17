@@ -106,6 +106,8 @@ enum Str {
     S_LC_PW_WRONG, S_LC_PW_LOCKED,
     // sec fix 16 (M5): password + PIN strength
     S_PW_HINT, S_PW_SHORT, S_PW_WEAK, S_TG_PIN_SHORT,
+    // sec fix 27: Arabic text for messages of sec fixes 17, 18 and 22 that only showed the engine's English text
+    S_TG_CHAT_BAD, S_RESET_REFUSED, S_SCHED_ADMIN,
     S_COUNT
 };
 struct StrRow { Str id; const wchar_t* en; const wchar_t* ar; };
@@ -528,6 +530,12 @@ static const StrRow STRINGS[] = {
     {S_PW_WEAK, L"This password is easy to guess (only one kind of character, a simple run like 12345678, or a common word). A longer one is much safer.\n\nUse it anyway?",
      L"كلمة المرور هذه سهلة التخمين (نوع واحد فقط من الأحرف، أو تسلسل بسيط مثل 12345678، أو كلمة شائعة). الأطول أكثر أماناً بكثير.\n\nهل تريد استخدامها على أي حال؟"},
     {S_TG_PIN_SHORT, L"The PIN needs at least 6 digits (numbers only).", L"يحتاج رمز PIN إلى 6 أرقام على الأقل (أرقام فقط)."},
+    {S_TG_CHAT_BAD, L"The chat id must be the number of your own private chat with the bot (digits only). Group ids (starting with -) are not allowed: commands are taken only from your private chat.",
+                    L"يجب أن يكون معرّف المحادثة رقم محادثتك الخاصة مع البوت (أرقام فقط). لا يُسمح بمعرّفات المجموعات (التي تبدأ بـ -): تُقبل الأوامر من محادثتك الخاصة فقط."},
+    {S_RESET_REFUSED, L"The reset code was not accepted. A code works only once, only for the newest request, for 7 days, and only while the password has not changed. Make a new request and ask for a new code.",
+                      L"لم يُقبل رمز إعادة التعيين. يعمل الرمز مرة واحدة فقط، ولأحدث طلب فقط، لمدة 7 أيام، وما دامت كلمة المرور لم تتغير. أنشئ طلباً جديداً واطلب رمزاً جديداً."},
+    {S_SCHED_ADMIN, L"Not saved: scheduled tasks run as SYSTEM, so they are made only for SnapKit installed with SnapKitSetup (in Program Files), not for a copy in a folder that normal users can change.",
+                    L"لم يُحفظ: المهام المجدولة تعمل بصلاحيات SYSTEM، لذلك تُنشأ فقط لبرنامج SnapKit المثبّت عبر SnapKitSetup (في Program Files)، وليس لنسخة في مجلد يستطيع المستخدمون العاديون تغييره."},
 };
 static int g_lang = 0;                       // 0 English, 1 Arabic
 static const wchar_t* T(Str id) {
@@ -1204,6 +1212,14 @@ static bool pwAcceptable(HWND h, const std::wstring& pw) {      // ask before a 
     if (s == 0) { msg(h, T(S_PW_SHORT), MB_ICONWARNING); return false; }
     return s == 2 || msg(h, T(S_PW_WEAK), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
 }
+// sec fix 27: same rule as "snapkit telegram set --chat" (sec fix 22): a private chat id is a positive number
+static bool chatAcceptable(const std::wstring& c) {
+    if (c.empty() || c.size() > 15) return false;
+    for (wchar_t ch : c) if (ch < L'0' || ch > L'9') return false;
+    return c != std::wstring(c.size(), L'0');
+}
+// sec fix 27: the engine refused a SYSTEM task (sec fix 18, exit 9 "task ... not created") -> plain EN / AR reason first
+static std::wstring schedNote(const std::wstring& engineOut) { return engineOut.find(L"not created") != std::wstring::npos ? std::wstring(T(S_SCHED_ADMIN)) + L"\n\n" : L""; }
 static bool pinAcceptable(const std::wstring& pin) { if (pin.size() < 6) return false; for (wchar_t c : pin) if (c < L'0' || c > L'9') return false; return true; }
 static void actPassword() {
     bool set = passwordIsSet();
@@ -1236,6 +1252,7 @@ static void actPassword() {
         if (!v[1].empty() && !pwAcceptable(g_main, v[1])) return;
         EnvList env; if (!v[1].empty()) env.push_back({L"SK_NEW_PASSWORD", hexPw(v[1])});
         rc = runEngine(L"reset-apply " + quoteArg(v[0]), o, env);
+        if (rc == 22) { appendLog(o); msg(g_main, F(S_FAILED, rc) + L"\n" + T(S_RESET_REFUSED) + L"\n\n" + o, MB_ICONERROR); return; }   // sec fix 27
     } else return;
     appendLog(o);
     msg(g_main, rc ? F(S_FAILED, rc) + L"\n" + o : std::wstring(T(S_DONE)), rc ? MB_ICONERROR : MB_ICONINFORMATION);
@@ -1492,7 +1509,7 @@ static void actSettings() {
             else run(std::wstring(L"schedule ") + kinds[k] + L" daily " + v[i]);
         }
         appendLog(all);
-        msg(h, rc ? F(S_FAILED, rc) + L"\n" + all : std::wstring(T(S_SAVED)), rc ? MB_ICONERROR : MB_ICONINFORMATION);
+        msg(h, rc ? F(S_FAILED, rc) + L"\n" + schedNote(all) + all : std::wstring(T(S_SAVED)), rc ? MB_ICONERROR : MB_ICONINFORMATION);   // sec fix 27
         loadSettings(ui);
         return false;
     };
@@ -1503,6 +1520,7 @@ static void actTelegram(HWND owner) {
     int r = formDialog(owner, T(S_TELEGRAM), T(S_TG_INFO), {{T(S_TG_TOKEN), true, L""}, {T(S_TG_CHAT), false, L""}, {T(S_TG_PIN), true, L""}}, v, {{350, T(S_TG_TEST)}});
     if (v.size() < 3) return;
     if ((r == IDOK || r == 350) && !v[2].empty() && !pinAcceptable(v[2])) { msg(owner, T(S_TG_PIN_SHORT), MB_ICONWARNING); return; }   // sec fix 16
+    if ((r == IDOK || (r == 350 && !v[0].empty())) && !chatAcceptable(v[1])) { msg(owner, T(S_TG_CHAT_BAD), MB_ICONWARNING); return; }   // sec fix 27 (engine rule of sec fix 22)
     std::wstring o; int rc = 0;
     if (r == IDOK || (r == 350 && !v[0].empty())) {
         EnvList env{{L"SK_TG_TOKEN", hexPw(v[0])}}; if (!v[2].empty()) env.push_back({L"SK_TG_PIN", hexPw(v[2])});
@@ -1699,7 +1717,7 @@ static void actProtect() {
         bool sh = SendMessageW(ui.shield, BM_GETCHECK, 0, 0) == BST_CHECKED;
         if (sh != wasShield) { rc |= runEngine(sh ? L"shield on" : L"shield off", o); all += o; wasShield = sh; }
         appendLog(all);   // protect-apply
-        msg(h, rc ? F(S_FAILED, rc) + L"\n" + all : std::wstring(T(S_SAVED)), rc ? MB_ICONERROR : MB_ICONINFORMATION);
+        msg(h, rc ? F(S_FAILED, rc) + L"\n" + schedNote(all) + all : std::wstring(T(S_SAVED)), rc ? MB_ICONERROR : MB_ICONINFORMATION);   // sec fix 27
         return false;
     };
     runModal(g_main, ui.d, st);
@@ -2527,6 +2545,11 @@ static int selftest(const std::wstring& logPath) {
               pwStrength(L"Shop-opens-at-9") == 2 && pwStrength(L"my shop opens at nine") == 2 && pinAcceptable(L"246813") && !pinAcceptable(L"2468") && !pinAcceptable(L"24681a") &&
               std::wstring(T(S_PW_HINT)).find(L"8") != std::wstring::npos && std::wstring(T(S_TG_PIN)).find(L"6") != std::wstring::npos &&
               (lang == 0 || (*STRINGS[S_PW_HINT].ar && *STRINGS[S_PW_SHORT].ar && *STRINGS[S_PW_WEAK].ar && *STRINGS[S_TG_PIN_SHORT].ar)));
+        check((std::wstring(L"sec27: Arabic + English text for the chat id rule, refused reset code and schedule refusal; chat id check - ") + L_).c_str(),
+              chatAcceptable(L"123456789") && !chatAcceptable(L"-1001234567") && !chatAcceptable(L"12a4") && !chatAcceptable(L"") && !chatAcceptable(L"000") &&
+              std::wstring(T(S_TG_CHAT_BAD)).find(L"-") != std::wstring::npos && std::wstring(T(S_RESET_REFUSED)).find(L"7") != std::wstring::npos &&
+              schedNote(L"ERROR: task \"SnapKit Daily Snapshot\" not created. x").find(L"SnapKitSetup") != std::wstring::npos && schedNote(L"ok").empty() &&
+              (lang == 0 || (*STRINGS[S_TG_CHAT_BAD].ar && *STRINGS[S_RESET_REFUSED].ar && *STRINGS[S_SCHED_ADMIN].ar)));
         check((std::wstring(L"sec15: remote restore wrong-password and 15-minute block messages - ") + L_).c_str(),
               F(S_LC_PW_WRONG, L"PC9").find(L"PC9") != std::wstring::npos && F(S_LC_PW_LOCKED, L"PC9").find(L"PC9") != std::wstring::npos &&
               F(S_LC_PW_LOCKED, L"PC9").find(L"15") != std::wstring::npos && (lang == 0 || (*STRINGS[S_LC_PW_WRONG].ar && *STRINGS[S_LC_PW_LOCKED].ar)));

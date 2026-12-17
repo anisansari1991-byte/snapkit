@@ -1170,8 +1170,8 @@ int wmain(int argc, wchar_t** argv) {
                            && handleSd(cfgHold, sd) && trustedOwner(sdOwner(sd));
             if (trusted) cfgPath = autoCfg;
             else {
-                wprintf(L"  ! snapkit-deploy.ini next to SnapKitSetup.exe NOT used: %ls. Give it with /config <file> to use it anyway.\n",
-                        cfgHold == INVALID_HANDLE_VALUE ? L"it cannot be opened" : (sd.empty() ? L"it is a link" : (L"it belongs to " + sidName(sdOwner(sd)) + L", not to an administrator").c_str()));
+                wstring en = L"  ! snapkit-deploy.ini next to SnapKitSetup.exe NOT used: " + wstring(cfgHold == INVALID_HANDLE_VALUE ? L"it cannot be opened" : (sd.empty() ? L"it is a link" : L"it belongs to " + sidName(sdOwner(sd)) + L", not to an administrator")) + L". Give it with /config <file> to use it anyway.";
+                sayEnAr(en.c_str(), L"  ! لم يُستخدم الملف snapkit-deploy.ini الموجود بجوار SnapKitSetup.exe: مالكه ليس مسؤول النظام (أو هو رابط أو لا يمكن فتحه). لاستخدامه رغم ذلك: ‎/config <الملف>.");   // sec fix 27: Arabic line
                 if (cfgHold != INVALID_HANDLE_VALUE) { CloseHandle(cfgHold); cfgHold = INVALID_HANDLE_VALUE; }
             }
         }
@@ -1391,11 +1391,12 @@ int wmain(int argc, wchar_t** argv) {
             wprintf(L"\n[2/4] Using boot.wim + boot.sdi found next to SnapKitSetup.exe (owned by an administrator).\n");
             {   uint8_t hw[32], hs[32];   // sec fix 23 (L7): show which files were taken, so the admin can compare them
                 if (fileSha(work + L"\\boot.wim", hw) && fileSha(work + L"\\boot.sdi", hs))
-                    wprintf(L"      boot.wim SHA-256 %hs\n      boot.sdi SHA-256 %hs\n", hexA(hw, 32).c_str(), hexA(hs, 32).c_str()); }
+                {   wprintf(L"      boot.wim SHA-256 %hs\n      boot.sdi SHA-256 %hs\n", hexA(hw, 32).c_str(), hexA(hs, 32).c_str());
+                    sayEnAr(L"      Compare these SHA-256 values with the files you prepared.", L"      قارن قيم SHA-256 هذه بالملفات التي جهّزتها."); } }   // sec fix 27
             wim = work + L"\\boot.wim"; sdi = work + L"\\boot.sdi"; given = true;
         } else {
-            wprintf(L"\n  ! boot.wim / boot.sdi next to SnapKitSetup.exe NOT used: %ls.\n"
-                    L"    Building the restore system from this PC instead.\n", why.c_str());
+            wprintf(L"\n  ! boot.wim / boot.sdi next to SnapKitSetup.exe NOT used: %ls.\n", why.c_str());
+            sayEnAr(L"    Building the restore system from this PC instead.", L"  ! لم يُستخدم boot.wim / boot.sdi الموجودان بجوار SnapKitSetup.exe (يجب أن يملكهما مسؤول النظام). يُبنى نظام الاستعادة من هذا الجهاز بدلاً منهما.");   // sec fix 27
             DeleteFileW((work + L"\\boot.wim").c_str()); DeleteFileW((work + L"\\boot.sdi").c_str());
         }
     }
