@@ -5620,6 +5620,34 @@ static std::wstring utcNow() {
     return b;
 }
 // append one entry (serialized by a machine-wide mutex); false when ProgramData cannot be written (e.g. WinPE read-only)
+// sec fix 24 (audit L5): every audit line is also copied to the Windows Event Log (Application log, source "SnapKit",
+// event 1000, warning for a failed action). An administrator can still rewrite audit.log and recompute its chain, but the
+// copies in the Event Log (and the Event Log's own "log cleared" record) then show it. The source uses the message table
+// of Windows' own eventcreate.exe, so Event Viewer shows the text. No Event Log (WinPE): nothing happens.
+static void auditToEventLog(uint64_t seq, const std::wstring& user, const std::wstring& action, const std::wstring& result,
+                            const std::wstring& detail, const std::string& hash) {
+    static bool regDone = false;
+    if (!regDone) {
+        regDone = true; HKEY k;
+        if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\EventLog\\Application\\SnapKit", 0, nullptr, 0,
+                            KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY, nullptr, &k, nullptr) == ERROR_SUCCESS) {
+            DWORD t = 0, sz = 0;
+            if (RegQueryValueExW(k, L"EventMessageFile", nullptr, &t, nullptr, &sz) != ERROR_SUCCESS) {
+                const wchar_t* mf = L"%SystemRoot%\\System32\\EventCreate.exe"; DWORD types = 7;
+                RegSetValueExW(k, L"EventMessageFile", 0, REG_EXPAND_SZ, (const BYTE*)mf, (DWORD)((wcslen(mf) + 1) * sizeof(wchar_t)));
+                RegSetValueExW(k, L"TypesSupported", 0, REG_DWORD, (const BYTE*)&types, sizeof(types));
+            }
+            RegCloseKey(k);
+        }
+    }
+    HANDLE ev = RegisterEventSourceW(nullptr, L"SnapKit");
+    if (!ev) return;
+    std::wstring msg = L"SnapKit audit #" + std::to_wstring(seq) + L": " + auditClean(action) + L" " + auditClean(result) + L" - " + auditClean(detail)
+                     + L" (user " + auditClean(user) + L", hash " + fromUtf8(hash) + L")";
+    LPCWSTR strs[1] = { msg.c_str() };
+    ReportEventW(ev, result.rfind(L"fail", 0) == 0 ? EVENTLOG_WARNING_TYPE : EVENTLOG_INFORMATION_TYPE, 0, 1000, nullptr, 1, 0, strs, nullptr);
+    DeregisterEventSource(ev);
+}
 static bool auditWrite(const std::wstring& action, const std::wstring& result, const std::wstring& detail) {
     std::wstring pd = pdDir(); if (pd.empty()) return false;
     CreateDirectoryW(pd.c_str(), nullptr);
@@ -5650,6 +5678,7 @@ static bool auditWrite(const std::wstring& action, const std::wstring& result, c
         DWORD w = 0; ok = WriteFile(h, line.data(), (DWORD)line.size(), &w, nullptr) && w == line.size();
         FlushFileBuffers(h); CloseHandle(h);
         if (ok) auditHeadSet(std::to_string(seq) + " " + hash);
+        if (ok) auditToEventLog(seq, user, action, result, detail, hash);
     }
     if (mx) { ReleaseMutex(mx); CloseHandle(mx); }
     return ok;
