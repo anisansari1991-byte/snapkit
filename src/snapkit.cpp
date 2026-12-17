@@ -2375,7 +2375,8 @@ static bool vssCom() {
 // Returns S_OK, or the failing HRESULT with step = the VSS call that failed. Nothing is left behind on failure.
 static HRESULT vssBuildSet(const std::vector<std::wstring>& letters, Shadow& out, std::vector<std::wstring>& devices, const wchar_t*& step) {
     step = L"CreateVssBackupComponents";
-    HMODULE hv = LoadLibraryW(L"vssapi.dll");
+    wchar_t vsys[MAX_PATH]; GetSystemDirectoryW(vsys, MAX_PATH);
+    HMODULE hv = LoadLibraryW((std::wstring(vsys) + L"\\vssapi.dll").c_str());   // sec fix 18 (M7): System32 only, never a vssapi.dll next to the exe
     PFN_CreateVBC pCreate = hv ? (PFN_CreateVBC)GetProcAddress(hv, "CreateVssBackupComponentsInternal") : nullptr;
     pFreeProps = hv ? (PFN_FreeProps)GetProcAddress(hv, "VssFreeSnapshotPropertiesInternal") : nullptr;
     if (!pCreate) return REGDB_E_CLASSNOTREG;
@@ -5234,8 +5235,60 @@ static std::wstring xmlEsc(const std::wstring& s) {
 }
 static const wchar_t* TASK_NAMES[][2] = { {L"snapshot", L"SnapKit Daily Snapshot"}, {L"verify", L"SnapKit Weekly Verify"}, {L"health", L"SnapKit Health Check"} };
 static std::wstring taskName(const std::wstring& kind) { for (auto& t : TASK_NAMES) if (kind == t[0]) return t[1]; return L""; }
+// ---- sec fix 18 (audit M7): a SYSTEM task must start SnapKit from a place normal users cannot change.
+// SIDs that count as "admin": Administrators, SYSTEM, TrustedInstaller (and OWNER RIGHTS when the owner is one of them).
+static bool skAdminSid(PSID s) {
+    if (!s || !IsValidSid(s)) return false;
+    static BYTE adm[SECURITY_MAX_SID_SIZE], sys[SECURITY_MAX_SID_SIZE]; static PSID ti = nullptr; static bool init = false;
+    if (!init) { DWORD n = sizeof(adm); CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, adm, &n); n = sizeof(sys); CreateWellKnownSid(WinLocalSystemSid, nullptr, sys, &n);
+                 ConvertStringSidToSidW(L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", &ti); init = true; }
+    return EqualSid(s, (PSID)adm) || EqualSid(s, (PSID)sys) || (ti && EqualSid(s, ti));
+}
+// true when someone who is not an admin could change this file / put a file into this folder ("" reason = safe)
+static bool skNonAdminCanWrite(const std::wstring& path, bool dir, std::wstring& who) {
+    PSID owner = nullptr; PACL dacl = nullptr; PSECURITY_DESCRIPTOR sd = nullptr;
+    if (GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, nullptr, &dacl, nullptr, &sd) != ERROR_SUCCESS) { who = L"(cannot read permissions)"; return true; }
+    auto name = [](PSID s) { wchar_t n[256], d[256]; DWORD a = 256, b = 256; SID_NAME_USE u; std::wstring r;
+        if (LookupAccountSidW(nullptr, s, n, &a, d, &b, &u)) r = std::wstring(d) + (d[0] ? L"\\" : L"") + n; else { LPWSTR ss = nullptr; if (ConvertSidToStringSidW(s, &ss)) { r = ss; LocalFree(ss); } }
+        return r; };
+    bool bad = false;
+    if (!dacl) { who = L"Everyone (no permissions set)"; bad = true; }
+    else if (!skAdminSid(owner)) { who = L"owner " + name(owner); bad = true; }
+    const DWORD wr = dir ? (FILE_ADD_FILE | FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER | DELETE | GENERIC_WRITE | GENERIC_ALL)
+                         : (FILE_WRITE_DATA | FILE_APPEND_DATA | WRITE_DAC | WRITE_OWNER | DELETE | GENERIC_WRITE | GENERIC_ALL);
+    static BYTE ownRights[SECURITY_MAX_SID_SIZE]; DWORD on = sizeof(ownRights); CreateWellKnownSid(WinCreatorOwnerRightsSid, nullptr, ownRights, &on);
+    for (DWORD i = 0; !bad && dacl && i < dacl->AceCount; ++i) {
+        ACE_HEADER* h = nullptr; if (!GetAce(dacl, i, (LPVOID*)&h) || !h) continue;
+        if (h->AceType != ACCESS_ALLOWED_ACE_TYPE || (h->AceFlags & INHERIT_ONLY_ACE)) continue;
+        ACCESS_ALLOWED_ACE* a = (ACCESS_ALLOWED_ACE*)h; PSID s = (PSID)&a->SidStart;
+        if (!(a->Mask & wr)) continue;
+        if (skAdminSid(s) || (EqualSid(s, (PSID)ownRights) && skAdminSid(owner))) continue;
+        who = name(s); bad = true;
+    }
+    if (sd) LocalFree(sd);
+    return bad;
+}
+// the engine a SYSTEM task may run: the installed one in Program Files, or this one when its folder and file are
+// admin-only. "" = none (why says what to do).
+static std::wstring skTaskExe(std::wstring& why) {
+    wchar_t self[MAX_PATH]; GetModuleFileNameW(nullptr, self, MAX_PATH);
+    std::wstring me = self, base = me.substr(me.find_last_of(L'\\') + 1), dir = me.substr(0, me.find_last_of(L'\\'));
+    for (const wchar_t* ev : { L"ProgramW6432", L"ProgramFiles" }) {
+        wchar_t pf[MAX_PATH] = {0}; if (!GetEnvironmentVariableW(ev, pf, MAX_PATH)) continue;
+        std::wstring inst = std::wstring(pf) + L"\\SnapKit\\" + base; std::wstring w2;
+        if (fileExists(inst) && !skNonAdminCanWrite(inst, false, w2) && !skNonAdminCanWrite(std::wstring(pf) + L"\\SnapKit", true, w2)) return inst;
+    }
+    std::wstring w1, w2;
+    bool d = skNonAdminCanWrite(dir, true, w1), f = skNonAdminCanWrite(me, false, w2);
+    if (!d && !f) return me;
+    why = L"SnapKit runs here from " + dir + L", a folder that " + (d ? w1 : w2) + L" can change. A SYSTEM task would then start whatever is put there. "
+          L"Install SnapKit with SnapKitSetup (it goes to C:\\Program Files\\SnapKit), or run it from a folder only administrators can change.";
+    return L"";
+}
 static int createTask(const std::wstring& name, const std::wstring& trigger, const std::wstring& args, bool forever = false) {
-    wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring tw, te = skTaskExe(tw);
+    if (te.empty()) { epr(L"ERROR: task \"%ls\" not created. %ls\n", name.c_str(), tw.c_str()); auditWrite(L"task", L"fail(9)", name + L" refused: engine folder not admin-only"); return 9; }
+    wchar_t exe[MAX_PATH] = {0}; wcsncpy(exe, te.c_str(), MAX_PATH - 1);
     std::wstring x =
         L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n"
         L"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n"
@@ -8731,7 +8784,7 @@ static bool dsWriteReport(const std::wstring& path, const std::wstring& text) {
 static std::wstring dsWingetExe() {
     wchar_t e[MAX_PATH] = {0};
     if (GetEnvironmentVariableW(L"SK_WINGET", e, MAX_PATH)) return _wcsicmp(e, L"none") == 0 ? L"" : std::wstring(e);
-    wchar_t f[MAX_PATH]; if (SearchPathW(nullptr, L"winget.exe", nullptr, MAX_PATH, f, nullptr)) return f;
+    // sec fix 18 (M7): never SearchPath (current folder + PATH of an elevated process): only the user's own App Installer link
     wchar_t la[MAX_PATH] = {0};
     if (GetEnvironmentVariableW(L"LOCALAPPDATA", la, MAX_PATH)) { std::wstring p = std::wstring(la) + L"\\Microsoft\\WindowsApps\\winget.exe"; if (fileExists(p)) return p; }
     return L"";
@@ -9647,7 +9700,8 @@ static int clLoopback(const std::string& clientId, std::string& code, std::strin
     wchar_t nb[8] = {0};
     if (!GetEnvironmentVariableW(L"SK_CLOUD_NOBROWSER", nb, 8)) {     // shell32 loaded at run time: the engine also runs in WinPE
         typedef HINSTANCE (WINAPI *ShellExec)(HWND, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, INT);
-        if (HMODULE sh = LoadLibraryW(L"shell32.dll")) { if (auto f = (ShellExec)GetProcAddress(sh, "ShellExecuteW")) f(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL); }
+        wchar_t ssys[MAX_PATH]; GetSystemDirectoryW(ssys, MAX_PATH);   // sec fix 18: System32 only
+        if (HMODULE sh = LoadLibraryW((std::wstring(ssys) + L"\\shell32.dll").c_str())) { if (auto f = (ShellExec)GetProcAddress(sh, "ShellExecuteW")) f(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL); }
     }
     int timeout = 300; { wchar_t t[16] = {0}; if (GetEnvironmentVariableW(L"SK_CLOUD_TIMEOUT", t, 16)) timeout = _wtoi(t); }
     DWORD t0 = GetTickCount(); int rc = 62; why = L"no answer from the browser within " + std::to_wstring(timeout) + L" s";
@@ -12140,6 +12194,7 @@ static int skMain(int argc, wchar_t** argv) {
         typedef BOOL (WINAPI *SddFn)(DWORD);
         if (auto f = (SddFn)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetDefaultDllDirectories")) f(0x00000800 /*LOAD_LIBRARY_SEARCH_SYSTEM32*/);
         SetEnvironmentVariableW(L"NoDefaultCurrentDirectoryInExePath", L"1");
+        SetDllDirectoryW(L"");                  // sec fix 18 (M7): never the current folder (Windows 7 without KB2533623 too)
     }
     if (!loadNtdll()) { epr(L"ERROR: ntdll functions missing\n"); return 1; }
     if (argc < 2) { usage(); return 1; }
@@ -12257,6 +12312,9 @@ static int dispatch(const std::wstring& cmd, std::vector<std::wstring>& poss, co
     if (cmd == L"files")   { if (pos.empty()) { usage(); return 1; } return cmdFiles(store, pos, arg(1)); }
     if (cmd == L"extract") { if (poss.size() < 3) { usage(); return 1; } return cmdExtract(store, pos, arg(1), arg(2)); }
     if (cmd == L"password") return cmdPassword(pos);
+#if SK_BUILD_IS_TEST && SKF_DATASHIFT
+    if (cmd == L"winget-path") { pr(L"%ls\n", dsWingetExe().c_str()); return 0; }   // sec fix 18 test (TEST builds only)
+#endif
     if (cmd == L"reset-request") return cmdResetRequest();
     if (cmd == L"reset-apply") { if (pos.empty()) { usage(); return 1; } return cmdResetApply(pos); }
     if (cmd == L"store-encrypt") { if (pos != L"on" && pos != L"off") { usage(); return 1; } return cmdStoreEncrypt(store, pos); }
