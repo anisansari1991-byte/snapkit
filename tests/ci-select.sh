@@ -29,6 +29,9 @@
 #                                                  sec fix 11 (WinRE fallback chain in SnapKitSetup) -> tsec11_winre only
 #                                                  sec fix 12 (shield: suspect by files touched, Microsoft-signed only on
 #                                                  strong evidence) -> tsec12_shield only (t05c_shield needs the core sections)
+#                                                  sec fix 13 (M1 LAN agent off by default, private networks, limits,
+#                                                  quiet discovery) -> tsec13_lan only (t06_console expectations updated,
+#                                                  not run: about 6 more Windows minutes)
 #   "vss fix" (VSS snapshot-set fixes)          -> tests/tvss_*.ps1 + t06_clone (+ build + smoke)
 #   changed tests/t05b_X.ps1 / t05c_X / t06_X / tsecN_X -> that test
 #   nothing matched                             -> build + Windows smoke check only

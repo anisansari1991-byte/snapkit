@@ -160,8 +160,8 @@ if not %SKRC%==0 (
 rem --- 8. weekly verify + daily disk health check (Task Scheduler, SYSTEM, low priority, not on battery) ---
 "%ProgramFiles%\SnapKit\%EXE%" schedule verify weekly SUN 12:00 >nul || echo WARNING: weekly verify task not registered.
 "%ProgramFiles%\SnapKit\%EXE%" schedule health daily 12:30 >nul || echo WARNING: disk health task not registered.
-rem --- 9. office console agent: answers only inside the office LAN (firewall: Private + Domain networks, local subnet); nothing is shared until a console is paired with a code shown on this PC
-"%ProgramFiles%\SnapKit\%EXE%" agent on >nul || echo WARNING: office console agent not started.
+rem --- 9. office console agent (sec fix 13): OFF until "Allow an office console" is pressed; an update keeps it on only while a console is paired
+"%ProgramFiles%\SnapKit\%EXE%" agent refresh >nul || echo WARNING: office console agent state not checked.
 echo.
 echo Installed. Boot menu now shows "SnapKit Restore" for 5 seconds at every start.
 exit /b 0

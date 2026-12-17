@@ -72,7 +72,8 @@ $r = Run $sk @('agent','run','--port','47611','--udp','47610','2'); Result 'a se
 # ---- discovery
 $r = Run $sk @('console','scan','--ports',$ports,'--tsv')
 $rows = @($r.out -split "`n" | Where-Object { $_ -match "^\d+`t" })
-Result 'scan (UDP discovery) finds both PCs (LAN address preferred over 127.0.0.1), not paired yet' ($r.code -eq 0 -and $rows.Count -eq 2 -and $r.out -match "OFFICE-PC1`t[0-9.]+`t47611`tnew" -and $r.out -match "OFFICE-PC2`t[0-9.]+`t47621`tnew") "$($rows.Count) found"
+# sec fix 13: discovery no longer tells the name of an unpaired PC (address + port only)
+Result 'scan (UDP discovery) finds both PCs (LAN address preferred over 127.0.0.1), not paired yet' ($r.code -eq 0 -and $rows.Count -eq 2 -and $r.out -match "`t`t[0-9.]+`t47611`tnew" -and $r.out -match "`t`t[0-9.]+`t47621`tnew" -and $r.out -notmatch 'OFFICE-PC') "$($rows.Count) found"
 $r = Run $sk @('console','scan','--ports',$ports); Result 'scan (plain text) explains how to pair' ($r.out -match 'Allow an office console' -and $r.out -match 'console pair')
 
 # ---- pairing
@@ -99,7 +100,7 @@ Result 'on the wire: commands and answers encrypted (no "status", PC name, snaps
     $capT -notmatch 'OFFICE-PC1' -and $capT -notmatch 'snapshots' -and $capT -notmatch 'Windows')
 $r = Run $sk @('console','pair','127.0.0.1:47611',$codeA); Result 'the code works only once (74 afterwards)' ($r.code -eq 74)
 $r = AsB { Run $sk @('agent','pair','--tsv') }; $codeB = (($r.out -split "`n")[0] -split "`t")[0]
-$r = Run $sk @('console','pair','OFFICE-PC2',$codeB,'--ports',$ports); Result 'pair a PC by its NAME (found by discovery)' ($r.code -eq 0 -and $r.out -match 'Paired with OFFICE-PC2')
+$r = Run $sk @('console','pair','127.0.0.1:47621',$codeB); Result 'pair a second PC by its address (sec fix 13: names only after pairing)' ($r.code -eq 0 -and $r.out -match 'Paired with OFFICE-PC2')
 $r = Run $sk @('console','scan','--ports',$ports,'--tsv'); Result 'scan: both PCs now paired; addresses updated' ($r.out -match "OFFICE-PC1`t[0-9.]+`t47611`tpaired" -and $r.out -match "OFFICE-PC2`t[0-9.]+`t47621`tpaired")
 $craw = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$pd\console.dat"))
 Result 'console.dat is DPAPI-encrypted (no names, addresses or keys in clear)' ($craw -notmatch 'OFFICE' -and $craw -notmatch '127\.0\.0\.1' -and $craw -notmatch '4f46464943452d504331')
@@ -199,7 +200,7 @@ Result 'agent on: boot task (SYSTEM, agent run)' ($r.code -eq 0 -and $q.code -eq
 Result 'agent on: firewall rules TCP 47611 + UDP 47610, Private + Domain only (never Public), local subnet' ($fw.out -match '47611' -and $fw.out -match '47610' -and $fw.out -match 'Domain,Private' -and $fw.out -notmatch 'Public' -and $fw.out -match 'LocalSubnet')
 $okL = WaitPort 47611 30
 $r = Run $sk @('console','scan','--tsv'); $me = $env:COMPUTERNAME
-Result 'agent started by the task (SYSTEM) answers discovery on the default port' ($okL -and $r.out -match "`t$me`t" -and $r.out -match "`t47611`t") "$okL"
+Result 'agent started by the task (SYSTEM) answers discovery on the default port' ($okL -and $r.out -match "`t47611`tnew`t") "$okL"
 $r = Run $sk @('agent','off'); Start-Sleep 2
 $q = Run 'schtasks.exe' @('/query','/tn','SnapKit LAN Agent'); $fw = Run 'netsh.exe' @('advfirewall','firewall','show','rule','name=SnapKit LAN Agent')
 Result 'agent off: task stopped + removed, firewall rules removed, port closed' ($r.code -eq 0 -and $q.code -ne 0 -and $fw.out -notmatch '47611' -and -not (Listening 47611))

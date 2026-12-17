@@ -91,6 +91,8 @@ enum Str {
     S_IMG_UPDATED, S_IMG_FAILED,
     // sec fix 10: "Trust this backup drive" (snapkit store-register from the window app)
     S_TRUST_STORE, S_TRUST_WHERE, S_TRUST_CONFIRM, S_TRUST_WORKING, S_TRUST_OK, S_TRUST_NOT_STORE, S_TRUST_ADMIN, S_TRUST_PW, S_TRUST_FAIL,
+    // sec fix 13 (M1): office agent off until allowed; new PCs show no name before pairing
+    S_LC_AGENT_OFF, S_LC_AGENT_OFF_CONFIRM, S_LC_AGENT_OFF_DONE, S_LC_NEWPC,
     S_COUNT
 };
 struct StrRow { Str id; const wchar_t* en; const wchar_t* ar; };
@@ -385,7 +387,7 @@ static const StrRow STRINGS[] = {
     {S_LC_REPORT, L"Health report (PDF)", L"تقرير الصحة (PDF)"},
     {S_LC_REMOVE, L"Remove PC", L"إزالة الجهاز"},
     {S_LC_ALLOW, L"This PC: allow a console", L"هذا الجهاز: السماح لوحدة تحكم"},
-    {S_LC_ADD_WHERE, L"PC name or address (see Find PCs):", L"اسم الجهاز أو عنوانه (انظر البحث عن الأجهزة):"},
+    {S_LC_ADD_WHERE, L"Address of that PC (see Find PCs), like 192.168.1.20:", L"عنوان ذلك الجهاز (انظر البحث عن الأجهزة)، مثل 192.168.1.20:"},
     {S_LC_ADD_CODE, L"Pairing code shown on that PC (like ABCD-EFGH):", L"رمز الإقران الظاهر على ذلك الجهاز (مثل ABCD-EFGH):"},
     {S_LC_ADD_HELP, L"On the other PC open SnapKit > Office PCs > This PC: allow a console. It shows a code for 10 minutes. Type that code here.",
      L"على الجهاز الآخر افتح SnapKit > أجهزة المكتب > هذا الجهاز: السماح لوحدة تحكم. سيظهر رمز لمدة 10 دقائق. اكتب ذلك الرمز هنا."},
@@ -498,6 +500,11 @@ static const StrRow STRINGS[] = {
     {S_TRUST_ADMIN, L"Please start SnapKit as Administrator to trust a backup drive.", L"يرجى تشغيل SnapKit كمسؤول للوثوق بقرص نسخ."},
     {S_TRUST_PW, L"The restore password is needed to trust a backup drive.", L"كلمة مرور الاستعادة مطلوبة للوثوق بقرص نسخ."},
     {S_TRUST_FAIL, L"The backup drive could not be trusted (code %d).", L"تعذّر الوثوق بقرص النسخ (الرمز %d)."},
+    {S_LC_AGENT_OFF, L"This PC: stop allowing consoles", L"هذا الجهاز: إيقاف السماح لوحدات التحكم"},
+    {S_LC_AGENT_OFF_CONFIRM, L"Turn off the office agent on this PC? Office consoles cannot see or manage this PC until you press \"This PC: allow a console\" again. Pairings are kept.",
+     L"هل تريد إيقاف وكيل المكتب على هذا الجهاز؟ لن تتمكن وحدات التحكم من رؤية هذا الجهاز أو إدارته حتى تضغط \"هذا الجهاز: السماح لوحدة تحكم\" مرة أخرى. تبقى عمليات الإقران محفوظة."},
+    {S_LC_AGENT_OFF_DONE, L"The office agent is off on this PC. Nothing on the network can reach SnapKit here.", L"وكيل المكتب متوقف على هذا الجهاز. لا يمكن لأي شيء على الشبكة الوصول إلى SnapKit هنا."},
+    {S_LC_NEWPC, L"New PC (name shows after adding)", L"جهاز جديد (يظهر الاسم بعد الإضافة)"},
 };
 static int g_lang = 0;                       // 0 English, 1 Arabic
 static const wchar_t* T(Str id) {
@@ -1840,14 +1847,24 @@ static HWND buildConsoleDialog(DlgState& st, LcUi& ui) {
     ui.d = newDialog(g_main, T(S_LC_TITLE), W, H, &st);
     addCtl(ui.d, L"STATIC", T(S_LC_INFO), 0, 12, 10, W - 24, 36, -1);
     ui.list = addList(ui.d, 12, 50, W - 24, H - 190, {{S_CL_COL_PC, 140}, {S_LC_COL_ADDR, 110}, {S_LC_COL_STATE, 90}, {S_LC_COL_LAST, 190}, {S_COL_SNAPS, 75}, {S_LC_COL_PROT, 95}, {S_COL_HEALTH, 110}, {S_LC_COL_ALERTS, 60}, {S_LC_COL_JOB, 100}});
-    const std::pair<int, Str> row1[] = { {400, S_LC_FIND}, {401, S_LC_ADD}, {402, S_REFRESH}, {409, S_LC_ALLOW} };
+    const std::pair<int, Str> row1[] = { {400, S_LC_FIND}, {401, S_LC_ADD}, {402, S_REFRESH}, {409, S_LC_ALLOW}, {410, S_LC_AGENT_OFF} };
     const std::pair<int, Str> row2[] = { {403, S_LC_SNAP}, {404, S_LC_VIEW}, {405, S_LC_RESTORE}, {406, S_LC_ALERTS}, {407, S_LC_REPORT}, {408, S_LC_REMOVE}, {IDCANCEL, S_CLOSE} };
-    int x = 12, bw = (W - 24 - 3 * 8) / 4;
+    int x = 12, bw = (W - 24 - 4 * 8) / 5;
     for (auto& b : row1) { addCtl(ui.d, L"BUTTON", T(b.second), WS_TABSTOP, x, H - 132, bw, 32, b.first); x += bw + 8; }
     x = 12; bw = (W - 24 - 6 * 8) / 7;
     for (auto& b : row2) { addCtl(ui.d, L"BUTTON", T(b.second), WS_TABSTOP, x, H - 92, bw, 32, b.first); x += bw + 8; }
     ui.credit = addCtl(ui.d, L"STATIC", T(S_FOOTER), 0, 12, H - 48, W - 24, 20, -1);
     return ui.d;
+}
+// sec fix 13: rows of 'console scan --tsv' (# name ip port paired|new ver id); a new PC has no name before pairing
+static std::vector<std::vector<std::wstring>> scanRows(const std::wstring& tsv, std::vector<std::wstring>* addr) {
+    std::vector<std::vector<std::wstring>> rows; if (addr) addr->clear();
+    for (auto& l : splitLines(tsv)) {
+        auto f = splitTab(l); if (f.size() < 5 || f[0].empty() || !iswdigit(f[0][0])) continue;
+        rows.push_back({f[1].empty() ? std::wstring(T(S_LC_NEWPC)) : f[1], f[2] + L":" + f[3], f[4] == L"paired" ? T(S_LC_YES) : T(S_LC_NEW)});
+        if (addr) addr->push_back(f[2] + L":" + f[3]);
+    }
+    return rows;
 }
 static void loadConsole(LcUi& ui) {
     std::wstring o; HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
@@ -1883,13 +1900,19 @@ static void actConsole() {
     loadConsole(ui);
     st.onCommand = [&](HWND h, int id) {
         if (id == IDCANCEL) return true;
-        if (id < 400 || id > 409) return false;
+        if (id < 400 || id > 410) return false;
+        if (id == 410) {   // sec fix 13: this PC: turn the office agent off (it stays off until "allow a console")
+            if (msg(h, T(S_LC_AGENT_OFF_CONFIRM), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return false;
+            std::wstring o; HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT)); int r2 = runEngine(L"agent off", o); SetCursor(old);
+            appendLog(o);
+            msg(h, r2 ? F(S_FAILED, r2) + L"\n" + o : std::wstring(T(S_LC_AGENT_OFF_DONE)), r2 ? MB_ICONERROR : MB_ICONINFORMATION);
+            return false;
+        }
         std::wstring o; int rc = 0;
         if (id == 402) { loadConsole(ui); return false; }
         if (id == 400) {
             HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT)); runEngine(L"console scan --tsv", o); SetCursor(old);
-            std::vector<std::vector<std::wstring>> rows; std::vector<std::wstring> addr;
-            for (auto& l : splitLines(o)) { auto f = splitTab(l); if (f.size() >= 6 && !f[0].empty() && iswdigit(f[0][0])) { rows.push_back({f[1], f[2] + L":" + f[3], f[4] == L"paired" ? T(S_LC_YES) : T(S_LC_NEW)}); addr.push_back(f[2] + L":" + f[3]); } }
+            std::vector<std::wstring> addr; auto rows = scanRows(o, &addr);
             if (rows.empty()) { msg(h, T(S_LC_NONE_FOUND), MB_ICONINFORMATION); return false; }
             int i = pickDialog(h, T(S_LC_FOUND), {{S_CL_COL_PC, 260}, {S_LC_COL_ADDR, 220}, {S_LC_PAIRED_COL, 120}}, rows, S_LC_PAIR_SEL);
             if (i >= 0 && consolePair(h, addr[(size_t)i])) loadConsole(ui);
@@ -2445,6 +2468,14 @@ static int selftest(const std::wstring& logPath) {
                                      L"2\tOFFICE-PC2\t10.0.0.6\t47611\toffline\t\t\t\t\t\t\t\t\t\t\t\t\n", &ui.pcs));
         check((std::wstring(L"0.6 F6 GUI: PC rows (online with last snapshot, shield, disk health, alerts; offline PC kept) - ") + L_).c_str(),
               ListView_GetItemCount(ui.list) == 2 && ui.pcs.size() == 2 && ui.pcs[0].addr == L"10.0.0.5:47611" && ui.pcs[1].state == L"offline");
+        {   // sec fix 13 (M1)
+            HWND off = GetDlgItem(d, 410); std::vector<std::wstring> ad;
+            auto sr = scanRows(L"1\t\t10.0.0.7\t47611\tnew\t\t\n2\tOFFICE-PC1\t10.0.0.5\t47611\tpaired\t\tabcd\n", &ad);
+            check((std::wstring(L"sec13: Office PCs - \"This PC: stop allowing consoles\" button, address-only pairing text, new PC without a name - ") + L_).c_str(),
+                  off && text(off) == T(S_LC_AGENT_OFF) && isRtl(off) == (lang == 1) && sr.size() == 2 && sr[0][0] == T(S_LC_NEWPC) && sr[1][0] == L"OFFICE-PC1" &&
+                  ad.size() == 2 && ad[0] == L"10.0.0.7:47611" && sr[1][2] == T(S_LC_YES) && std::wstring(T(S_LC_ADD_WHERE)).find(L"192.168.1.20") != std::wstring::npos &&
+                  (lang == 0 || (*STRINGS[S_LC_AGENT_OFF].ar && *STRINGS[S_LC_AGENT_OFF_CONFIRM].ar && *STRINGS[S_LC_NEWPC].ar)));
+        }
         DestroyWindow(d);
     }
     {

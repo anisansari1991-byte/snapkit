@@ -9930,7 +9930,16 @@ static void cloudAfterSnapshot(const std::vector<std::wstring>&) {}
 // moved to another connection; a wrong key is refused before any command runs.
 // Firewall (setup / "agent on"): inbound rules for the agent ports, Private + Domain profiles only (never Public),
 // remote addresses = local subnet only.
+// sec fix 13 (audit M1, 2026-12-17): the agent is OFF until the user presses "Allow an office console" (setup no longer
+// turns it on; "agent refresh" at setup / update keeps it on only when a console is paired or a code is active). The
+// agent itself (not only the firewall) answers only private addresses (10/8, 172.16/12, 192.168/16, 169.254/16, this PC)
+// on networks Windows does not mark Public. Every connection gets its own thread (at most 16, at most 4 per address)
+// and 3 s to say who it is, so silent connections cannot block the console. Discovery answers only "SnapKit agent here"
+// with a tag that only a console paired with this PC can recognise (no name, no version, no id), never a bigger
+// packet than the question, and at most 4 answers per second per address. A console changes a paired PC's stored
+// address only after that PC proved the pairing key at the new address.
 #if SKF_LAN
+#include <iphlpapi.h>
 static const wchar_t* LAN_TASK = L"SnapKit LAN Agent";
 static const wchar_t* LAN_FW = L"SnapKit LAN Agent";
 static const int LAN_UDP = 47610, LAN_TCP = 47611, LAN_PAIR_ITERS = 100000;
@@ -9989,6 +9998,99 @@ static void lanSessKey(const uint8_t K[32], const std::string& cid, const std::s
 }
 static void lanTimeouts(SOCKET s, DWORD ms) { setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&ms, sizeof(ms)); setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&ms, sizeof(ms)); }
 static bool lanWsa() { static bool ok = false; if (!ok) { WSADATA w; ok = WSAStartup(MAKEWORD(2, 2), &w) == 0; } return ok; }
+
+// ---- sec fix 13 (M1): which networks the agent answers, connection limits, discovery tag
+static CRITICAL_SECTION g_lanCs, g_lanCntCs; static bool g_lanCsInit = false;   // g_lanCs: commands + agent.dat; g_lanCntCs: counters + caches
+static void lanLockInit() { if (!g_lanCsInit) { InitializeCriticalSection(&g_lanCs); InitializeCriticalSection(&g_lanCntCs); g_lanCsInit = true; } }
+struct LanLock { CRITICAL_SECTION* c; explicit LanLock(CRITICAL_SECTION* x) : c(x) { lanLockInit(); EnterCriticalSection(c); } ~LanLock() { LeaveCriticalSection(c); } };
+static bool lanIsLoop(uint32_t addrNet) { return (ntohl(addrNet) >> 24) == 127; }
+static bool lanIsPrivate(uint32_t addrNet) {
+    uint32_t a = ntohl(addrNet);
+    return (a >> 24) == 127 || (a >> 24) == 10 || (a & 0xFFF00000u) == 0xAC100000u || (a & 0xFFFF0000u) == 0xC0A80000u || (a & 0xFFFF0000u) == 0xA9FE0000u;
+}
+typedef ULONG (WINAPI *LanGaaFn)(ULONG, ULONG, PVOID, PIP_ADAPTER_ADDRESSES, PULONG);
+typedef DWORD (WINAPI *LanGbiFn)(IPAddr, PDWORD);
+static HMODULE lanIphlp() {   // iphlpapi.dll from System32 by full path (never from the program's folder)
+    static HMODULE h = nullptr; if (!h) { wchar_t sy[MAX_PATH]; GetSystemDirectoryW(sy, MAX_PATH); h = LoadLibraryW((std::wstring(sy) + L"\\iphlpapi.dll").c_str()); } return h;
+}
+// adapter ("{GUID}") a packet from 'remote' arrives on; own = remote is one of this PC's own addresses
+static std::string lanAdapterFor(uint32_t remote, bool& own) {
+    own = false; HMODULE h = lanIphlp(); if (!h) return "";
+    auto gaa = (LanGaaFn)GetProcAddress(h, "GetAdaptersAddresses"); auto gbi = (LanGbiFn)GetProcAddress(h, "GetBestInterface");
+    if (!gaa) return "";
+    ULONG sz = 32768; std::vector<uint8_t> b; bool ok = false;
+    for (int i = 0; i < 3 && !ok; ++i) { b.assign(sz, 0); ok = gaa(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, nullptr, (PIP_ADAPTER_ADDRESSES)b.data(), &sz) == NO_ERROR; }
+    if (!ok) return "";
+    DWORD idx = 0; if (gbi) gbi((IPAddr)remote, &idx);
+    std::string byIdx;
+    for (auto* a = (PIP_ADAPTER_ADDRESSES)b.data(); a; a = a->Next) {
+        for (auto* u = a->FirstUnicastAddress; u; u = u->Next)
+            if (u->Address.lpSockaddr && u->Address.lpSockaddr->sa_family == AF_INET && ((sockaddr_in*)u->Address.lpSockaddr)->sin_addr.s_addr == remote) { own = true; return a->AdapterName ? a->AdapterName : ""; }
+        if (a->IfIndex == idx && a->AdapterName) byIdx = a->AdapterName;
+    }
+    return byIdx;
+}
+// Windows network category of an adapter: 0 Public, 1 Private, 2 Domain, -1 unknown (Network List Manager)
+static int lanCategory(const std::string& adapter) {
+    if (adapter.empty()) return -1;
+    std::wstring w = fromUtf8(adapter); GUID want;
+    if (CLSIDFromString(&w[0], &want) != NOERROR) return -1;
+    static const GUID CLSID_NLM = {0xDCB00C01, 0x570F, 0x4A9B, {0x8D, 0x69, 0x19, 0x9F, 0xDB, 0xA5, 0x72, 0x3B}};
+    static const GUID IID_NLM   = {0xDCB00000, 0x570F, 0x4A9B, {0x8D, 0x69, 0x19, 0x9F, 0xDB, 0xA5, 0x72, 0x3B}};
+    HRESULT hi = CoInitializeEx(nullptr, COINIT_MULTITHREADED); int cat = -1;
+    INetworkListManager* m = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_NLM, nullptr, CLSCTX_ALL, IID_NLM, (void**)&m)) && m) {
+        IEnumNetworkConnections* e = nullptr;
+        if (SUCCEEDED(m->GetNetworkConnections(&e)) && e) {
+            INetworkConnection* c = nullptr; ULONG got = 0;
+            while (cat < 0 && e->Next(1, &c, &got) == S_OK && c) {
+                GUID g;
+                if (SUCCEEDED(c->GetAdapterId(&g)) && IsEqualGUID(g, want)) {
+                    INetwork* n = nullptr;
+                    if (SUCCEEDED(c->GetNetwork(&n)) && n) { NLM_NETWORK_CATEGORY k; if (SUCCEEDED(n->GetCategory(&k))) cat = (int)k; n->Release(); }
+                }
+                c->Release(); c = nullptr;
+            }
+            e->Release();
+        }
+        m->Release();
+    }
+    if (SUCCEEDED(hi)) CoUninitialize();
+    return cat;
+}
+// may the agent answer this address? (private address, this PC, or a network Windows does not call Public)
+static bool lanNetAllowed(uint32_t remote, std::wstring& why) {
+    if (lanIsLoop(remote)) return true;
+    if (!lanIsPrivate(remote)) { why = L"not a private office address"; return false; }
+    bool own = false; std::string ad = lanAdapterFor(remote, own);
+    int cat = -1;
+    {   static std::map<std::string, std::pair<DWORD, int>> cache;   // adapter -> (tick, category), 30 s
+        LanLock lk(&g_lanCntCs);
+        auto it = cache.find(ad);
+        if (it != cache.end() && GetTickCount() - it->second.first < 30000) cat = it->second.second;
+        else { LeaveCriticalSection(&g_lanCntCs); cat = lanCategory(ad); EnterCriticalSection(&g_lanCntCs); cache[ad] = { GetTickCount(), cat }; }
+    }
+#if SK_BUILD_IS_TEST
+    { wchar_t t[16] = {0}; if (GetEnvironmentVariableW(L"SK_LAN_TEST_CATEGORY", t, 16)) cat = _wcsicmp(t, L"public") == 0 ? 0 : 1; }   // TEST builds only
+#endif
+    if (cat == 0) { why = L"the network is marked Public in Windows"; return false; }
+    return true;
+}
+// discovery tag: only a console that knows this agent (paired) can tell which PC answered
+static std::string lanHereTag(const std::string& agentId, const std::string& nonce) {
+    uint8_t m[32]; std::string d = "SKLAN1-HERE|" + nonce; skc::hmacSha256((const uint8_t*)agentId.data(), agentId.size(), d.data(), d.size(), m);
+    return hexOf(m, 8);
+}
+static bool lanRateOk(uint32_t from) {   // discovery answers: at most 4 per second per address, 20 per second in all
+    static std::map<uint32_t, std::pair<DWORD, int>> per; static DWORD allSec = 0; static int all = 0;
+    LanLock lk(&g_lanCntCs);
+    DWORD sec = GetTickCount() / 1000;
+    if (sec != allSec) { allSec = sec; all = 0; }
+    if (per.size() > 256) per.clear();
+    auto& e = per[from]; if (e.first != sec) { e.first = sec; e.second = 0; }
+    if (e.second >= 4 || all >= 20) return false;
+    ++e.second; ++all; return true;
+}
 
 // ---- agent side ------------------------------------------------------------------------------------------------
 static std::string lanAgentId(ClCfg& c) {
@@ -10141,17 +10243,19 @@ static std::string lanDo(const std::vector<std::string>& a, const std::wstring& 
     return res(1, "unknown command");
 }
 static void lanServe(SOCKET c, const std::string& ip) {
-    lanTimeouts(c, 20000);
+    lanTimeouts(c, 3000);                    // sec fix 13: 3 s to say who it is (was 20 s, one connection at a time)
     std::string f; if (!lanRecvFrame(c, f, 4096)) return;
     auto t = lanSplit(f, ' ');
     if (t.size() < 2 || t[0] != "SKLAN1") return;
-    ClCfg cfg; clLoadKv(lanAgentPath(), cfg); std::string aid = lanAgentId(cfg);
+    ClCfg cfg; std::string aid;
+    { LanLock lk(&g_lanCs); clLoadKv(lanAgentPath(), cfg); aid = lanAgentId(cfg); }
     if (t[1] == "PAIR" && t.size() >= 5 && lanHex(t[2], 16) && lanHex(t[3], 32)) {
         std::wstring cname = lanUnhexS(t[4]);
         std::string code = cfg.get("code"); uint64_t exp = _strtoui64(cfg.get("code_exp").c_str(), nullptr, 10);
         if (code.empty() || nowFt() > exp) { lanSendFrame(c, "SKLAN1 ERR nocode"); return; }
         std::string na = lanRand(32), salt = lanRand(16);
         if (!lanSendFrame(c, "SKLAN1 PCHAL " + aid + " " + na + " " + salt + " " + lanHexS(lanName()))) return;
+        lanTimeouts(c, 10000);               // the console computes PBKDF2 (slow PCs: about a second)
         std::string g; if (!lanRecvFrame(c, g, 4096)) return;
         auto p = lanSplit(g, ' ');
         std::string tr = t[2] + "|" + aid + "|" + t[3] + "|" + na + "|" + salt;
@@ -10160,6 +10264,7 @@ static void lanServe(SOCKET c, const std::string& ip) {
         lanMac(kp, "SKLAN1-PAIR-C", tr, want);
         bool ok = p.size() >= 3 && p[0] == "SKLAN1" && p[1] == "PPROOF" && skc::hexDec(p[2], gb2) && gb2.size() == 32;
         if (ok) { memcpy(got, gb2.data(), 32); ok = skc::ctEqual(want, got, 32); }
+        LanLock lk(&g_lanCs);
         ClCfg cur; clLoadKv(lanAgentPath(), cur);   // re-read: the admin may have made a new code meanwhile
         if (!ok) {
             int tries = atoi(cur.get("code_tries").c_str()) + 1;
@@ -10186,10 +10291,13 @@ static void lanServe(SOCKET c, const std::string& ip) {
         if (!lanSendFrame(c, "SKLAN1 CHAL " + aid + " " + na)) return;
         LanSess s; s.agent = true; lanSessKey(K.data(), t[2], aid, t[3], na, s.key);
         std::string ef, req;
+        lanTimeouts(c, 5000);
         if (!lanRecvFrame(c, ef, 1u << 20)) return;
         if (!lanOpen(s, ef, req)) { auditWrite(L"console", L"fail(72)", L"refused a command that was not made with the pairing key (" + fromUtf8(ip) + L")"); Sleep(1000); return; }
+        lanTimeouts(c, 120000);              // authenticated: a report / status may take a while
         auto args = lanSplit(req, '\n');
         std::string resp;
+        LanLock lk(&g_lanCs);                // one command at a time (jobs, agent.dat)
         if (!args.empty() && args[0] == "unpair") {
             ClCfg cur; clLoadKv(lanAgentPath(), cur); cur.v.erase("c." + t[2]); lanSave(lanAgentPath(), cur);
             auditWrite(L"console", L"ok", L"unpaired by office console " + by);
@@ -10201,49 +10309,77 @@ static void lanServe(SOCKET c, const std::string& ip) {
     }
     lanSendFrame(c, "SKLAN1 ERR what");
 }
+struct LanConn { SOCKET s; std::string ip; uint32_t addr; };
+static volatile LONG g_lanActive = 0, g_lanServed = 0;
+static std::map<uint32_t, int> g_lanPerIp;
+static DWORD WINAPI lanConnThread(LPVOID p) {
+    std::unique_ptr<LanConn> c((LanConn*)p);
+    lanServe(c->s, c->ip); shutdown(c->s, SD_SEND); closesocket(c->s);
+    { LanLock lk(&g_lanCntCs); if (--g_lanPerIp[c->addr] <= 0) g_lanPerIp.erase(c->addr); }
+    InterlockedIncrement(&g_lanServed); InterlockedDecrement(&g_lanActive);
+    return 0;
+}
 static int lanAgentRun(int tcpPort, int udpPort, int forSeconds) {
     std::wstring mxName = L"Global\\SnapKitLanAgent-" + std::to_wstring(tcpPort);
     HANDLE mx = CreateMutexW(adminSa(), TRUE, mxName.c_str());
     if (mx && GetLastError() == ERROR_ALREADY_EXISTS) { pr(L"The LAN agent is already running (port %d).\n", tcpPort); CloseHandle(mx); return 0; }
     SetPriorityClass(GetCurrentProcess(), IDLE_PRIORITY_CLASS);
     if (!lanWsa()) { epr(L"ERROR: Winsock\n"); return 1; }
-    { ClCfg c; clLoadKv(lanAgentPath(), c); lanAgentId(c); }
+    lanLockInit();
+    HRESULT hi = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    std::string aid; { LanLock lk(&g_lanCs); ClCfg c; clLoadKv(lanAgentPath(), c); aid = lanAgentId(c); }
     SOCKET u = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP), l = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     BOOL one = TRUE;
     setsockopt(u, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char*)&one, sizeof(one)); setsockopt(l, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char*)&one, sizeof(one));
     sockaddr_in a{}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_ANY);
     a.sin_port = htons((u_short)udpPort); bool okU = bind(u, (sockaddr*)&a, sizeof(a)) == 0;
-    a.sin_port = htons((u_short)tcpPort); bool okT = bind(l, (sockaddr*)&a, sizeof(a)) == 0 && listen(l, 8) == 0;
+    a.sin_port = htons((u_short)tcpPort); bool okT = bind(l, (sockaddr*)&a, sizeof(a)) == 0 && listen(l, 16) == 0;
     if (!okU || !okT) { epr(L"ERROR: cannot listen on UDP %d / TCP %d (another program uses it?)\n", udpPort, tcpPort); closesocket(u); closesocket(l); if (mx) CloseHandle(mx); return 1; }
-    pr(L"SnapKit LAN agent \"%ls\" listening: discovery UDP %d, commands TCP %d (encrypted, paired consoles only).\n", lanName().c_str(), udpPort, tcpPort);
-    DWORD start = GetTickCount(); int served = 0;
+    pr(L"SnapKit LAN agent \"%ls\" listening: discovery UDP %d, commands TCP %d (encrypted, paired consoles only, private networks only).\n", lanName().c_str(), udpPort, tcpPort);
+    DWORD start = GetTickCount(); int refusedNet = 0, refusedBusy = 0; std::wstring why;
     while (!(forSeconds > 0 && (GetTickCount() - start) / 1000 >= (DWORD)forSeconds)) {
         fd_set rs; FD_ZERO(&rs); FD_SET(u, &rs); FD_SET(l, &rs);
         timeval tv{1, 0};
         int n = select(0, &rs, nullptr, nullptr, &tv);
-        lanJobPoll();
+        { LanLock lk(&g_lanCs); lanJobPoll(); }
         if (n <= 0) continue;
         if (FD_ISSET(u, &rs)) {
             char b[512]; sockaddr_in from{}; int fl = sizeof(from);
             int k = recvfrom(u, b, sizeof(b) - 1, 0, (sockaddr*)&from, &fl);
-            if (k > 0) {
+            // only a padded question (64+ bytes) gets an answer, and the answer is shorter: no amplification
+            if (k >= 64) {
                 std::string m(b, (size_t)k); auto t = lanSplit(m, ' ');
-                if (t.size() >= 3 && t[0] == "SKLAN1" && t[1] == "DISCOVER" && t[2].size() <= 64) {
-                    ClCfg c; clLoadKv(lanAgentPath(), c);
-                    std::string r = "SKLAN1 HERE " + t[2] + " " + lanAgentId(c) + " " + std::to_string(tcpPort) + " " + lanHexS(lanName()) + " " + lanVer();
-                    sendto(u, r.data(), (int)r.size(), 0, (sockaddr*)&from, fl);
+                if (t.size() >= 3 && t[0] == "SKLAN1" && t[1] == "DISCOVER" && lanHex(t[2], 8) && lanNetAllowed(from.sin_addr.s_addr, why) && lanRateOk(from.sin_addr.s_addr)) {
+                    std::string r = "SKLAN1 HERE2 " + t[2] + " " + std::to_string(tcpPort) + " " + lanHereTag(aid, t[2]);
+                    if ((int)r.size() < k) sendto(u, r.data(), (int)r.size(), 0, (sockaddr*)&from, fl);
                 }
             }
         }
         if (FD_ISSET(l, &rs)) {
             sockaddr_in from{}; int fl = sizeof(from);
             SOCKET c = accept(l, (sockaddr*)&from, &fl);
-            if (c != INVALID_SOCKET) { char ip[64] = {0}; inet_ntop(AF_INET, &from.sin_addr, ip, sizeof(ip)); lanServe(c, ip); shutdown(c, SD_SEND); closesocket(c); ++served; }
+            if (c != INVALID_SOCKET) {
+                uint32_t ad = from.sin_addr.s_addr; bool ok = lanNetAllowed(ad, why);
+                if (!ok) ++refusedNet;
+                else {
+                    LanLock lk(&g_lanCntCs);
+                    if (g_lanActive >= 16 || (!lanIsLoop(ad) && g_lanPerIp[ad] >= 4)) { ok = false; ++refusedBusy; }
+                    else { ++g_lanPerIp[ad]; InterlockedIncrement(&g_lanActive); }
+                }
+                if (!ok) { closesocket(c); continue; }
+                char ip[64] = {0}; inet_ntop(AF_INET, &from.sin_addr, ip, sizeof(ip));
+                LanConn* cc = new LanConn{ c, ip, ad };
+                HANDLE th = CreateThread(nullptr, 64 * 1024, lanConnThread, cc, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+                if (th) CloseHandle(th);
+                else { closesocket(c); { LanLock lk(&g_lanCntCs); if (--g_lanPerIp[ad] <= 0) g_lanPerIp.erase(ad); } InterlockedDecrement(&g_lanActive); delete cc; }
+            }
         }
     }
     closesocket(u); closesocket(l);
+    for (int i = 0; i < 100 && g_lanActive > 0; ++i) Sleep(100);
+    if (SUCCEEDED(hi)) CoUninitialize();
     if (mx) { ReleaseMutex(mx); CloseHandle(mx); }
-    pr(L"LAN agent stopped (%d connection(s)).\n", served);
+    pr(L"LAN agent stopped (%ld connection(s), %d refused: not a private network, %d refused: too many at once).\n", (long)g_lanServed, refusedNet, refusedBusy);
     return 0;
 }
 
@@ -10304,8 +10440,9 @@ static int lanCall(const std::string& cid, const LanPeer& p, const std::vector<s
     closesocket(s);
     return rc;
 }
-struct LanFound { std::string id, ip; int port = LAN_TCP; std::wstring name; std::string ver; };
-static std::vector<LanFound> lanDiscover(const std::vector<int>& ports, const std::vector<std::string>& extra, int waitMs) {
+struct LanFound { std::string id, ip; int port = LAN_TCP; std::wstring name; std::string ver; std::string tag, nonce; };
+// known = paired PCs (id): a "HERE2" answer carries only a tag; the PC is recognised when the tag matches one of them
+static std::vector<LanFound> lanDiscover(const std::vector<int>& ports, const std::vector<std::string>& extra, int waitMs, const std::vector<LanPeer>& known = {}) {
     std::vector<LanFound> out; if (!lanWsa()) return out;
     SOCKET u = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP); BOOL one = TRUE; setsockopt(u, SOL_SOCKET, SO_BROADCAST, (const char*)&one, sizeof(one));
     sockaddr_in me{}; me.sin_family = AF_INET; bind(u, (sockaddr*)&me, sizeof(me));
@@ -10318,7 +10455,8 @@ static std::vector<LanFound> lanDiscover(const std::vector<int>& ports, const st
               targets.push_back(ad | ~mk);
           } }
     for (auto& e : extra) { in_addr x; if (inet_pton(AF_INET, e.c_str(), &x) == 1) targets.push_back(x.s_addr); }
-    std::string nonce = lanRand(8), msg = "SKLAN1 DISCOVER " + nonce;
+    std::string nonce = lanRand(8), msg = "SKLAN1 DISCOVER " + nonce + " ";
+    msg.append(96 - msg.size(), '.');        // sec fix 13: padded question; agents answer only 64+ bytes with fewer bytes
     for (int round = 0; round < 2; ++round)
         for (auto t : targets) for (int p : ports) { sockaddr_in d{}; d.sin_family = AF_INET; d.sin_port = htons((u_short)p); d.sin_addr.s_addr = t; sendto(u, msg.data(), (int)msg.size(), 0, (sockaddr*)&d, sizeof(d)); }
     DWORD t0 = GetTickCount();
@@ -10328,11 +10466,17 @@ static std::vector<LanFound> lanDiscover(const std::vector<int>& ports, const st
         char b[600]; sockaddr_in from{}; int fl = sizeof(from);
         int k = recvfrom(u, b, sizeof(b) - 1, 0, (sockaddr*)&from, &fl); if (k <= 0) continue;
         auto t = lanSplit(std::string(b, (size_t)k), ' ');
-        if (t.size() < 7 || t[0] != "SKLAN1" || t[1] != "HERE" || t[2] != nonce || !lanHex(t[3], 16)) continue;
         char ip[64] = {0}; inet_ntop(AF_INET, &from.sin_addr, ip, sizeof(ip));
-        LanFound f; f.id = t[3]; f.port = atoi(t[4].c_str()); f.name = lanUnhexS(t[5]); f.ver = t[6]; f.ip = ip;
+        LanFound f; f.ip = ip;
+        if (t.size() >= 5 && t[0] == "SKLAN1" && t[1] == "HERE2" && t[2] == nonce && lanHex(t[4], 8)) {   // sec fix 13 agents
+            f.port = atoi(t[3].c_str()); f.tag = t[4]; f.nonce = nonce;
+            for (auto& p : known) if (lanHereTag(p.id, nonce) == f.tag) { f.id = p.id; f.name = p.name; }
+        } else if (t.size() >= 7 && t[0] == "SKLAN1" && t[1] == "HERE" && t[2] == nonce && lanHex(t[3], 16)) {   // older agents
+            f.id = t[3]; f.port = atoi(t[4].c_str()); f.name = lanUnhexS(t[5]); f.ver = t[6];
+        } else continue;
+        if (f.port <= 0 || f.port > 65535) continue;
         bool dup = false;
-        for (auto& o : out) if (o.id == f.id && o.port == f.port) { dup = true; if (o.ip.compare(0, 4, "127.") == 0 && f.ip.compare(0, 4, "127.") != 0) o.ip = f.ip; }
+        for (auto& o : out) if ((f.id.empty() ? o.tag == f.tag && !o.tag.empty() : o.id == f.id) && o.port == f.port) { dup = true; if (o.ip.compare(0, 4, "127.") == 0 && f.ip.compare(0, 4, "127.") != 0) o.ip = f.ip; }
         if (!dup) out.push_back(f);
     }
     closesocket(u);
@@ -10379,14 +10523,24 @@ static int cmdConsole(const std::vector<std::wstring>& a, const std::wstring& st
     std::wstring why;
     if (sub == L"scan") {
         std::vector<std::string> extra; std::wstring to = g_opt.dsTo; if (!to.empty()) extra.push_back(toUtf8(to));
-        auto f = lanDiscover(lanPortsArg(a), extra, 2500);
+        auto f = lanDiscover(lanPortsArg(a), extra, 2500, peers);
         bool changed = false;
-        if (!g_opt.tsv) pr(L"SnapKit PCs found on the LAN:\n  #  Name                 Address              Paired  Version\n");
+        if (!g_opt.tsv) pr(L"SnapKit PCs found on the LAN:\n  #  Name                 Address              Paired\n");
         for (size_t i = 0; i < f.size(); ++i) {
             bool paired = false;
-            for (auto& p : peers) if (p.id == f[i].id) { paired = true; if (p.ip != f[i].ip || p.port != f[i].port || p.name != f[i].name) { LanPeer q = p; q.ip = f[i].ip; q.port = f[i].port; q.name = f[i].name; lanPutPeer(c, q); changed = true; } }
+            for (auto& p : peers) if (!f[i].id.empty() && p.id == f[i].id) {
+                paired = true;
+                if (p.ip != f[i].ip || p.port != f[i].port) {   // sec fix 13: move a paired PC only after it proved the key at the new address
+                    LanPeer q = p; q.ip = f[i].ip; q.port = f[i].port; std::string body; std::wstring w2;
+                    if (lanCall(cid, q, {"ping"}, body, w2) == 0) { lanPutPeer(c, q); changed = true; }
+                    else { f[i].ip = p.ip; f[i].port = p.port; }
+                }
+                f[i].name = p.name;
+            }
+            if (!paired) f[i].id.clear();               // an unpaired PC shows no name or id (older agents sent them)
+            if (!paired) f[i].name.clear();
             if (g_opt.tsv) pr(L"%zu\t%ls\t%ls\t%d\t%ls\t%ls\t%ls\n", i + 1, f[i].name.c_str(), fromUtf8(f[i].ip).c_str(), f[i].port, paired ? L"paired" : L"new", fromUtf8(f[i].ver).c_str(), fromUtf8(f[i].id).c_str());
-            else pr(L"%3zu  %-20ls %-20ls %-7ls %ls\n", i + 1, f[i].name.c_str(), (fromUtf8(f[i].ip) + L":" + std::to_wstring(f[i].port)).c_str(), paired ? L"yes" : L"no", fromUtf8(f[i].ver).c_str());
+            else pr(L"%3zu  %-20ls %-20ls %ls\n", i + 1, paired ? f[i].name.c_str() : L"(new PC)", (fromUtf8(f[i].ip) + L":" + std::to_wstring(f[i].port)).c_str(), paired ? L"yes" : L"no - its name shows after pairing");
         }
         if (changed) lanSave(lanConsolePath(), c);
         if (!g_opt.tsv) pr(f.empty() ? L"No SnapKit PC answered. Is the LAN agent on there ('snapkit agent on')?\n" : L"%zu PC(s). Pair a new one: on that PC press \"Allow an office console\" (or 'snapkit agent pair'), then 'snapkit console pair <name|address> <code>'.\n", f.size());
@@ -10397,10 +10551,9 @@ static int cmdConsole(const std::vector<std::wstring>& a, const std::wstring& st
         std::string where = toUtf8(pos[1]), ip = where; int port = LAN_TCP; std::wstring name;
         size_t colon = where.find(':'); if (colon != std::string::npos) { ip = where.substr(0, colon); port = atoi(where.substr(colon + 1).c_str()); }
         in_addr x; if (!lanWsa()) return 71;
-        if (inet_pton(AF_INET, ip.c_str(), &x) != 1) {     // a name: find it with a scan first
-            auto f = lanDiscover(lanPortsArg(a), {}, 2500); int hits = 0;
-            for (auto& e : f) if (_wcsicmp(e.name.c_str(), pos[1].c_str()) == 0) { ip = e.ip; port = e.port; ++hits; }
-            if (hits != 1) { epr(hits ? L"ERROR: more than one PC is called %ls - use its address.\n" : L"ERROR: no SnapKit PC called %ls answered ('snapkit console scan').\n", pos[1].c_str()); return 71; }
+        if (inet_pton(AF_INET, ip.c_str(), &x) != 1) {     // sec fix 13: discovery no longer tells names - pair by address
+            epr(L"ERROR: give the address of that PC (like 192.168.1.20), as shown by Find PCs / 'snapkit console scan'. Its name is shown only after pairing.\n");
+            return 71;
         }
         std::string code = lanNormCode(pos[2]);
         if (code.size() != 8) { epr(L"ERROR: the pairing code has 8 letters/digits (like ABCD-EFGH), shown on that PC.\n"); return 73; }
@@ -10569,6 +10722,19 @@ static int cmdAgent(const std::vector<std::wstring>& a) {
         pr(L"LAN agent ON (starts with Windows, low priority). Firewall: Private + Domain networks only%ls.\n", fw ? L" (FAILED to add the rule)" : L"");
         return fw ? 4 : 0;
     }
+    if (sub == L"refresh") {   // sec fix 13: setup / update: keep the agent on only while it is needed
+        ClCfg c; clLoadKv(lanAgentPath(), c); size_t cons = 0;
+        for (auto& kv : c.v) if (kv.first.compare(0, 2, "c.") == 0) ++cons;
+        bool code = !c.get("code").empty() && nowFt() < _strtoui64(c.get("code_exp").c_str(), nullptr, 10);
+        bool on = lower(setting(L"lanagent", L"off")) == L"on";
+        if (on && (cons || code)) { pr(L"LAN agent stays ON (%zu paired office console(s)).\n", cons); return cmdAgent({L"on"}); }
+        std::string o2;
+        runProcess(schtasks + L" /end /tn \"" + std::wstring(LAN_TASK) + L"\"", &o2); runProcess(schtasks + L" /delete /f /tn \"" + std::wstring(LAN_TASK) + L"\"", &o2);
+        lanFirewall(false, tcp, udp); saveSetting(L"lanagent", L"off");
+        pr(on ? L"LAN agent turned OFF: no office console is paired with this PC. Press \"Allow an office console\" to use it.\n"
+              : L"LAN agent is off (it starts only when you press \"Allow an office console\").\n");
+        return 0;
+    }
     if (sub == L"off") {
         std::string out; runProcess(schtasks + L" /end /tn \"" + std::wstring(LAN_TASK) + L"\"", &out); runProcess(schtasks + L" /delete /f /tn \"" + std::wstring(LAN_TASK) + L"\"", &out);
         lanFirewall(false, tcp, udp); saveSetting(L"lanagent", L"off");
@@ -10589,7 +10755,7 @@ static int cmdAgent(const std::vector<std::wstring>& a) {
         }
         return on == L"on" ? 0 : 1;
     }
-    epr(L"usage: snapkit agent on | off | status [--tsv] | pair [--minutes N] | unpair [console|all] | firewall [remove] | run [--port P] [--udp U] [seconds]\n");
+    epr(L"usage: snapkit agent on | off | refresh | status [--tsv] | pair [--minutes N] | unpair [console|all] | firewall [remove] | run [--port P] [--udp U] [seconds]\n");
     return 1;
 }
 #else
