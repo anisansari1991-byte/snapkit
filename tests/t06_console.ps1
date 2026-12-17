@@ -200,7 +200,7 @@ Result 'agent on: boot task (SYSTEM, agent run)' ($r.code -eq 0 -and $q.code -eq
 Result 'agent on: firewall rules TCP 47611 + UDP 47610, Private + Domain only (never Public), local subnet' ($fw.out -match '47611' -and $fw.out -match '47610' -and $fw.out -match 'Domain,Private' -and $fw.out -notmatch 'Public' -and $fw.out -match 'LocalSubnet')
 $okL = WaitPort 47611 30
 $r = Run $sk @('console','scan','--tsv'); $me = $env:COMPUTERNAME
-Result 'agent started by the task (SYSTEM) answers discovery on the default port' ($okL -and $r.out -match "`t47611`tnew`t") "$okL"
+Result 'agent started by the task (SYSTEM) answers discovery on the default port' ($okL -and $r.out -match "`t47611`t(new|paired)`t")   # paired: the console test above paired this PC's default agent identity (same state folder) "$okL"
 $r = Run $sk @('agent','off'); Start-Sleep 2
 $q = Run 'schtasks.exe' @('/query','/tn','SnapKit LAN Agent'); $fw = Run 'netsh.exe' @('advfirewall','firewall','show','rule','name=SnapKit LAN Agent')
 Result 'agent off: task stopped + removed, firewall rules removed, port closed' ($r.code -eq 0 -and $q.code -ne 0 -and $fw.out -notmatch '47611' -and -not (Listening 47611))

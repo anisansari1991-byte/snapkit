@@ -135,6 +135,34 @@ function ReattachVhd($path, $letter) {
     }
     return (Test-Path "${letter}:\")
 }
+# Full suite (or a selective run that also ran core / setup / 0.6 sections): the 0.7 and security test files were written and checked in selective runs, where they start right
+# after the smoke check (fresh runner, T: data drive, S: SNAPSTORE store, snapshot 'test base'). In a full run the core
+# sections, setup (detaches store.vhdx) and the 0.6 tests change that state first (final full run 50048867904: 88
+# failures, almost all "drive S does not exist" / 'test base' gone). This puts the PC back into the smoke state.
+function ResetSmokeState($why) {
+    Log "---- full suite: back to the smoke state before $why (fresh T: + S:, fresh SnapKit state) ----"
+    Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and ($_.Path -like "$bin\*" -or $_.Path -like "$env:ProgramFiles\SnapKit\*" -or $_.Path -like "$env:TEMP\setup_*") } |
+        ForEach-Object { try { $_.Kill($true) } catch {} }
+    if (Test-Path "$env:ProgramFiles\SnapKit\uninstall.cmd") { Run 'cmd.exe' @('/c', "$env:ProgramFiles\SnapKit\uninstall.cmd") | Out-Null }
+    Get-ScheduledTask -TaskName 'SnapKit*' -ErrorAction SilentlyContinue | Unregister-ScheduledTask -Confirm:$false -ErrorAction SilentlyContinue
+    foreach ($d in @(Get-Disk -ErrorAction SilentlyContinue | Where-Object { $_.Location -like "$vdir\*" })) { DiskPart @("select vdisk file=`"$($d.Location)`"", 'detach vdisk') | Out-Null }
+    Remove-Item "$vdir\data.vhdx", "$vdir\store.vhdx" -Force -ErrorAction SilentlyContinue
+    foreach ($f in "$env:ProgramData\SnapKit", "$env:ProgramData\SnapKitLicense") { if (Test-Path $f) { takeown /f $f /r /d y 2>&1 | Out-Null; icacls $f /reset /t /c 2>&1 | Out-Null; Remove-Item $f -Recurse -Force -ErrorAction SilentlyContinue } }
+    Remove-Item 'HKLM:\SOFTWARE\SnapKit', 'HKLM:\SOFTWARE\Classes\SnapKit' -Recurse -Force -ErrorAction SilentlyContinue
+    foreach ($v in @(Get-ChildItem Env: | Where-Object { $_.Name -like 'SK_*' -and @('SK_FULL','SK_ONLY','SK_GUI_TRACE') -notcontains $_.Name })) { Remove-Item "Env:$($v.Name)" -ErrorAction SilentlyContinue }
+    $env:SK_LIC_TEST_BYPASS = '1'
+    $okT = NewVhd "$vdir\data.vhdx" 6144 'DATA' 'T'
+    $okS = NewVhd "$vdir\store.vhdx" 4096 'SNAPSTORE' 'S'
+    New-Item -ItemType Directory -Force 'T:\files\dll','T:\files\rand' | Out-Null
+    Get-ChildItem "$env:WINDIR\System32\*.dll" | Select-Object -First 600 | Copy-Item -Destination 'T:\files\dll' -ErrorAction SilentlyContinue
+    $rg = [System.Random]::new(42)
+    for ($i=0; $i -lt 40; $i++) { $b = New-Object byte[] (1MB + $rg.Next(0,4MB)); $rg.NextBytes($b); [IO.File]::WriteAllBytes("T:\files\rand\r$i.bin", $b) }
+    "hello snapkit" | Set-Content 'T:\files\note.txt'
+    $script:before = HashTree 'T:\'
+    $r = Run $sk @('create','T:','--store','auto','--keep','5','--desc','test base')
+    $l = Run $sk @('list','--store','auto')
+    Result "full suite: fresh smoke state before $why (T: + S:, snapshot 'test base')" ($okT -and $okS -and $r.code -eq 0 -and $l.out -match 'test base' -and -not (Test-Path "$env:ProgramFiles\SnapKit\snapkit64.exe"))
+}
 if ($NEED_CORE) {   # ---- core sections 4-6d (skipped in a selective run that needs none of their state)
 # ---------------------------------------------------------------- 4. damage, then restore
 Get-ChildItem 'T:\files\dll' | Select-Object -First 300 | Remove-Item -Force
@@ -505,8 +533,11 @@ if ($rv -and $rv.DriveLetter) {
 
 foreach ($t in $T05B_END) { . (Join-Path $PSScriptRoot "t05b_$t.ps1") }
 foreach ($t in $T06) { $f = Join-Path $PSScriptRoot "t06_$t.ps1"; if (Test-Path $f) { . $f } else { Result "0.6 test file t06_$t.ps1" $false } }
+$NEED_RESET = $NEED_CORE -or $NEED_SETUP -or $NEED_USB -or $T06.Count -gt 0   # something before them changed the smoke state
+if ($NEED_RESET -and $T07.Count) { ResetSmokeState '0.7 tests' }
 foreach ($t in $T07) { $f = Join-Path $PSScriptRoot "t07_$t.ps1"; if (Test-Path $f) { . $f } else { Result "0.7 test file t07_$t.ps1" $false } }
 # sec fix 20: a test file that does not parse is a FAIL (before, PowerShell printed the error and the run still looked green)
+if ($NEED_RESET -and $TSEC.Count) { ResetSmokeState 'security tests' }
 foreach ($t in $TSEC) { $f = Join-Path $PSScriptRoot "t$t.ps1"; if (Test-Path $f) { $pe = $null; [void][System.Management.Automation.Language.Parser]::ParseFile($f, [ref]$null, [ref]$pe); if ($pe -and $pe.Count) { Result "security test file t$t.ps1 parses" $false ($pe[0].ToString()) } else { . $f } } else { Result "security test file t$t.ps1" $false } }
 
 # ---------------------------------------------------------------- summary

@@ -38,7 +38,7 @@ $r = Run $sk @('restore-deleted',"$n",'rdtmp','--yes','--changed-to','C:\rdchg',
 Result 'restore-deleted --changed-to: changed files copied to the folder, live files untouched' ($r.code -eq 0 -and (Test-Path 'C:\rdchg\rdtmp\keep.txt') -and (Get-FileHash 'C:\rdchg\rdtmp\keep.txt').Hash -eq $orig['keep.txt'] -and (Get-FileHash 'C:\rdchg\rdtmp\sub\b.txt').Hash -eq $orig['sub\b.txt'] -and (Get-Content 'T:\rdtmp\keep.txt') -eq 'edited after the snapshot')
 $a = Run $sk @('audit','5','--tsv'); Result 'restore-deleted recorded in the audit log (preview not)' (@(($a.out -split "`n") | Where-Object { $_ -match "`trestore-deleted`tok`t" }).Count -ge 2 -and $a.out -notmatch '--preview')
 $m = Get-Content (Join-Path $root 'winpe\restore-menu.cmd') -Raw
-Result 'WinPE menu: option D restore deleted files only (preview, then copy)' ($m -match 'D  Restore DELETED files only' -and $m -match 'restore-deleted %CH% --preview' -and $m -match 'restore-deleted %CH% --yes')
+Result 'WinPE menu: option D restore deleted files only (preview, then copy)' ($m -match 'D  Restore DELETED files only' -and $m -match 'restore-deleted %CH% --preview' -and $m -match 'restore-deleted %CH% (%SKT% )?--yes')   # sec fix 5 added %SKT% (seal confirmation) before --yes
 foreach ($g in 'SnapKit.exe', 'SnapKit-x86.exe') {
     $glog = "$logs\gui05c-rd-$g.txt"
     $p = Start-Process (Join-Path $bin $g) -ArgumentList @('--selftest', "`"$glog`"") -Wait -PassThru

@@ -24,8 +24,8 @@ for ($i = 0; $i -lt 40; $i++) { $inf = Run $sk @('info',"$n",'--store',$wst); if
 Result 'watcher snapshot: tagged pre-install, verifies' ($inf.out -match 'pre-install' -and (Run $sk @('verify',"$n",'--store',$wst)).code -eq 0)
 # a second installer within the gap is rate-limited
 Start-Sleep 2
-$dp2 = Start-Process $demo -ArgumentList @('/c','ping -n 4 127.0.0.1 >nul') -PassThru -WindowStyle Hidden
-Start-Sleep 8
+$dp2 = Start-Process $demo -ArgumentList @('telegram','listen','10') -PassThru -WindowStyle Hidden   # the demo is an engine copy since sec fix 25: cmd-style args made it exit at once (never seen)
+Start-Sleep 10
 $log = if (Test-Path $wl) { Get-Content $wl -Raw } else { '' }
 $cnt = @(((Run $sk @('list','--store',$wst,'--tsv')).out -split "`n") | Where-Object { $_ -match 'before setup_demo' }).Count
 Result 'watcher: second installer within the gap is rate-limited (no second snapshot)' ($log -match 'rate-limited' -and $cnt -eq 1)
