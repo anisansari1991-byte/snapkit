@@ -9,8 +9,8 @@ Set-Volume -DriveLetter T -NewFileSystemLabel 'X&Y^Z%Q!W'
 $r = Run $sk @('create', 'T:', '--store', 'S:', '--desc', 'sec21-label') $null 600
 $l = Run $sk @('list', '--store', 'S:'); $n21 = SnapNum $l.out 'sec21-label'
 $i = Run $sk @('info', "$n21", '--store', 'S:')
-$lab = @($i.out | Where-Object { $_ -like 'LABEL=*' })
-$bad = @($i.out | Where-Object { $_ -match '[&|<>^%!"]' })
+$lab = @(($i.out -split "`n") | Where-Object { $_ -like 'LABEL=*' })
+$bad = @(($i.out -split "`n") | Where-Object { $_ -match '[&|<>^%!"]' })
 Result 'sec21 A1: a volume label with & ^ % ! is printed with _ instead (LABEL=X_Y_Z_Q_W), no line in info has cmd characters' ($n21 -and $lab.Count -eq 1 -and $lab[0] -eq 'LABEL=X_Y_Z_Q_W' -and $bad.Count -eq 0) "$lab / $($bad -join ' ')"
 if ($n21) { Run $sk @('delete', "$n21", '--store', 'S:') | Out-Null }
 Set-Volume -DriveLetter T -NewFileSystemLabel $old21
