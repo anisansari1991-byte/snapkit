@@ -110,7 +110,7 @@ enum Str {
     S_TG_CHAT_BAD, S_RESET_REFUSED, S_SCHED_ADMIN,
     // gui pass 1: CLI-only features now in the window app (add backup drive, store encryption, remove NAS, Rescue USB,
     // check all snapshots + history, resume a program paused by the shield, Telegram status + turn off)
-    S_ADD_STORE, S_ADD_STORE_PICK, S_ADD_STORE_DEF, S_ADD_STORE_NONE, S_COL_DRIVE, S_COL_LABEL, S_COL_FS, S_COL_SIZE,
+    S_ADD_STORE, S_ADD_STORE_PICK, S_ADD_STORE_DEF, S_ADD_STORE_NONE, S_COL_FS,
     S_STORE_ENC, S_STORE_ENC_ASK, S_STORE_ENC_PW, S_NAS_REMOVE, S_NAS_REMOVE_ASK, S_NAS_NOT, S_RESCUE_USB, S_RUSB_PICK, S_RUSB_CONFIRM, S_RUSB_NONE,
     S_VERIFY_ALL, S_VERIFY_LOG, S_SHIELD_RESUME, S_SHIELD_RESUME_ASK, S_SHIELD_NONE, S_TG_OFF, S_TG_OFF_ASK, S_TG_ST_NONE, S_TG_ST_SET, S_W_ON, S_W_OFF,
     S_COUNT
@@ -546,10 +546,7 @@ static const StrRow STRINGS[] = {
     {S_ADD_STORE_PICK, L"Choose the drive (a second hard disk or a USB hard disk) where snapshots should be kept:", L"اختر القرص (قرص صلب ثانٍ أو قرص USB خارجي) الذي تُحفظ عليه اللقطات:"},
     {S_ADD_STORE_DEF, L"Save new snapshots on %ls from now on?\n\nYes = %ls becomes the main place for new snapshots.\nNo = add it only as an extra backup drive.", L"هل تريد حفظ اللقطات الجديدة على %ls من الآن؟\n\nنعم = يصبح %ls المكان الرئيسي للقطات الجديدة.\nلا = يُضاف فقط كقرص نسخ احتياطي إضافي."},
     {S_ADD_STORE_NONE, L"No other drive was found. Connect a second hard disk or a USB hard disk (NTFS) and try again.", L"لم يتم العثور على قرص آخر. وصّل قرصاً صلباً ثانياً أو قرص USB خارجياً (NTFS) ثم حاول مرة أخرى."},
-    {S_COL_DRIVE, L"Drive", L"محرك الأقراص"},
-    {S_COL_LABEL, L"Name", L"الاسم"},
     {S_COL_FS, L"Format", L"التنسيق"},
-    {S_COL_SIZE, L"Size", L"الحجم"},
     {S_STORE_ENC, L"Encryption...", L"التشفير..."},
     {S_STORE_ENC_ASK, L"Encrypt new snapshots saved in %ls?\n\nYes = encrypt (AES-256, the restore password is needed).\nNo = do not encrypt new snapshots.\n\nSnapshots already made stay as they are.", L"هل تريد تشفير اللقطات الجديدة المحفوظة في %ls؟\n\nنعم = تشفير (AES-256، وتلزم كلمة مرور الاستعادة).\nلا = عدم تشفير اللقطات الجديدة.\n\nاللقطات الموجودة تبقى كما هي."},
     {S_STORE_ENC_PW, L"Set a restore password first (button \"Restore password\"). Encrypted snapshots need it.", L"عيّن كلمة مرور الاستعادة أولاً (زر \"كلمة مرور الاستعادة\"). اللقطات المشفرة تحتاج إليها."},
