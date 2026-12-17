@@ -27,6 +27,8 @@
 #                                                  sec fix 10 (GUI "Trust this backup drive" = store-register) ->
 #                                                  tfix_storereg_gui (selftest sec10 lines + GUI hook on a folder store).
 #                                                  sec fix 11 (WinRE fallback chain in SnapKitSetup) -> tsec11_winre only
+#                                                  sec fix 12 (shield: suspect by files touched, Microsoft-signed only on
+#                                                  strong evidence) -> tsec12_shield only (t05c_shield needs the core sections)
 #   "vss fix" (VSS snapshot-set fixes)          -> tests/tvss_*.ps1 + t06_clone (+ build + smoke)
 #   changed tests/t05b_X.ps1 / t05c_X / t06_X / tsecN_X -> that test
 #   nothing matched                             -> build + Windows smoke check only

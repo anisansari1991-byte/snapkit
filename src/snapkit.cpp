@@ -6218,6 +6218,330 @@ static int cmdRescue(const std::vector<std::wstring>& a) {
 static int cmdRescue(const std::vector<std::wstring>&) { return 1; }
 #endif
 
+// ---------------------------------------------------------------- sec fix 12 (2026-12-17): which program to pause
+// The ransomware shield used to pause the process that wrote the most BYTES. On the CI runner that was the Azure agent
+// (WaAppAgent.exe), not the program that was encrypting files. Now the suspect is chosen by FILES TOUCHED:
+//  - while many files are changing (a quarter of the threshold), the shield starts a short private ETW session on the
+//    Windows "Kernel-File" provider (Windows 8 and newer, no driver, user-mode trace) and notes, per process, the names
+//    of files on the protected drives that it opened AND then wrote to or renamed (a virus scanner that only reads the
+//    changed files is not counted). The session is stopped again when things are quiet, so a normal PC
+//    pays nothing for it;
+//  - at an alarm each process gets a score = the number of DISTINCT changed files (from the change journal: overwritten,
+//    truncated or renamed, old and new names) that it opened. The process with the most is the suspect;
+//  - at least 5 files are needed. A program signed by Microsoft (Windows parts, Defender, the Azure / Windows agents,
+//    PowerShell ...) is paused only with STRONG evidence: at least max(20, threshold / 4) files AND at least half of all
+//    the changed files that any process was seen opening;
+//  - core Windows processes (csrss, lsass, services, wininit, smss, winlogon, System) and SnapKit itself are never paused;
+//  - Windows 7 has no Kernel-File provider: there the score is the number of write operations (not bytes) since the
+//    last check, and a Microsoft-signed program is never paused on that estimate alone.
+// The alarm text names the files-touched count, or says plainly why nothing was paused.
+#if SKF_SHIELD
+#include <evntrace.h>
+#include <evntcons.h>
+#include <wintrust.h>
+#include <mscat.h>
+static const GUID SKW_KERNEL_FILE = { 0xEDD08927, 0x9CC4, 0x4E65, { 0xB9, 0x70, 0xC2, 0x56, 0x0F, 0xB5, 0xC2, 0x89 } };   // Microsoft-Windows-Kernel-File
+static const wchar_t* SKW_SESSION = L"SnapKit Shield Files";
+static uint64_t skwKey(size_t vol, const std::wstring& leafLower) {     // FNV-1a over volume index + lower-case file name
+    uint64_t h = 1469598103934665603ull ^ (uint64_t)(vol + 1);
+    for (wchar_t c : leafLower) { h ^= (uint16_t)c; h *= 1099511628211ull; }
+    return h;
+}
+struct SkWho {
+    CRITICAL_SECTION cs; bool csInit = false;
+    std::vector<std::wstring> devs;                                     // "\device\harddiskvolume3\" per protected drive
+    std::map<DWORD, std::map<uint64_t, DWORD>> opened;                  // pid -> key of a file it wrote / renamed -> tick
+    std::map<uint64_t, std::pair<DWORD, uint64_t>> fileObj;             // kernel file object -> (opening pid, file name key)
+    std::map<uint64_t, DWORD> pendingWrite;                             // write / rename seen before its create: file object -> tick
+    uint64_t events = 0;                                                // Kernel-File create events seen (any drive)
+    TRACEHANDLE session = 0, consumer = INVALID_PROCESSTRACE_HANDLE; HANDLE thread = nullptr; DWORD startTick = 0;
+    std::vector<uint8_t> props;
+};
+static SkWho g_who;
+static DWORD skwPidOf(PEVENT_RECORD r, size_t tidOff) {               // the issuing process (header, else the issuing thread's)
+    DWORD pid = r->EventHeader.ProcessId;
+    if (pid > 4 && pid != 0xFFFFFFFF) return pid;
+    if (r->UserDataLength < tidOff + 4) return 0;
+    DWORD tid = *(const DWORD*)((const uint8_t*)r->UserData + tidOff);
+    HANDLE t = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid); if (!t) return 0;
+    pid = GetProcessIdOfThread(t); CloseHandle(t); return pid;
+}
+static void WINAPI skwEvent(PEVENT_RECORD r) {
+    if (!IsEqualGUID(r->EventHeader.ProviderId, SKW_KERNEL_FILE) || !r->UserData) return;
+    USHORT id = r->EventHeader.EventDescriptor.Id;
+    size_t ps = (r->EventHeader.Flags & EVENT_HEADER_FLAG_32_BIT_HEADER) ? 4 : 8, n = r->UserDataLength;
+    const uint8_t* d = (const uint8_t*)r->UserData;
+    auto ptrAt = [&](size_t off) -> uint64_t { if (off + ps > n) return 0; return ps == 8 ? *(const uint64_t*)(d + off) : *(const uint32_t*)(d + off); };
+    if (id == 12 || id == 30) {                                         // Create / CreateNewFile: Irp, FileObject, 4 x uint32, FileName
+        EnterCriticalSection(&g_who.cs); ++g_who.events; LeaveCriticalSection(&g_who.cs);
+        size_t off = 2 * ps + 16;
+        if (n < off + 4) return;
+        const wchar_t* w = (const wchar_t*)(d + off);
+        size_t maxc = (n - off) / 2, len = 0;
+        while (len < maxc && w[len]) ++len;
+        if (len < 2 || w[0] != L'\\') return;
+        std::wstring p = lower(std::wstring(w, len));
+        for (size_t v = 0; v < g_who.devs.size(); ++v) {
+            const std::wstring& dv = g_who.devs[v];
+            if (p.size() > dv.size() && p.compare(0, dv.size(), dv) == 0) {
+                DWORD pid = skwPidOf(r, 2 * ps);
+                if (pid <= 4 || pid == GetCurrentProcessId()) return;
+                uint64_t k = skwKey(v, p.substr(p.find_last_of(L'\\') + 1)), fo = ptrAt(ps);
+                EnterCriticalSection(&g_who.cs);
+                if (g_who.fileObj.size() > 100000) g_who.fileObj.clear();   // bounded memory
+                g_who.fileObj[fo] = { pid, k };
+                auto pw = g_who.pendingWrite.find(fo);                  // its write / rename arrived first (another CPU's buffer)
+                if (pw != g_who.pendingWrite.end()) { if (GetTickCount() - pw->second < 5000) g_who.opened[pid][k] = GetTickCount(); g_who.pendingWrite.erase(pw); }
+                LeaveCriticalSection(&g_who.cs);
+                return;
+            }
+        }
+        return;
+    }
+    // a file counts as TOUCHED only when the process that opened it writes to it (16 Write: ByteOffset, Irp, FileObject ...)
+    // or renames it (27 RenamePath: Irp, FileObject ...); virus scanners and indexers only read, so they are not counted
+    uint64_t fo = id == 16 ? ptrAt(8 + ps) : id == 27 ? ptrAt(ps) : 0;
+    if (!fo) return;
+    DWORD now = GetTickCount();
+    EnterCriticalSection(&g_who.cs);
+    auto it = g_who.fileObj.find(fo);
+    if (it != g_who.fileObj.end()) {
+        auto& m = g_who.opened[it->second.first];
+        if (m.size() > 50000) m.clear();
+        m[it->second.second] = now;
+    } else {                                                            // real-time ETW does not sort the CPUs' buffers
+        if (g_who.pendingWrite.size() > 20000) g_who.pendingWrite.clear();
+        g_who.pendingWrite[fo] = now;
+    }
+    LeaveCriticalSection(&g_who.cs);
+}
+static DWORD WINAPI skwThread(LPVOID) { ProcessTrace(&g_who.consumer, 1, nullptr, nullptr); return 0; }
+static EVENT_TRACE_PROPERTIES* skwProps() {
+    g_who.props.assign(sizeof(EVENT_TRACE_PROPERTIES) + 1024 * sizeof(wchar_t), 0);
+    auto* p = (EVENT_TRACE_PROPERTIES*)g_who.props.data();
+    p->Wnode.BufferSize = (ULONG)g_who.props.size(); p->Wnode.Flags = WNODE_FLAG_TRACED_GUID; p->Wnode.ClientContext = 1;
+    p->LogFileMode = EVENT_TRACE_REAL_TIME_MODE; p->FlushTimer = 1; p->BufferSize = 64; p->MinimumBuffers = 4; p->MaximumBuffers = 32;
+    p->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
+    return p;
+}
+static bool skwRunning() { return g_who.session != 0; }
+static void skwSetDrives(const std::vector<std::wstring>& letters) {   // shield drive order = volume index of the hits
+    if (!g_who.csInit) { InitializeCriticalSection(&g_who.cs); g_who.csInit = true; }
+    g_who.devs.clear();
+    for (auto& l : letters) {
+        wchar_t t[1024] = {0}; std::wstring dl = l.substr(0, 2);
+        g_who.devs.push_back(QueryDosDeviceW(dl.c_str(), t, 1024) ? lower(std::wstring(t)) + L"\\" : L"?\\");
+    }
+}
+static void skwStop() {
+    if (!g_who.session) return;
+    ControlTraceW(g_who.session, nullptr, skwProps(), EVENT_TRACE_CONTROL_STOP);
+    if (g_who.consumer != INVALID_PROCESSTRACE_HANDLE) CloseTrace(g_who.consumer);
+    if (g_who.thread) { WaitForSingleObject(g_who.thread, 5000); CloseHandle(g_who.thread); }
+    g_who.session = 0; g_who.consumer = INVALID_PROCESSTRACE_HANDLE; g_who.thread = nullptr;
+}
+static bool skwStart() {
+    if (g_who.session) return true;
+    if (!g_who.csInit) { InitializeCriticalSection(&g_who.cs); g_who.csInit = true; }
+    ControlTraceW(0, SKW_SESSION, skwProps(), EVENT_TRACE_CONTROL_STOP);   // a left-over session of a killed shield
+    TRACEHANDLE h = 0;
+    if (StartTraceW(&h, SKW_SESSION, skwProps()) != ERROR_SUCCESS) return false;
+    // keywords 0x80 CREATE, 0x200 WRITE, 0x800 RENAME_SETLINK_PATH, 0x1000 CREATE_NEW_FILE; level 4 = information
+    if (EnableTraceEx2(h, &SKW_KERNEL_FILE, EVENT_CONTROL_CODE_ENABLE_PROVIDER, 4, 0x80 | 0x200 | 0x800 | 0x1000, 0, 0, nullptr) != ERROR_SUCCESS) {
+        ControlTraceW(h, nullptr, skwProps(), EVENT_TRACE_CONTROL_STOP); return false;
+    }
+    EVENT_TRACE_LOGFILEW lf{}; lf.LoggerName = (LPWSTR)SKW_SESSION;
+    lf.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD; lf.EventRecordCallback = skwEvent;
+    TRACEHANDLE c = OpenTraceW(&lf);
+    if (c == INVALID_PROCESSTRACE_HANDLE) { ControlTraceW(h, nullptr, skwProps(), EVENT_TRACE_CONTROL_STOP); return false; }
+    g_who.session = h; g_who.consumer = c; g_who.startTick = GetTickCount();
+    g_who.thread = CreateThread(nullptr, 0, skwThread, nullptr, 0, nullptr);
+    return true;
+}
+static void skwCleanLeftover() { ControlTraceW(0, SKW_SESSION, skwProps(), EVENT_TRACE_CONTROL_STOP); }   // a killed shield's session
+static void skwPrune(DWORD maxAgeMs) {                                 // forget opens older than maxAgeMs
+    if (!g_who.csInit) return;
+    DWORD now = GetTickCount();
+    EnterCriticalSection(&g_who.cs);
+    for (auto it = g_who.opened.begin(); it != g_who.opened.end();) {
+        for (auto j = it->second.begin(); j != it->second.end();) { if (now - j->second > maxAgeMs) j = it->second.erase(j); else ++j; }
+        if (it->second.empty()) it = g_who.opened.erase(it); else ++it;
+    }
+    if (!maxAgeMs) { g_who.fileObj.clear(); g_who.pendingWrite.clear(); }
+    LeaveCriticalSection(&g_who.cs);
+}
+// ---- "signed by Microsoft" (embedded Authenticode signature, or a Windows catalog for in-box files); wintrust.dll is
+// loaded from System32 by full path only (never from the program's folder)
+static std::wstring skSignerOf(const std::wstring& path) {            // "" = not signed / not trusted; else the signer name
+    static std::map<std::wstring, std::wstring> cache;
+    std::wstring key = lower(path);
+    auto ci = cache.find(key); if (ci != cache.end()) return ci->second;
+    wchar_t sys[MAX_PATH]; GetSystemDirectoryW(sys, MAX_PATH);
+    static HMODULE wt = LoadLibraryW((std::wstring(sys) + L"\\wintrust.dll").c_str());
+    if (!wt) return L"";
+    typedef LONG (WINAPI *WVT)(HWND, GUID*, LPVOID);
+    typedef CRYPT_PROVIDER_DATA* (WINAPI *PD)(HANDLE);
+    typedef CRYPT_PROVIDER_SGNR* (WINAPI *PS)(CRYPT_PROVIDER_DATA*, DWORD, BOOL, DWORD);
+    typedef BOOL (WINAPI *CA1)(HCATADMIN*, const GUID*, DWORD);
+    typedef BOOL (WINAPI *CA2)(HCATADMIN*, const GUID*, const WCHAR*, const CERT_STRONG_SIGN_PARA*, DWORD);
+    typedef BOOL (WINAPI *CH1)(HANDLE, DWORD*, BYTE*, DWORD);
+    typedef BOOL (WINAPI *CH2)(HCATADMIN, HANDLE, DWORD*, BYTE*, DWORD);
+    typedef HCATINFO (WINAPI *CE)(HCATADMIN, BYTE*, DWORD, DWORD, HCATINFO*);
+    typedef BOOL (WINAPI *CI)(HCATINFO, CATALOG_INFO*, DWORD);
+    typedef BOOL (WINAPI *CRC)(HCATADMIN, HCATINFO, DWORD);
+    typedef BOOL (WINAPI *CR)(HCATADMIN, DWORD);
+    auto wvt = (WVT)GetProcAddress(wt, "WinVerifyTrust"); auto pd = (PD)GetProcAddress(wt, "WTHelperProvDataFromStateData");
+    auto psg = (PS)GetProcAddress(wt, "WTHelperGetProvSignerFromChain");
+    auto ca1 = (CA1)GetProcAddress(wt, "CryptCATAdminAcquireContext"); auto ca2 = (CA2)GetProcAddress(wt, "CryptCATAdminAcquireContext2");
+    auto ch1 = (CH1)GetProcAddress(wt, "CryptCATAdminCalcHashFromFileHandle"); auto ch2 = (CH2)GetProcAddress(wt, "CryptCATAdminCalcHashFromFileHandle2");
+    auto ce = (CE)GetProcAddress(wt, "CryptCATAdminEnumCatalogFromHash"); auto cinf = (CI)GetProcAddress(wt, "CryptCATCatalogInfoFromContext");
+    auto crc = (CRC)GetProcAddress(wt, "CryptCATAdminReleaseCatalogContext"); auto cr = (CR)GetProcAddress(wt, "CryptCATAdminReleaseContext");
+    if (!wvt || !pd || !psg) return L"";
+    GUID act = { 0xaac56b, 0xcd44, 0x11d0, { 0x8c, 0xc2, 0x0, 0xc0, 0x4f, 0xc2, 0x95, 0xee } };   // WINTRUST_ACTION_GENERIC_VERIFY_V2
+    auto verify = [&](WINTRUST_DATA& wd) -> std::wstring {
+        wd.cbStruct = sizeof(wd); wd.dwUIChoice = WTD_UI_NONE; wd.fdwRevocationChecks = WTD_REVOKE_NONE;
+        wd.dwStateAction = WTD_STATEACTION_VERIFY; wd.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL;
+        LONG st = wvt((HWND)INVALID_HANDLE_VALUE, &act, &wd);
+        std::wstring name;
+        if (st == 0) {
+            if (CRYPT_PROVIDER_DATA* d = pd(wd.hWVTStateData))
+                if (CRYPT_PROVIDER_SGNR* s = psg(d, 0, FALSE, 0))
+                    if (s->csCertChain && s->pasCertChain && s->pasCertChain[0].pCert) {
+                        wchar_t nm[256] = {0};
+                        CertGetNameStringW(s->pasCertChain[0].pCert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, nullptr, nm, 256);
+                        name = nm; if (name.empty()) name = L"(signed)";
+                    }
+        }
+        wd.dwStateAction = WTD_STATEACTION_CLOSE; wvt((HWND)INVALID_HANDLE_VALUE, &act, &wd);
+        return name;
+    };
+    std::wstring res;
+    {   // 1. embedded signature
+        WINTRUST_FILE_INFO fi{}; fi.cbStruct = sizeof(fi); fi.pcwszFilePath = path.c_str();
+        WINTRUST_DATA wd{}; wd.dwUnionChoice = WTD_CHOICE_FILE; wd.pFile = &fi;
+        res = verify(wd);
+    }
+    if (res.empty() && ce && cinf && crc && cr) {   // 2. catalog (in-box Windows files): SHA-256 catalogs first (Win8+), then SHA-1
+        HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (f != INVALID_HANDLE_VALUE) {
+            for (int pass = 0; pass < 2 && res.empty(); ++pass) {
+                HCATADMIN adm = nullptr; BYTE hash[64]; DWORD hn = sizeof(hash); bool ok = false;
+                if (pass == 0) { if (ca2 && ch2 && ca2(&adm, nullptr, L"SHA256", nullptr, 0)) ok = ch2(adm, f, &hn, hash, 0) != 0; }
+                else if (ca1 && ch1 && ca1(&adm, nullptr, 0)) ok = ch1(f, &hn, hash, 0) != 0;
+                if (ok) {
+                    HCATINFO cat = ce(adm, hash, hn, 0, nullptr);
+                    if (cat) {
+                        CATALOG_INFO inf{}; inf.cbStruct = sizeof(inf);
+                        if (cinf(cat, &inf, 0)) {
+                            std::wstring tag; wchar_t hx[3];
+                            for (DWORD i = 0; i < hn; ++i) { swprintf(hx, 3, L"%02X", hash[i]); tag += hx; }
+                            struct CatInfo8 { WINTRUST_CATALOG_INFO base; HCATADMIN adm; } c{};   // Windows 8 layout adds hCatAdmin
+                            c.base.cbStruct = pass == 0 ? sizeof(CatInfo8) : sizeof(WINTRUST_CATALOG_INFO);
+                            c.base.pcwszCatalogFilePath = inf.wszCatalogFile; c.base.pcwszMemberTag = tag.c_str();
+                            c.base.pcwszMemberFilePath = path.c_str(); c.base.hMemberFile = f;
+                            c.base.pbCalculatedFileHash = hash; c.base.cbCalculatedFileHash = hn; c.adm = adm;
+                            WINTRUST_DATA wd{}; wd.dwUnionChoice = WTD_CHOICE_CATALOG; wd.pCatalog = &c.base;
+                            res = verify(wd);
+                        }
+                        crc(adm, cat, 0);
+                    }
+                }
+                if (adm) cr(adm, 0);
+            }
+            CloseHandle(f);
+        }
+    }
+    cache[key] = res;
+    return res;
+}
+static bool skMicrosoftSigned(const std::wstring& path, std::wstring* signer = nullptr) {
+    if (path.empty()) return false;
+    std::wstring s = skSignerOf(path); if (signer) *signer = s;
+    return s.rfind(L"Microsoft ", 0) == 0;                             // "Microsoft Corporation", "Microsoft Windows", ...
+}
+static bool skCriticalProcess(const std::wstring& nameLower) {        // never paused: the PC would hang
+    static const wchar_t* crit[] = { L"system", L"registry", L"memory compression", L"smss.exe", L"csrss.exe", L"wininit.exe", L"winlogon.exe",
+                                     L"services.exe", L"lsass.exe", L"lsaiso.exe", L"fontdrvhost.exe", L"dwm.exe" };
+    for (auto* c : crit) if (nameLower == c) return true;
+    return nameLower.rfind(L"snapkit", 0) == 0;
+}
+struct SkSuspect { DWORD pid = 0; std::wstring name, path; size_t files = 0; uint64_t writeOps = 0; bool ms = false; };
+struct SkVerdict { int pick = -1; std::wstring why; };
+// The decision itself (no system calls, unit-tested with "shield decide" in TEST builds).
+// haveFiles = file-touch data was collected (Kernel-File events seen); totalMatched = changed files any process opened.
+static SkVerdict skDecide(const std::vector<SkSuspect>& c, bool haveFiles, size_t totalMatched, int thr) {
+    SkVerdict v; int best = -1;
+    size_t strong = std::max<size_t>(20, (size_t)thr / 4);
+    for (size_t i = 0; i < c.size(); ++i) {
+        if (skCriticalProcess(lower(c[i].name))) continue;
+        if (haveFiles) { if (c[i].files && (best < 0 || c[i].files > c[best].files)) best = (int)i; }
+        else if (c[i].writeOps && (best < 0 || c[i].writeOps > c[best].writeOps)) best = (int)i;
+    }
+    if (best < 0) { v.why = L"no program could be tied to the changed files"; return v; }
+    const SkSuspect& s = c[best];
+    wchar_t b[400];
+    if (haveFiles) {
+        if (s.files < 5) { swprintf(b, 400, L"%ls touched only %zu of the changed files (5 needed)", s.name.c_str(), s.files); v.why = b; return v; }
+        if (s.ms && !(s.files >= strong && s.files * 2 >= totalMatched)) {
+            swprintf(b, 400, L"%ls is signed by Microsoft and touched only %zu of the changed files (%zu and half of them needed)", s.name.c_str(), s.files, strong);
+            v.why = b; return v;
+        }
+        swprintf(b, 400, L"%zu files touched", s.files); v.why = b; v.pick = best; return v;
+    }
+    if (s.ms) { swprintf(b, 400, L"%ls is signed by Microsoft; without file-touch data (Windows 7) it is never paused", s.name.c_str()); v.why = b; return v; }
+    if (s.writeOps < (uint64_t)thr) { swprintf(b, 400, L"%ls made only %llu write operations", s.name.c_str(), (unsigned long long)s.writeOps); v.why = b; return v; }
+    swprintf(b, 400, L"%llu write operations, no file-touch data on this Windows", (unsigned long long)s.writeOps); v.why = b; v.pick = best; return v;
+}
+static std::wstring skProcPath(DWORD pid) {
+    std::wstring r; HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (h) { wchar_t p[MAX_PATH * 2]; DWORD n = MAX_PATH * 2; if (QueryFullProcessImageNameW(h, 0, p, &n)) r.assign(p, n); CloseHandle(h); }
+    return r;
+}
+// running processes with their write-operation delta since the previous call (prev: pid -> WriteOperationCount)
+static std::vector<SkSuspect> skProcesses(std::map<DWORD, uint64_t>& prev) {
+    std::vector<SkSuspect> v; std::map<DWORD, uint64_t> cur;
+    HANDLE sn = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (sn == INVALID_HANDLE_VALUE) return v;
+    PROCESSENTRY32W pe{}; pe.dwSize = sizeof(pe); DWORD self = GetCurrentProcessId();
+    for (BOOL ok = Process32FirstW(sn, &pe); ok; ok = Process32NextW(sn, &pe)) {
+        if (pe.th32ProcessID <= 4 || pe.th32ProcessID == self) continue;
+        SkSuspect s; s.pid = pe.th32ProcessID; s.name = pe.szExeFile;
+        HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, s.pid);
+        if (h) {
+            IO_COUNTERS io{};
+            if (GetProcessIoCounters(h, &io)) { cur[s.pid] = io.WriteOperationCount; auto it = prev.find(s.pid); s.writeOps = it == prev.end() ? 0 : io.WriteOperationCount - it->second; }
+            CloseHandle(h);
+        }
+        v.push_back(s);
+    }
+    CloseHandle(sn);
+    prev.swap(cur);
+    return v;
+}
+// Choose the process to pause. hitKeys = name keys of the files changed in the window (journal).
+static SkVerdict skFindSuspect(std::map<DWORD, uint64_t>& io, const std::set<uint64_t>& hitKeys, int thr, std::vector<SkSuspect>& c, bool& haveFiles) {
+    if (skwRunning() && GetTickCount() - g_who.startTick < 3000) Sleep(3000 - (GetTickCount() - g_who.startTick));   // let a fresh trace collect
+    if (skwRunning()) Sleep(1200);                                       // ETW real-time buffers flush every second
+    c = skProcesses(io);
+    std::set<uint64_t> matched; uint64_t events = 0;
+    if (g_who.csInit) {
+        EnterCriticalSection(&g_who.cs);
+        events = g_who.events;
+        for (auto& s : c) {
+            auto it = g_who.opened.find(s.pid); if (it == g_who.opened.end()) continue;
+            for (auto& kv : it->second) if (hitKeys.count(kv.first)) { ++s.files; matched.insert(kv.first); }
+        }
+        LeaveCriticalSection(&g_who.cs);
+    }
+    haveFiles = events > 0;
+    // signature only for the few that matter (it reads the file): every process with file evidence, and the top writers
+    std::vector<size_t> idx(c.size()); for (size_t i = 0; i < c.size(); ++i) idx[i] = i;
+    std::sort(idx.begin(), idx.end(), [&](size_t a, size_t b) { return haveFiles ? c[a].files > c[b].files : c[a].writeOps > c[b].writeOps; });
+    for (size_t k = 0; k < idx.size() && k < 5; ++k) { SkSuspect& s = c[idx[k]]; if (haveFiles ? s.files : s.writeOps) { s.path = skProcPath(s.pid); s.ms = skMicrosoftSigned(s.path); } }
+    return skDecide(c, haveFiles, matched.size(), thr);
+}
+#endif
+
 // ---------------------------------------------------------------- 0.5c feature 8: ransomware shield
 // No driver. "snapkit shield run" (boot task "SnapKit Ransomware Shield", idle priority) every 3 s:
 //  1. reads the NTFS change journal (USN) of each protected drive from where it stopped (one FSCTL, no file scan) and
@@ -6299,31 +6623,6 @@ static double sampleEntropy(ShieldVol& v, uint64_t frn) {
     uint8_t b[4096]; DWORD n = 0; BOOL ok = ReadFile(h, b, sizeof(b), &n, nullptr); CloseHandle(h);
     return ok && n >= 512 ? entropyOf(b, n) : -1;
 }
-// process that wrote the most bytes since the previous call (not SnapKit, not System)
-static DWORD topWriter(std::map<DWORD, uint64_t>& prev, std::wstring& name) {
-    std::map<DWORD, uint64_t> cur; DWORD best = 0; uint64_t bestD = 0; name.clear();
-    HANDLE sn = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (sn == INVALID_HANDLE_VALUE) return 0;
-    PROCESSENTRY32W pe{}; pe.dwSize = sizeof(pe);
-    DWORD self = GetCurrentProcessId();
-    for (BOOL ok = Process32FirstW(sn, &pe); ok; ok = Process32NextW(sn, &pe)) {
-        if (pe.th32ProcessID <= 4 || pe.th32ProcessID == self) continue;
-        HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
-        if (!h) continue;
-        IO_COUNTERS io{}; if (GetProcessIoCounters(h, &io)) {
-            cur[pe.th32ProcessID] = io.WriteTransferCount;
-            auto it = prev.find(pe.th32ProcessID);
-            uint64_t d = it == prev.end() ? 0 : io.WriteTransferCount - it->second;
-            std::wstring n = lower(pe.szExeFile);
-            bool ours = n.rfind(L"snapkit", 0) == 0 || n == L"svchost.exe" || n == L"lsass.exe" || n == L"csrss.exe" || n == L"services.exe" || n == L"vssvc.exe";
-            if (!ours && d > bestD) { bestD = d; best = pe.th32ProcessID; name = pe.szExeFile; }
-        }
-        CloseHandle(h);
-    }
-    CloseHandle(sn);
-    prev.swap(cur);
-    return best;
-}
 static int lockNewestGood(uint64_t before) {           // lock the 2 newest complete snapshots per drive taken before 'before'
     int locked = 0;
     auto imgs = listImages(allStores());
@@ -6338,17 +6637,21 @@ static int lockNewestGood(uint64_t before) {           // lock the 2 newest comp
     }
     return locked;
 }
-static void shieldAlarm(const std::wstring& why, std::map<DWORD, uint64_t>& io, uint64_t attackStart);
-static void shieldAlarm(const std::wstring& why, std::map<DWORD, uint64_t>& io, uint64_t attackStart) {
-    std::wstring pname; DWORD pid = topWriter(io, pname);
+// sec fix 12: the process to pause is chosen by FILES TOUCHED (SEC_shieldwho.cpp), never by bytes written
+static void shieldAlarm(const std::wstring& why, std::map<DWORD, uint64_t>& io, uint64_t attackStart, const std::set<uint64_t>& hitKeys, int thr) {
+    std::vector<SkSuspect> cand; bool haveFiles = false;
+    SkVerdict vd = skFindSuspect(io, hitKeys, thr, cand, haveFiles);
     int locked = lockNewestGood(attackStart);
     std::wstring act;
-    if (pid && lower(setting(L"shieldpause", L"on")) != L"off") {
-        bool ok = watchSuspend(pid, true);
-        act = ok ? L" Paused process " + pname + L" (pid " + std::to_wstring(pid) + L"); resume with 'snapkit shield resume " + std::to_wstring(pid) + L"'."
-                 : L" Could not pause " + pname + L".";
-        if (ok) saveSetting(L"shieldpaused", std::to_wstring(pid));
-    } else if (pid) act = L" Most active writer: " + pname + L" (pid " + std::to_wstring(pid) + L").";
+    if (vd.pick >= 0) {
+        const SkSuspect& s = cand[vd.pick]; std::wstring pid = std::to_wstring(s.pid);
+        if (lower(setting(L"shieldpause", L"on")) != L"off") {
+            bool ok = watchSuspend(s.pid, true);
+            act = ok ? L" Paused process " + s.name + L" (pid " + pid + L", " + vd.why + L"); resume with 'snapkit shield resume " + pid + L"'."
+                     : L" Could not pause " + s.name + L" (pid " + pid + L", " + vd.why + L").";
+            if (ok) saveSetting(L"shieldpaused", pid);
+        } else act = L" Suspect: " + s.name + L" (pid " + pid + L", " + vd.why + L"); pausing is off.";
+    } else act = L" Nothing was paused: " + vd.why + L".";
     std::wstring text = L"RANSOMWARE SHIELD: " + why + L". " + std::to_wstring(locked) + L" recent good snapshot(s) locked." + act +
                         L" Do not pay; restore from a locked snapshot.";
     watchLog(text);
@@ -6366,7 +6669,11 @@ static int shieldRun(int forSeconds) {
     int thr = _wtoi(setting(L"shieldthreshold", L"100").c_str()); if (thr < 10) thr = 10;
     std::wstring dl; for (auto& v : vols) dl += v.letter + L" ";
     watchLog(L"ransomware shield started: drives " + dl + L"threshold " + std::to_wstring(thr) + L" files / 30 s - " + SK_CREDIT);
-    std::deque<ShieldHit> hits; std::map<DWORD, uint64_t> io; std::wstring nm; topWriter(io, nm);
+    std::deque<ShieldHit> hits; std::map<DWORD, uint64_t> io; skProcesses(io);
+    std::deque<std::pair<DWORD, uint64_t>> nameKeys;                // sec fix 12: changed file names (old + new) for the files-touched match
+    std::vector<std::wstring> vl; for (auto& v : vols) vl.push_back(v.letter); skwSetDrives(vl);
+    DWORD quietSince = GetTickCount();
+    if (!skwRunning()) skwCleanLeftover();
     std::vector<uint8_t> buf(64 * 1024);
     DWORD start = GetTickCount(), lastAlarm = 0; uint64_t attackStart = 0;
     while (true) {
@@ -6374,13 +6681,14 @@ static int shieldRun(int forSeconds) {
         std::wstring cb = canaryBroken();
         bool alarmed = false;
         if (!cb.empty() && (!lastAlarm || now - lastAlarm > 60000)) {
-            shieldAlarm(L"canary file touched: " + cb, io, nowFt() - 600000000ull);   // snapshots older than 60 s
+            std::set<uint64_t> ck; for (auto& k : nameKeys) ck.insert(k.second);
+            shieldAlarm(L"canary file touched: " + cb, io, nowFt() - 600000000ull, ck, thr);   // snapshots older than 60 s
             lastAlarm = now; alarmed = true; canaryPlace();
         }
         for (size_t vi = 0; vi < vols.size(); ++vi) {
             ShieldVol& v = vols[vi];
             READ_USN_JOURNAL_DATA rq{}; rq.StartUsn = v.next; rq.UsnJournalID = v.journal;
-            rq.ReasonMask = USN_REASON_DATA_OVERWRITE | USN_REASON_DATA_EXTEND | USN_REASON_DATA_TRUNCATION | USN_REASON_RENAME_NEW_NAME | USN_REASON_FILE_DELETE;
+            rq.ReasonMask = USN_REASON_DATA_OVERWRITE | USN_REASON_DATA_EXTEND | USN_REASON_DATA_TRUNCATION | USN_REASON_RENAME_NEW_NAME | USN_REASON_FILE_DELETE | USN_REASON_RENAME_OLD_NAME;
             for (int loops = 0; loops < 64; ++loops) {
                 DWORD br = 0;
                 if (!DeviceIoControl(v.vol, FSCTL_READ_USN_JOURNAL, &rq, sizeof(rq), buf.data(), (DWORD)buf.size(), &br, nullptr) || br <= sizeof(USN)) {
@@ -6395,6 +6703,8 @@ static int shieldRun(int forSeconds) {
                         std::wstring fn(r->FileName, r->FileNameLength / 2), lf = lower(fn);
                         bool skip = lf.find(L"{3808876b-c176-4e48-b7ae-04046e6cc752}") != std::wstring::npos || (lf.size() > 4 && lf.substr(lf.size() - 4) == L".ski") ||
                                     lf.find(L"snapkit-canary") != std::wstring::npos;
+                        if (!skip && (r->Reason & (USN_REASON_DATA_OVERWRITE | USN_REASON_DATA_TRUNCATION | USN_REASON_RENAME_OLD_NAME | USN_REASON_RENAME_NEW_NAME)) && nameKeys.size() < 200000)
+                            nameKeys.push_back({now, skwKey(vi, lf)});
                         if (!skip && (r->Reason & (USN_REASON_DATA_OVERWRITE | USN_REASON_RENAME_NEW_NAME))) {
                             size_t dot = lf.find_last_of(L'.');
                             hits.push_back({now, (uint64_t)r->FileReferenceNumber, (r->Reason & USN_REASON_RENAME_NEW_NAME) && dot != std::wstring::npos ? lf.substr(dot) : L"", vi});
@@ -6407,6 +6717,12 @@ static int shieldRun(int forSeconds) {
             }
         }
         while (!hits.empty() && now - hits.front().tick > 30000) hits.pop_front();
+        while (!nameKeys.empty() && now - nameKeys.front().first > 30000) nameKeys.pop_front();
+        // sec fix 12: note which process opens which file only while many files change (no cost on a quiet PC)
+        if (hits.size() >= (size_t)std::max(5, thr / 4)) { quietSince = now; if (!skwRunning() && skwStart()) watchLog(L"shield: many files changing - watching which program opens them"); }
+        else if (!hits.empty()) quietSince = now;
+        else if (skwRunning() && now - quietSince > 60000) { skwStop(); skwPrune(0); }
+        if (skwRunning()) skwPrune(60000);
         if (!alarmed && (!lastAlarm || now - lastAlarm > 60000)) {
             std::set<uint64_t> files; std::map<std::wstring, size_t> exts; size_t renames = 0;
             for (auto& h : hits) { files.insert(h.frn); if (!h.ext.empty()) { ++exts[h.ext]; ++renames; } }
@@ -6419,16 +6735,16 @@ static int shieldRun(int forSeconds) {
                 bool extSign = renames >= (size_t)thr / 2 && topExt * 10 >= renames * 6;
                 wchar_t why[300]; swprintf(why, 300, L"%zu files overwritten / renamed in 30 s, sampled entropy %.2f bits/byte%ls%ls", files.size(), avg,
                                            extSign ? L", most renamed to " : L"", extSign ? ext.c_str() : L"");
-                if (avg >= 7.2 || extSign) { shieldAlarm(why, io, attackStart); lastAlarm = now; hits.clear(); }
+                if (avg >= 7.2 || extSign) { std::set<uint64_t> hk; for (auto& k : nameKeys) hk.insert(k.second); shieldAlarm(why, io, attackStart, hk, thr); lastAlarm = now; hits.clear(); }
                 else watchLog(std::wstring(L"shield: mass change but low entropy, not an alarm (") + why + L")");
             } else attackStart = 0;
         }
-        if ((now / 3000) % 5 == 0) topWriter(io, nm);         // keep the write counters fresh (every ~15 s)
-        else if (hits.size() > (size_t)thr / 4) topWriter(io, nm);
+        if ((now / 3000) % 5 == 0 && !skwRunning()) skProcesses(io);   // Windows 7 estimate: write operations since the last look (~15 s)
         if (forSeconds > 0 && (GetTickCount() - start) / 1000 >= (DWORD)forSeconds) break;
         if (stop && WaitForSingleObject(stop, 3000) == WAIT_OBJECT_0) break;
         if (!stop) Sleep(3000);
     }
+    skwStop();
     for (auto& v : vols) { if (v.vol != INVALID_HANDLE_VALUE) CloseHandle(v.vol); if (v.root != INVALID_HANDLE_VALUE) CloseHandle(v.root); }
     watchLog(L"ransomware shield stopped");
     if (stop) CloseHandle(stop);
@@ -6468,6 +6784,33 @@ static int cmdShield(const std::vector<std::wstring>& a) {
     if (sub == L"threshold") { if (a.size() < 2 || _wtoi(a[1].c_str()) < 10) { epr(L"usage: snapkit shield threshold <files per 30 s, >= 10>\n"); return 1; } saveSetting(L"shieldthreshold", a[1]); pr(L"shield threshold = %ls files / 30 s\n", a[1].c_str()); return 0; }
     if (sub == L"drives") { std::wstring v; for (size_t i = 1; i < a.size(); ++i) v += (v.empty() ? L"" : L" ") + a[i]; if (v.empty()) v = L"auto"; saveSetting(L"shielddrives", v); pr(L"shield drives = %ls\n", v.c_str()); return 0; }
     if (sub == L"protect-store") { int n = 0; for (auto& d : allStores()) if (protectStoreAcl(d)) { ++n; pr(L"  %ls: SYSTEM + Administrators only\n", d.c_str()); } pr(L"%d store(s) protected.\n", n); return n ? 0 : 1; }
+    if (sub == L"check") {   // sec fix 12: how the shield treats a process: signer, "Microsoft", never-pause list
+        if (a.size() < 2) { epr(L"usage: snapkit shield check <pid|exe path>\n"); return 1; }
+        std::wstring path = a[1], name;
+        bool isPid = !a[1].empty() && a[1].find_first_not_of(L"0123456789") == std::wstring::npos;
+        if (isPid) { path = skProcPath((DWORD)_wtoi(a[1].c_str())); if (path.empty()) { epr(L"ERROR: no such process %ls (or no access).\n", a[1].c_str()); return 1; } }
+        name = path.substr(path.find_last_of(L"\\/") + 1);
+        std::wstring signer; bool ms = skMicrosoftSigned(path, &signer);
+        bool crit = skCriticalProcess(lower(name));
+        pr(L"%ls\tsigner=%ls\tmicrosoft=%ls\tnever-paused=%ls\t%ls\n", name.c_str(), signer.empty() ? L"(none)" : signer.c_str(), ms ? L"yes" : L"no",
+           crit ? L"yes" : L"no", crit ? L"core Windows process / SnapKit" : ms ? L"paused only with strong file evidence" : L"paused when it touched the most changed files (5+)");
+        return 0;
+    }
+#if SK_BUILD_IS_TEST
+    if (sub == L"decide") {  // TEST builds only: shield decide <threshold> <haveFiles 0|1> <totalMatched> name:files:ms:writeOps ...
+        if (a.size() < 4) { epr(L"usage: snapkit shield decide <thr> <0|1> <matched> name:files:ms:writeops ...\n"); return 1; }
+        std::vector<SkSuspect> c;
+        for (size_t i = 4; i < a.size(); ++i) {
+            std::vector<std::wstring> f; std::wstring cur; for (wchar_t ch : a[i] + L":") { if (ch == L':') { f.push_back(cur); cur.clear(); } else cur += ch; }
+            if (f.size() < 4) continue;
+            SkSuspect s; s.pid = (DWORD)(1000 + i); s.name = f[0]; s.files = (size_t)_wtoi(f[1].c_str()); s.ms = f[2] == L"1"; s.writeOps = (uint64_t)_wtoi64(f[3].c_str());
+            c.push_back(s);
+        }
+        SkVerdict v = skDecide(c, a[2] == L"1", (size_t)_wtoi(a[3].c_str()), _wtoi(a[1].c_str()));
+        pr(L"%ls\t%ls\n", v.pick >= 0 ? c[v.pick].name.c_str() : L"none", v.why.c_str());
+        return 0;
+    }
+#endif
     if (sub == L"status") {
         bool on = lower(setting(L"shield", L"off")) == L"on";
         std::string out; bool task = runProcess(schtasks + L" /query /tn \"" + std::wstring(SHIELD_TASK) + L"\"", &out) == 0;
@@ -6479,7 +6822,7 @@ static int cmdShield(const std::vector<std::wstring>& a) {
                 setting(L"shieldpause", L"on").c_str(), setting(L"shielddrives", L"auto").c_str(), cb.empty() ? L"all fine" : cb.c_str());
         return on ? 0 : 1;
     }
-    epr(L"usage: snapkit shield on|off|status|threshold N|pause on|off|drives <C: D:|auto>|protect-store|resume [pid]|run [seconds]\n");
+    epr(L"usage: snapkit shield on|off|status|threshold N|pause on|off|drives <C: D:|auto>|protect-store|resume [pid]|check <pid|exe>|run [seconds]\n");
     return 1;
 }
 #else
