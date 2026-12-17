@@ -581,25 +581,135 @@ static bool fillImage(const wstring& mnt, bool x64, std::vector<Payload>& img, s
 }
 
 // ---- Build boot.wim from the PC's own WinRE --------------------------------------------
-static bool findWinRE(wstring& wimOut, bool& reDisabledByUs) {
-    reDisabledByUs = false;
+// sec fix 11: fallback chain when the PC has no working Windows Recovery (common on non-genuine / OEM-stripped installs):
+//   1. Winre.wim in System32\Recovery  2. where "reagentc /info" says it is  3. hidden copies on any fixed drive
+//   4. reagentc /disable trick  5. a Windows ISO / install.wim / install.esd / winre.wim the user points to (/winre <path>,
+//   or any mounted disc / USB with sources\install.wim) - Winre.wim is taken out of it.  6. nothing: plain message.
+static wstring g_winreArg;   // /winre <file or drive>  (or env SK_WINRE_SRC)
+static wstring g_pathUsed;   // plain words for the screen / log: which way the image was found
+static wstring g_winreTmp;   // temp mount folder used while extracting from an install image
+static bool wimLooksOk(const wstring& p) {
+    HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    char m[8] = {0}; DWORD n = 0; ReadFile(h, m, 8, &n, nullptr);
+    LARGE_INTEGER sz; GetFileSizeEx(h, &sz); CloseHandle(h);
+    return n == 8 && memcmp(m, "MSWIM\0\0\0", 8) == 0 && sz.QuadPart > 1000000;
+}
+static wstring lowerPath(wstring v) { for (auto& c : v) c = towlower(c); return v; }
+static bool endsWithI(const wstring& s, const wchar_t* e) { wstring a = lowerPath(s), b = e; return a.size() >= b.size() && a.compare(a.size() - b.size(), b.size(), b) == 0; }
+// take Winre.wim out of an install image (wim / esd): mount read-only, copy, discard
+static bool winreFromInstall(const wstring& wimIn, const wstring& work, wstring& outWim) {
+    wstring wim = wimIn, dism = L"\"" + g_sys + L"\\dism.exe\"", info;
+    wprintf(L"  Looking inside %ls for Winre.wim...\n", wimIn.c_str());
+    run(dism + L" /Get-WimInfo /WimFile:\"" + wim + L"\"", &info, false);
+    std::vector<int> idx;
+    for (size_t p = 0; (p = info.find(L"Index : ", p)) != wstring::npos; p += 8) idx.push_back(_wtoi(info.c_str() + p + 8));
+    if (idx.empty()) idx.push_back(1);
+    bool esd = endsWithI(wimIn, L".esd");
+    for (int ix : idx) {
+        wstring src = wim;
+        if (esd) {   // DISM cannot mount an .esd: export that one edition to a plain wim first
+            src = work + L"\\inst.wim"; DeleteFileW(src.c_str());
+            if (run(dism + L" /Export-Image /SourceImageFile:\"" + wim + L"\" /SourceIndex:" + std::to_wstring(ix) + L" /DestinationImageFile:\"" + src + L"\" /Compress:fast", nullptr, false) != 0) continue;
+        }
+        wstring mnt = work + L"\\instmnt"; CreateDirectoryW(mnt.c_str(), nullptr); g_winreTmp = mnt;
+        if (run(dism + L" /Mount-Wim /WimFile:\"" + src + L"\" /Index:" + std::to_wstring(esd ? 1 : ix) + L" /MountDir:\"" + mnt + L"\" /ReadOnly", nullptr, false) != 0) { RemoveDirectoryW(mnt.c_str()); g_winreTmp.clear(); continue; }
+        wstring f = mnt + L"\\Windows\\System32\\Recovery\\Winre.wim";
+        bool ok = false;
+        if (exists(f)) { outWim = work + L"\\winre-src.wim"; ok = CopyFileW(f.c_str(), outWim.c_str(), FALSE) != 0; }
+        run(dism + L" /Unmount-Wim /MountDir:\"" + mnt + L"\" /Discard", nullptr, false);
+        RemoveDirectoryW(mnt.c_str()); g_winreTmp.clear();
+        if (esd) DeleteFileW(src.c_str());
+        if (ok && wimLooksOk(outWim)) return true;
+    }
+    return false;
+}
+static bool findInDiscRoot(const wstring& root, const wstring& work, wstring& out) {   // root like "E:\" or "E:\sources"
+    wstring r = root; if (!r.empty() && r.back() != L'\\') r += L'\\';
+    for (const wchar_t* sub : {L"sources\\install.wim", L"sources\\install.esd", L"install.wim", L"install.esd"})
+        if (exists(r + sub) && winreFromInstall(r + sub, work, out)) return true;
+    return false;
+}
+static bool findWinREAnywhere(const wstring& work, wstring& wimOut, bool& reDisabledByUs) {
+    reDisabledByUs = false; g_pathUsed.clear();
     wstring local = g_sys + L"\\Recovery\\Winre.wim";
-    if (exists(local)) { wimOut = local; return true; }
-    wprintf(L"  Windows Recovery is enabled; temporarily disabling it to copy its image...\n");
-    wstring out;
-    run(L"\"" + g_sys + L"\\reagentc.exe\" /disable", &out, false);
-    if (exists(local)) { wimOut = local; reDisabledByUs = true; return true; }
+    bool skipLocal0 = false; { wchar_t e[16]; if (GetEnvironmentVariableW(L"SK_WINRE_NOLOCAL", e, 16)) skipLocal0 = true; }   // test switch: pretend this PC has no recovery
+    if (!skipLocal0 && exists(local)) { wimOut = local; g_pathUsed = L"This PC's own Windows Recovery image."; return true; }
+    wstring arg = g_winreArg; { wchar_t e[1024]; if (arg.empty() && GetEnvironmentVariableW(L"SK_WINRE_SRC", e, 1024)) arg = e; }
+    bool skipLocal = false; { wchar_t e[16]; if (GetEnvironmentVariableW(L"SK_WINRE_NOLOCAL", e, 16)) skipLocal = true; }
+    if (!skipLocal) {
+        // 2. where reagentc says it is
+        wstring info; run(L"\"" + g_sys + L"\\reagentc.exe\" /info", &info, false);
+        size_t p = info.find(L"\\\\?\\GLOBALROOT");
+        if (p == wstring::npos) p = info.find(L"\\\\?\\");
+        if (p != wstring::npos) {
+            size_t q = info.find_first_of(L"\r\n", p); wstring loc = info.substr(p, q == wstring::npos ? wstring::npos : q - p);
+            while (!loc.empty() && (loc.back() == L' ' || loc.back() == L'\t')) loc.pop_back();
+            wstring f = loc + L"\\Winre.wim";
+            if (wimLooksOk(f)) { wimOut = f; g_pathUsed = L"Windows Recovery image found where Windows registered it."; return true; }
+        }
+        // 3. hidden copies on every fixed drive
+        for (wchar_t d = L'C'; d <= L'Z'; d++) {
+            wstring root = wstring(1, d) + L":\\";
+            if (GetDriveTypeW(root.c_str()) != DRIVE_FIXED) continue;
+            for (const wchar_t* sub : {L"Recovery\\WindowsRE\\Winre.wim", L"Winre.wim", L"Windows\\System32\\Recovery\\Winre.wim", L"$WinREAgent\\Scratch\\Winre.wim", L"Recovery\\Winre.wim"}) {
+                wstring f = root + sub;
+                if (wimLooksOk(f)) { wimOut = f; g_pathUsed = L"Hidden Windows Recovery image found on drive " + wstring(1, d) + L":."; return true; }
+            }
+        }
+        // 4. disabled by Windows: switch it off to make Windows put the file back, copy, re-enable later
+        if (exists(g_sys + L"\\reagentc.exe")) {
+            wprintf(L"  Windows Recovery is enabled; temporarily disabling it to copy its image...\n");
+            wstring out; run(L"\"" + g_sys + L"\\reagentc.exe\" /disable", &out, false);
+            if (exists(local)) { wimOut = local; reDisabledByUs = true; g_pathUsed = L"This PC's own Windows Recovery image."; return true; }
+        }
+    }
+    // 5. a Windows ISO / install image / winre.wim / disc / USB
+    wstring tmp = work + L"\\winre-src.wim";
+    if (!arg.empty()) {
+        wstring a = arg; while (!a.empty() && (a.front() == L'"' || a.front() == L' ')) a.erase(0, 1); while (!a.empty() && (a.back() == L'"' || a.back() == L' ')) a.pop_back();
+        if (endsWithI(a, L".iso")) {
+            wprintf(L"  Opening the Windows disc image %ls...\n", a.c_str());
+            wstring o; run(L"powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$i=Mount-DiskImage -ImagePath '" + a + L"' -PassThru; ($i|Get-Volume).DriveLetter\"", &o, false);
+            wchar_t dl = 0; for (wchar_t c : o) if (iswalpha(c)) { dl = towupper(c); break; }
+            bool ok = dl && findInDiscRoot(wstring(1, dl) + L":\\", work, wimOut);
+            run(L"powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Dismount-DiskImage -ImagePath '" + a + L"' | Out-Null\"", nullptr, false);
+            if (ok) { g_pathUsed = L"Winre.wim taken from the Windows disc image you chose."; return true; }
+        } else if (endsWithI(a, L".wim") || endsWithI(a, L".esd")) {
+            if (wimLooksOk(a)) {
+                if (lowerPath(a).find(L"winre") != wstring::npos || lowerPath(a).find(L"boot.wim") != wstring::npos) { wimOut = a; g_pathUsed = L"Recovery image file you chose."; return true; }
+                if (winreFromInstall(a, work, wimOut)) { g_pathUsed = L"Winre.wim taken from the install image you chose."; return true; }
+            }
+        } else if (a.size() <= 3 && iswalpha(a[0])) {
+            if (findInDiscRoot(a, work, wimOut)) { g_pathUsed = L"Winre.wim taken from the Windows disc / USB you chose."; return true; }
+        } else if (findInDiscRoot(a, work, wimOut)) { g_pathUsed = L"Winre.wim taken from the folder you chose."; return true; }
+        wprintf(L"  ! No Winre.wim could be taken from %ls.\n", a.c_str());
+    }
+    // any inserted disc / USB with Windows setup files
+    for (wchar_t d = L'C'; d <= L'Z'; d++) {
+        wstring root = wstring(1, d) + L":\\"; UINT t = GetDriveTypeW(root.c_str());
+        if (t != DRIVE_CDROM && t != DRIVE_REMOVABLE) continue;
+        if (findInDiscRoot(root, work, wimOut)) { g_pathUsed = L"Winre.wim taken from the Windows disc / USB in drive " + wstring(1, d) + L":."; return true; }
+    }
+    (void)tmp;
     return false;
 }
 
 static bool buildFromWinRE(const wstring& work, const wstring& exeName, wstring& wimOut, wstring& sdiOut) {
     wprintf(L"\n[2/4] Building the SnapKit Restore system from this PC's Windows Recovery image...\n");
     wstring src; bool reOff = false;
-    if (!findWinRE(src, reOff)) {
-        wprintf(L"  ! winre.wim not found on this PC (some OEM installs remove it).\n"
-                L"    Put an ADK-built boot.wim + boot.sdi next to SnapKitSetup.exe and run it again.\n");
+    if (!findWinREAnywhere(work, src, reOff)) {
+        wprintf(L"  ! No Windows Recovery image (winre.wim) was found on this PC, and no Windows disc / USB / ISO was given.\n"
+                L"    What you can do (any one):\n"
+                L"      - run again with a Windows ISO:  SnapKitSetup.exe /winre D:\\Windows.iso   (a Windows USB or DVD in the drive works too)\n"
+                L"      - put an ADK-built boot.wim + boot.sdi next to SnapKitSetup.exe\n"
+                L"      - make a SnapKit Rescue USB from another PC and boot this PC from it.\n"
+                L"    Restoring from inside Windows keeps working without this. Boot-time restore needs one of the above.\n"
+                L"    [AR] \u0644\u0645 \u064a\u062a\u0645 \u0627\u0644\u0639\u062b\u0648\u0631 \u0639\u0644\u0649 \u0635\u0648\u0631\u0629 \u0627\u0644\u0627\u0633\u062a\u0639\u0627\u062f\u0629 \u0641\u064a \u0647\u0630\u0627 \u0627\u0644\u062c\u0647\u0627\u0632. \u0627\u0633\u062a\u062e\u062f\u0645 \u0645\u0644\u0641 ISO \u0644\u0648\u064a\u0646\u062f\u0648\u0632 \u0623\u0648 USB.\n"
+                L"    Developed by Anis Ansari - anis.ansari1991@gmail.com\n");
         return false;
     }
+    wprintf(L"  Restore image source: %ls\n", g_pathUsed.c_str());
     wimOut = work + L"\\boot.wim";
     BOOL ok = CopyFileW(src.c_str(), wimOut.c_str(), FALSE);
     if (reOff) {   // give Windows its recovery back immediately
@@ -993,6 +1103,7 @@ int wmain(int argc, wchar_t** argv) {
         if (a == L"/silent" || a == L"/s" || a == L"/q" || a == L"/quiet") g_silent = true;
         else if (a == L"/dryrun") g_dry = true;
         else if (a == L"/config" && i + 1 < argc) cfgPath = argv[++i];
+        else if (a == L"/winre" && i + 1 < argc) g_winreArg = argv[++i];
         else if (a == L"/log" && i + 1 < argc) logPath = argv[++i];
         else if (a == L"/makeconfig" && i + 1 < argc) makeCfg = argv[++i];
         else if (a == L"/buildimage" && i + 1 < argc) buildImg = argv[++i];
@@ -1024,6 +1135,7 @@ int wmain(int argc, wchar_t** argv) {
                 L"      existing SnapKit (used by automatic updates; snapshots, settings, licence untouched)\n"
                 L"  SnapKitSetup.exe /refreshimage [/dir folder] [/log file]   only bring the SnapKit Restore system\n"
                 L"      (boot entry) up to this version; the old one is kept if anything fails (/update does this too)\n"
+                L"  SnapKitSetup.exe /winre <iso|wim|esd|drive>  use this Windows disc / USB / image when the PC has no Windows Recovery\n"
                 L"  SnapKitSetup.exe /buildimage <folder>    only build the restore system (boot.wim + boot.sdi) from this PC's\n"
                 L"      Windows Recovery image into <folder> (nothing is installed)\n"
                 L"  /dryrun  check the config and show what would be done, change nothing\n"
