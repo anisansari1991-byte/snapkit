@@ -6470,12 +6470,18 @@ struct SkVerdict { int pick = -1; std::wstring why; };
 // The decision itself (no system calls, unit-tested with "shield decide" in TEST builds).
 // haveFiles = file-touch data was collected (Kernel-File events seen); totalMatched = changed files any process opened.
 static SkVerdict skDecide(const std::vector<SkSuspect>& c, bool haveFiles, size_t totalMatched, int thr) {
-    SkVerdict v; int best = -1;
+    SkVerdict v; int best = -1, msTop = -1;
     size_t strong = std::max<size_t>(20, (size_t)thr / 4);
     for (size_t i = 0; i < c.size(); ++i) {
         if (skCriticalProcess(lower(c[i].name))) continue;
         if (haveFiles) { if (c[i].files && (best < 0 || c[i].files > c[best].files)) best = (int)i; }
-        else if (c[i].writeOps && (best < 0 || c[i].writeOps > c[best].writeOps)) best = (int)i;
+        else if (c[i].writeOps) {                                       // Windows 7 estimate: Microsoft-signed programs are left out
+            if (c[i].ms) { if (msTop < 0 || c[i].writeOps > c[msTop].writeOps) msTop = (int)i; }
+            else if (best < 0 || c[i].writeOps > c[best].writeOps) best = (int)i;
+        }
+    }
+    if (best < 0 && msTop >= 0) {
+        wchar_t b[300]; swprintf(b, 300, L"%ls is signed by Microsoft; without file-touch data (Windows 7) it is never paused", c[msTop].name.c_str()); v.why = b; return v;
     }
     if (best < 0) { v.why = L"no program could be tied to the changed files"; return v; }
     const SkSuspect& s = c[best];
@@ -6488,7 +6494,6 @@ static SkVerdict skDecide(const std::vector<SkSuspect>& c, bool haveFiles, size_
         }
         swprintf(b, 400, L"%zu files touched", s.files); v.why = b; v.pick = best; return v;
     }
-    if (s.ms) { swprintf(b, 400, L"%ls is signed by Microsoft; without file-touch data (Windows 7) it is never paused", s.name.c_str()); v.why = b; return v; }
     if (s.writeOps < (uint64_t)thr) { swprintf(b, 400, L"%ls made only %llu write operations", s.name.c_str(), (unsigned long long)s.writeOps); v.why = b; return v; }
     swprintf(b, 400, L"%llu write operations, no file-touch data on this Windows", (unsigned long long)s.writeOps); v.why = b; v.pick = best; return v;
 }
