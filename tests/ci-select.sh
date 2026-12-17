@@ -31,7 +31,8 @@
 #                                                  strong evidence) -> tsec12_shield only (t05c_shield needs the core sections)
 #                                                  sec fix 13 (M1 LAN agent off by default, private networks, limits,
 #                                                  quiet discovery) -> tsec13_lan only (t06_console expectations updated,
-#                                                  not run: about 6 more Windows minutes)
+#                                                  not run: about 6 more Windows minutes; the head commit must not touch
+#                                                  tests/t06_console.ps1, or the changed-test rule below selects it too)
 #   "vss fix" (VSS snapshot-set fixes)          -> tests/tvss_*.ps1 + t06_clone (+ build + smoke)
 #   changed tests/t05b_X.ps1 / t05c_X / t06_X / tsecN_X -> that test
 #   nothing matched                             -> build + Windows smoke check only
