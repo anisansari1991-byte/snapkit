@@ -6112,11 +6112,48 @@ static std::vector<std::wstring> watchDrives() {
     for (wchar_t c : d + L" ") { if (c == L' ' || c == L',') { if (!cur.empty()) v.push_back(cur); cur.clear(); } else cur += c; }
     return v;
 }
+// ---- sec fix 25 (audit L6): which installers may be paused, and never left paused
+static bool skMicrosoftSigned(const std::wstring& path, std::wstring* signer);   // SEC_shieldwho.cpp
+static std::wstring watchImage(DWORD pid) {
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid); if (!h) return L"";
+    wchar_t p[MAX_PATH * 2] = {0}; DWORD n = MAX_PATH * 2; std::wstring r = QueryFullProcessImageNameW(h, 0, p, &n) ? std::wstring(p) : L"";
+    CloseHandle(h); return r;
+}
+static uint64_t watchProcStart(DWORD pid) {
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid); if (!h) return 0;
+    FILETIME c{}, e{}, k{}, u{}; uint64_t r = GetProcessTimes(h, &c, &e, &k, &u) ? ((uint64_t)c.dwHighDateTime << 32 | c.dwLowDateTime) : 0;
+    CloseHandle(h); return r;
+}
+// a part of Windows itself (in the Windows system folders, or signed "Microsoft Windows"): snapshot yes, pause never
+static bool watchWindowsPart(const std::wstring& path, std::wstring& why) {
+    if (path.empty()) return false;
+    wchar_t win[MAX_PATH] = {0}; GetWindowsDirectoryW(win, MAX_PATH); std::wstring l = lower(path), w = lower(win);
+    for (const wchar_t* sub : { L"\\system32\\", L"\\syswow64\\", L"\\winsxs\\", L"\\servicing\\", L"\\softwaredistribution\\" })
+        if (l.rfind(w + sub, 0) == 0) { why = L"a Windows program in " + std::wstring(win) + sub; return true; }
+    std::wstring signer;
+    if (skMicrosoftSigned(path, &signer) && signer.rfind(L"Microsoft Windows", 0) == 0) { why = L"a Windows program (signed by " + signer + L")"; return true; }
+    return false;
+}
+static std::wstring watchPausedPath() { return pdDir() + L"\\watch-paused.txt"; }
+static void watchResumeLeftover() {      // a pause left by a watcher that was stopped or crashed in the middle
+    std::vector<std::wstring> ls = readLines(watchPausedPath()); if (ls.empty()) return;
+    DWORD pid = 0; unsigned long long st = 0;
+    if (swscanf(ls[0].c_str(), L"%lu %llu", &pid, &st) == 2 && pid && st && watchProcStart(pid) == st && watchSuspend(pid, false))
+        watchLog(L"installer pid " + std::to_wstring(pid) + L" resumed (it was left paused by a watcher that stopped)");
+    DeleteFileW(watchPausedPath().c_str());
+}
 // take the pre-install snapshot(s); returns how long the installer was paused (ms)
 static DWORD watchTrigger(DWORD pid, const std::wstring& name, int kind) {
+    std::wstring winWhy;
+    if (kind == 1 && watchWindowsPart(watchImage(pid), winWhy)) kind = 3;
+    if (kind == 1) { uint64_t st = watchProcStart(pid);   // written BEFORE the pause, removed after the resume
+        HANDLE f = CreateFileW(watchPausedPath().c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f != INVALID_HANDLE_VALUE) { std::string t = std::to_string(pid) + " " + std::to_string(st) + "\r\n"; DWORD w; WriteFile(f, t.data(), (DWORD)t.size(), &w, nullptr); CloseHandle(f); } }
     bool paused = kind == 1 && watchSuspend(pid, true);
+    if (kind == 1 && !paused) DeleteFileW(watchPausedPath().c_str());
     DWORD t0 = GetTickCount();
-    watchLog(L"installer detected: " + name + L" (pid " + std::to_wstring(pid) + L")" + (paused ? L" - paused until the shadow copy exists" : kind == 2 ? L" - Windows Update / servicing (not paused)" : L" - could not pause"));
+    if (kind == 3) watchLog(L"installer detected: " + name + L" (pid " + std::to_wstring(pid) + L") - " + winWhy + L", not paused");
+    if (kind != 3) watchLog(L"installer detected: " + name + L" (pid " + std::to_wstring(pid) + L")" + (paused ? L" - paused until the shadow copy exists" : kind == 2 ? L" - Windows Update / servicing (not paused)" : L" - could not pause"));
     wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
     std::wstring store = setting(L"watchstore", L"");
     for (auto& d : watchDrives()) {
@@ -6127,14 +6164,19 @@ static DWORD watchTrigger(DWORD pid, const std::wstring& name, int kind) {
         STARTUPINFOW si{}; si.cb = sizeof(si); PROCESS_INFORMATION pi{};
         if (CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, nullptr, nullptr, &si, &pi)) {
             HANDLE w[2] = { e, pi.hProcess };
-            DWORD r = WaitForMultipleObjects(2, w, FALSE, 180000);
+            DWORD used = GetTickCount() - t0, left = paused ? (used >= 180000 ? 0 : 180000 - used) : 180000;   // sec fix 25: 3 minutes in all
+            DWORD r = WaitForMultipleObjects(2, w, FALSE, left);
             watchLog(L"  " + d + (r == WAIT_OBJECT_0 ? L": shadow copy made, snapshot continues in the background" : r == WAIT_OBJECT_0 + 1 ? L": snapshot process ended early (see snapshot.log)" : L": no shadow copy after 3 minutes - installer released"));
             CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
         } else watchLog(L"  " + d + L": cannot start the snapshot (error " + std::to_wstring(GetLastError()) + L")");
         if (e) CloseHandle(e);
+        if (paused && GetTickCount() - t0 >= 180000) {   // sec fix 25: never longer than 3 minutes, whatever the number of drives
+            watchSuspend(pid, false); paused = false; DeleteFileW(watchPausedPath().c_str());
+            watchLog(L"  installer resumed after the 3-minute limit (the snapshot goes on)");
+        }
     }
     DWORD ms = GetTickCount() - t0;
-    if (paused) { watchSuspend(pid, false); watchLog(L"  installer resumed after " + std::to_wstring(ms) + L" ms"); }
+    if (paused) { watchSuspend(pid, false); DeleteFileW(watchPausedPath().c_str()); watchLog(L"  installer resumed after " + std::to_wstring(ms) + L" ms"); }
     return ms;
 }
 static SECURITY_ATTRIBUTES* adminSa() {     // SYSTEM + Administrators: the GUI / CLI (admin) can see and stop the boot-task watcher (SYSTEM)
@@ -6149,6 +6191,7 @@ static int watchRun(int forSeconds) {
     if (stop) ResetEvent(stop);
     SetPriorityClass(GetCurrentProcess(), IDLE_PRIORITY_CLASS);
     SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+    watchResumeLeftover();   // sec fix 25
     watchLog(std::wstring(L"install watcher started (gap ") + setting(L"watchgap", L"60") + L" min) - " + SK_CREDIT);
     std::set<DWORD> seen; bool first = true; DWORD start = GetTickCount();
     while (true) {
@@ -6198,6 +6241,7 @@ static int cmdWatch(const std::vector<std::wstring>& a) {
         HANDLE stop = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"Global\\SnapKitWatchStop"); if (stop) { SetEvent(stop); CloseHandle(stop); }
         std::string out; runProcess(schtasks + L" /delete /f /tn \"" + std::wstring(WATCH_TASK) + L"\"", &out);
         for (int i = 0; i < 30 && watcherRunning(); ++i) Sleep(200);
+        watchResumeLeftover();   // sec fix 25: nothing stays paused after "watch off"
         pr(L"Install watcher OFF.\n");
         return 0;
     }
