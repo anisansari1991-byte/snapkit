@@ -315,7 +315,7 @@ $r = Run $sk @('reset-apply', $bad, '--new', 'NewPass-2') "`r`n"; Result 'tamper
 $r = Run $sk @('reset-apply', "$resp", '--new', 'NewPass-2'); Result 'reset-apply with the signed code' ($r.code -eq 0)
 $r = Run $sk @('password','check','--password','NewPass-2'); $r2 = Run $sk @('password','check','--password','Secret-1!') "`r`n"
 Result 'after reset: new password works, old one refused' ($r.code -eq 0 -and $r2.code -eq 20)
-$r = Run $sk @('reset-apply', "$resp", '--new', 'Other-3') "`r`n"; Result 'reset code is single-use' ($r.code -eq 22)
+$r = Run $sk @('reset-apply', "$resp", '--new', 'Other-333') "`r`n"; Result 'reset code is single-use' ($r.code -eq 22)
 $r = Run $sk @('verify',"$nE",'--no-recovery','--password','NewPass-2'); Result 'after reset: encrypted snapshot opens with the new password' ($r.code -eq 0)
 $r = Run $sk @('reset-request'); $req2 = CodeOf $r.out 'Request code'
 $s = Run $skr @('sign', "$req2", '--key', $key); $resp2 = CodeOf $s.out 'Reset code'

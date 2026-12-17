@@ -11,13 +11,13 @@ Result 'telegram: local mock Bot API server running (no real token)' ($mock -and
 Run $sk @('telegram','api','http://127.0.0.1:8765') | Out-Null
 $r = Run $sk @('telegram','status'); Result 'telegram status: not set up (exit 1)' ($r.code -eq 1)
 $env:SK_TG_TOKEN = 'not-a-token'; $r = Run $sk @('telegram','set','--chat','4242'); Result 'telegram set refuses a malformed token' ($r.code -eq 1)
-$env:SK_TG_TOKEN = $tok; $env:SK_TG_PIN = '2468'
+$env:SK_TG_TOKEN = $tok; $env:SK_TG_PIN = '246813'
 $r = Run $sk @('telegram','set','--chat','4242'); Remove-Item Env:SK_TG_TOKEN, Env:SK_TG_PIN
 Result 'telegram set: token + chat id + PIN saved' ($r.code -eq 0 -and $r.out -match 'PIN set')
 $raw = [IO.File]::ReadAllBytes("$pd\telegram.dat"); $txt = [Text.Encoding]::ASCII.GetString($raw)
-Result 'telegram.dat is DPAPI-encrypted (no token, chat id or PIN in clear)' ($raw.Length -gt 100 -and $txt -notmatch 'AAtestTOKEN' -and $txt -notmatch '4242' -and $txt -notmatch '2468')
+Result 'telegram.dat is DPAPI-encrypted (no token, chat id or PIN in clear)' ($raw.Length -gt 100 -and $txt -notmatch 'AAtestTOKEN' -and $txt -notmatch '4242' -and $txt -notmatch '246813')
 $r = Run $sk @('telegram','status'); Result 'telegram status: set up, token masked' ($r.code -eq 0 -and $r.out -match '123456789:\*\*\*' -and $r.out -notmatch 'AAtestTOKEN' -and $r.out -match 'Chat: 4242')
-$a = Run $sk @('audit','0','--tsv'); Result 'audit never holds the token or the PIN' ($a.out -notmatch 'AAtestTOKEN' -and $a.out -notmatch '2468')
+$a = Run $sk @('audit','0','--tsv'); Result 'audit never holds the token or the PIN' ($a.out -notmatch 'AAtestTOKEN' -and $a.out -notmatch '246813')
 $r = Run $sk @('telegram','test'); $s = Sent
 Result 'telegram test: message reaches the (mock) Bot API for chat 4242' ($r.code -eq 0 -and $s.Count -ge 1 -and $s[-1].chat_id -eq '4242' -and $s[-1].text -match 'SnapKit test message')
 # alerts: every alert that goes to alerts.log (low space, disk health, verify, shield) also goes to Telegram; snapshot failure
@@ -32,10 +32,10 @@ $s = Sent; Result 'alert: failed snapshot sent to Telegram' ($s.Count -gt $c0 -a
 New-Item -ItemType Directory -Force 'S:\tgtest' | Out-Null
 Run $sk @('telegram','store','S:\tgtest') | Out-Null; Run $sk @('telegram','drives','T:') | Out-Null
 $ups = @(
-  @{ update_id = 101; message = @{ chat = @{ id = 4242 }; text = '/status 2468' } },
+  @{ update_id = 101; message = @{ chat = @{ id = 4242 }; text = '/status 246813' } },
   @{ update_id = 102; message = @{ chat = @{ id = 4242 }; text = '/status 1111' } },
-  @{ update_id = 103; message = @{ chat = @{ id = 9999 }; text = '/status 2468' } },
-  @{ update_id = 104; message = @{ chat = @{ id = 4242 }; text = '/snapshot 2468' } })
+  @{ update_id = 103; message = @{ chat = @{ id = 9999 }; text = '/status 246813' } },
+  @{ update_id = 104; message = @{ chat = @{ id = 4242 }; text = '/snapshot 246813' } })
 $ups | ConvertTo-Json -Depth 5 | Set-Content "$md\updates.json" -Encoding utf8
 $c0 = (Sent).Count
 $r = Run $sk @('telegram','listen','90') $null 300
@@ -49,7 +49,7 @@ $r = Run $sk @('telegram','listen','8') $null 60; $s2 = @(Sent | Select-Object -
 Result 'updates are not handled twice (offset kept)' ($s2.Count -eq 0)
 # 5 wrong PINs lock the commands
 $ups = 201..206 | ForEach-Object { @{ update_id = $_; message = @{ chat = @{ id = 4242 }; text = '/status 0000' } } }
-$ups += @{ update_id = 207; message = @{ chat = @{ id = 4242 }; text = '/status 2468' } }
+$ups += @{ update_id = 207; message = @{ chat = @{ id = 4242 }; text = '/status 246813' } }
 $ups | ConvertTo-Json -Depth 5 | Set-Content "$md\updates.json" -Encoding utf8
 $c1 = (Sent).Count; Run $sk @('telegram','listen','20') $null 120 | Out-Null; $s3 = @(Sent | Select-Object -Skip $c1)
 Result '5 wrong PINs lock the commands for 15 minutes (even the right PIN then)' (($s3 | Where-Object { $_.text -match 'locked for 15 minutes' }).Count -ge 1 -and ($s3 | Where-Object { $_.text -match 'snapshot\(s\)' }).Count -eq 0)
