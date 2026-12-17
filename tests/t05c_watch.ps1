@@ -8,9 +8,9 @@ $r = Run $sk @('watch','status'); Result 'watch status: OFF by default (exit 1),
 # watcher in the foreground for 100 s (as the boot task would run it)
 $wp = Start-Process $sk -ArgumentList @('watch','run','100') -PassThru -WindowStyle Hidden
 Start-Sleep 5
-$demo = "$env:TEMP\setup_demo.exe"; Copy-Item "$env:WINDIR\System32\cmd.exe" $demo -Force
+$demo = "$env:TEMP\setup_demo.exe"; Copy-Item $sk $demo -Force   # sec fix 25: a cmd.exe copy is a Windows program now (never paused)
 $t0 = Get-Date
-$dp = Start-Process $demo -ArgumentList @('/c','ping -n 30 127.0.0.1 >nul') -PassThru -WindowStyle Hidden
+$dp = Start-Process $demo -ArgumentList @('telegram','listen','25') -PassThru -WindowStyle Hidden   # runs ~30 s, exits 0
 $found = $null
 for ($i = 0; $i -lt 60 -and -not $found; $i++) { Start-Sleep 3; $l = Run $sk @('list','--store',$wst,'--tsv'); if ($l.out -match 'before setup_demo\.exe') { $found = $l.out } }
 $secs = ((Get-Date) - $t0).TotalSeconds
