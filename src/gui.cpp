@@ -549,7 +549,7 @@ static const StrRow STRINGS[] = {
     {S_COL_FS, L"Format", L"التنسيق"},
     {S_STORE_ENC, L"Encryption...", L"التشفير..."},
     {S_STORE_ENC_ASK, L"Encrypt new snapshots saved in %ls?\n\nYes = encrypt (AES-256, the restore password is needed).\nNo = do not encrypt new snapshots.\n\nSnapshots already made stay as they are.", L"هل تريد تشفير اللقطات الجديدة المحفوظة في %ls؟\n\nنعم = تشفير (AES-256، وتلزم كلمة مرور الاستعادة).\nلا = عدم تشفير اللقطات الجديدة.\n\nاللقطات الموجودة تبقى كما هي."},
-    {S_STORE_ENC_PW, L"Set a restore password first (button \"Restore password\"). Encrypted snapshots need it.", L"عيّن كلمة مرور الاستعادة أولاً (زر \"كلمة مرور الاستعادة\"). اللقطات المشفرة تحتاج إليها."},
+    {S_STORE_ENC_PW, L"Set a restore password first (button \"Password...\" in the main window). Encrypted snapshots need it.", L"عيّن كلمة مرور الاستعادة أولاً (زر \"كلمة المرور...\" في النافذة الرئيسية). اللقطات المشفرة تحتاج إليها."},
     {S_NAS_REMOVE, L"Remove network store", L"إزالة مخزن الشبكة"},
     {S_NAS_REMOVE_ASK, L"Stop using the network store %ls?\n\nThe snapshots on it are NOT deleted. SnapKit only stops saving there.", L"هل تريد إيقاف استخدام مخزن الشبكة %ls؟\n\nلن تُحذف اللقطات الموجودة عليه. يتوقف SnapKit فقط عن الحفظ هناك."},
     {S_NAS_NOT, L"First select a network store (\\\\server\\share) in the list.", L"اختر أولاً مخزن شبكة (\\\\server\\share) من القائمة."},
