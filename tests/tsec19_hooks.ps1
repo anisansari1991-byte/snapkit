@@ -14,7 +14,7 @@ else {
                 'snapkit32.exe' = @('SK_LAN_DIR','SK_LAN_VIA','SK_WINGET','SK_CLOUD_TIMEOUT','SK_TEST_NOW','SK_TEST_PE_KEY');
                 'SnapKit.exe' = @('SK_ENGINE','SK_GUI_TRACE','SK_SELFTEST_CLOUD'); 'SnapKit-x86.exe' = @('SK_ENGINE','SK_GUI_TRACE');
                 'SnapKitSetup.exe' = @('SK_WINRE_SRC','SK_WINRE_NOLOCAL','SK_SETUP_TEST_IMGFAIL') }
-    $found = @(); foreach ($k in $hooks.Keys) { foreach ($n in $hooks[$k]) { if (Has16 (Join-Path $rel19 $k) $n) { $found += "$k:$n" } } }
+    $found = @(); foreach ($k in $hooks.Keys) { foreach ($n in $hooks[$k]) { if (Has16 (Join-Path $rel19 $k) $n) { $found += "${k}:$n" } } }
     Result 'sec19 A1: release programs do not contain the test hook names (engine 64 + 32, GUI 64 + 32, setup)' ($found.Count -eq 0) ($found -join ' ')
     $tfound = @(); foreach ($n in 'SK_LAN_DIR','SK_WINGET','SK_TEST_NOW') { if (Has16 $sk $n) { $tfound += $n } }
     $gfound = (Has16 (Join-Path $bin 'SnapKit.exe') 'SK_ENGINE')
