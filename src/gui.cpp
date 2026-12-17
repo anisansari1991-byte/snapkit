@@ -1538,7 +1538,7 @@ static void actHealth() {
     bool verifyAll = false;
     st.onCommand = [&](HWND h, int id) {
         if (id == 300) { loadHealth(ui); return false; }
-        if (id == 302) { std::wstring o; int rc = runEngine(L"verify-log 50", o); textDialog(h, T(S_VERIFY_LOG), rc ? F(S_FAILED, rc) + L"\n" + o : o); return false; }
+        if (id == 302) { std::wstring o; int rc = runEngine(L"verify-log 50", o); textDialog(h, T(S_VERIFY_LOG), rc > 1 || rc < 0 ? F(S_FAILED, rc) + L"\n" + o : o); return false; }   // 1 = nothing checked yet (the text says so)
         if (id == 301) { verifyAll = true; return true; }
         return true;
     };
