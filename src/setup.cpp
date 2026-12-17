@@ -130,7 +130,7 @@ static const char* kDeployTemplate =
     ";\r\n"
     "; Use (as administrator, for example from a GPO startup script, PsExec or PDQ Deploy Free):\r\n"
     ";   SnapKitSetup.exe /silent /config snapkit-deploy.ini /log C:\\Windows\\Temp\\SnapKitSetup.log\r\n"
-    "; A file named snapkit-deploy.ini next to SnapKitSetup.exe is used automatically with /silent.\r\n"
+    "; A file named snapkit-deploy.ini next to SnapKitSetup.exe is used automatically with /silent (only when an administrator owns it).\r\n"
     "; Put boot.wim + boot.sdi next to SnapKitSetup.exe to skip building the restore system on every PC.\r\n"
     "; Add /dryrun to check this file on a PC without changing anything.\r\n"
     "; Exit codes: 0 ok, 1 not administrator, 2-4 an install step failed, 5 first snapshot failed, 10 config error.\r\n"
@@ -1138,7 +1138,7 @@ int wmain(int argc, wchar_t** argv) {
                 L"  SnapKitSetup.exe                         interactive setup (asks questions)\n"
                 L"  SnapKitSetup.exe /silent [/config file.ini] [/log file.txt] [/dryrun]\n"
                 L"      silent install / mass deploy: no questions, answers from the config file\n"
-                L"      (snapkit-deploy.ini next to the exe is used automatically), defaults otherwise\n"
+                L"      (snapkit-deploy.ini next to the exe is used automatically when an administrator owns it), defaults otherwise\n"
                 L"  SnapKitSetup.exe /makeconfig file.ini    write a commented example config\n"
                 L"  SnapKitSetup.exe /update [/dir folder] [/log file]   replace only the program files of an\n"
                 L"      existing SnapKit (used by automatic updates; snapshots, settings, licence untouched)\n"
@@ -1161,7 +1161,20 @@ int wmain(int argc, wchar_t** argv) {
     if (g_silent || g_dry) {
         wchar_t me[MAX_PATH]; GetModuleFileNameW(nullptr, me, MAX_PATH);
         wstring autoCfg = dirOf(me) + L"\\snapkit-deploy.ini";
-        if (cfgPath.empty() && exists(autoCfg)) cfgPath = autoCfg;
+        if (cfgPath.empty() && exists(autoCfg)) {
+            // sec fix 23 (audit L7): the automatic snapkit-deploy.ini (no /config) is used only when an administrator owns it
+            // and it is not a link; it stays open (nobody may change or swap it) until it was read. Otherwise it is ignored.
+            static HANDLE cfgHold = INVALID_HANDLE_VALUE; std::vector<BYTE> sd; BY_HANDLE_FILE_INFORMATION fi{};
+            cfgHold = CreateFileW(autoCfg.c_str(), GENERIC_READ | READ_CONTROL, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            bool trusted = cfgHold != INVALID_HANDLE_VALUE && GetFileInformationByHandle(cfgHold, &fi) && !(fi.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))
+                           && handleSd(cfgHold, sd) && trustedOwner(sdOwner(sd));
+            if (trusted) cfgPath = autoCfg;
+            else {
+                wprintf(L"  ! snapkit-deploy.ini next to SnapKitSetup.exe NOT used: %ls. Give it with /config <file> to use it anyway.\n",
+                        cfgHold == INVALID_HANDLE_VALUE ? L"it cannot be opened" : (sd.empty() ? L"it is a link" : (L"it belongs to " + sidName(sdOwner(sd)) + L", not to an administrator").c_str()));
+                if (cfgHold != INVALID_HANDLE_VALUE) { CloseHandle(cfgHold); cfgHold = INVALID_HANDLE_VALUE; }
+            }
+        }
         wprintf(L"Mode: %ls%ls\n", g_silent ? L"silent install" : L"interactive", g_dry ? L" (dry run - nothing will be changed)" : L"");
         if (!cfgPath.empty()) {
             wstring err;
@@ -1376,6 +1389,9 @@ int wmain(int argc, wchar_t** argv) {
         wstring why;
         if (copyTrusted(here + L"\\boot.wim", work + L"\\boot.wim", why) && copyTrusted(here + L"\\boot.sdi", work + L"\\boot.sdi", why)) {
             wprintf(L"\n[2/4] Using boot.wim + boot.sdi found next to SnapKitSetup.exe (owned by an administrator).\n");
+            {   uint8_t hw[32], hs[32];   // sec fix 23 (L7): show which files were taken, so the admin can compare them
+                if (fileSha(work + L"\\boot.wim", hw) && fileSha(work + L"\\boot.sdi", hs))
+                    wprintf(L"      boot.wim SHA-256 %hs\n      boot.sdi SHA-256 %hs\n", hexA(hw, 32).c_str(), hexA(hs, 32).c_str()); }
             wim = work + L"\\boot.wim"; sdi = work + L"\\boot.sdi"; given = true;
         } else {
             wprintf(L"\n  ! boot.wim / boot.sdi next to SnapKitSetup.exe NOT used: %ls.\n"
