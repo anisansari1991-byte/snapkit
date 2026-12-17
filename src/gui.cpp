@@ -95,6 +95,8 @@ enum Str {
     S_LC_AGENT_OFF, S_LC_AGENT_OFF_CONFIRM, S_LC_AGENT_OFF_DONE, S_LC_NEWPC,
     // sec fix 15 (M3): remote restore password lockout
     S_LC_PW_WRONG, S_LC_PW_LOCKED,
+    // sec fix 16 (M5): password + PIN strength
+    S_PW_HINT, S_PW_SHORT, S_PW_WEAK, S_TG_PIN_SHORT,
     S_COUNT
 };
 struct StrRow { Str id; const wchar_t* en; const wchar_t* ar; };
@@ -281,7 +283,7 @@ static const StrRow STRINGS[] = {
     {S_TELEGRAM, L"Telegram alerts...", L"تنبيهات تيليجرام..."},
     {S_TG_TOKEN, L"Bot token (from @BotFather):", L"رمز البوت (من @BotFather):"},
     {S_TG_CHAT, L"Your chat id:", L"معرّف المحادثة الخاص بك:"},
-    {S_TG_PIN, L"PIN for /status and /snapshot commands (4+ characters):", L"رمز PIN لأوامر /status و /snapshot (4 أحرف أو أكثر):"},
+    {S_TG_PIN, L"PIN for /status and /snapshot commands (6+ digits):", L"رمز PIN لأوامر /status و /snapshot (6 أرقام أو أكثر):"},
     {S_TG_TEST, L"Send test", L"إرسال اختبار"},
     {S_TG_INFO, L"Alerts: snapshot failed, low space, disk health, ransomware. The token is stored encrypted (Windows DPAPI).", L"التنبيهات: فشل اللقطة، المساحة المنخفضة، صحة القرص، برامج الفدية. يُحفظ الرمز مشفراً (Windows DPAPI)."},
     {S_TG_CMDS, L"Allow Telegram commands (/status, /snapshot with PIN)", L"السماح بأوامر تيليجرام (/status و /snapshot مع PIN)"},
@@ -511,6 +513,12 @@ static const StrRow STRINGS[] = {
      L"كلمة مرور الاستعادة غير صحيحة لـ %ls. بعد 5 كلمات مرور خاطئة متتالية تُمنع الاستعادة عن بُعد لذلك الجهاز لمدة 15 دقيقة."},
     {S_LC_PW_LOCKED, L"Too many wrong restore passwords for %ls. Remote restores of that PC are blocked for 15 minutes, and that PC shows an alert. Try again later or restore at that PC.",
      L"كلمات مرور استعادة خاطئة كثيرة لـ %ls. الاستعادة عن بُعد لذلك الجهاز ممنوعة لمدة 15 دقيقة، ويظهر تنبيه على ذلك الجهاز. حاول لاحقاً أو قم بالاستعادة من ذلك الجهاز."},
+    {S_PW_HINT, L"At least 8 characters. Longer is stronger: a short sentence you can remember is best (for example: my shop opens at 9).",
+     L"8 أحرف على الأقل. كلما طالت كانت أقوى: أفضلها جملة قصيرة تتذكرها (مثال: محلي يفتح الساعة 9)."},
+    {S_PW_SHORT, L"The restore password needs at least 8 characters. A short sentence you can remember is best.", L"تحتاج كلمة مرور الاستعادة إلى 8 أحرف على الأقل. أفضلها جملة قصيرة تتذكرها."},
+    {S_PW_WEAK, L"This password is easy to guess (only one kind of character, a simple run like 12345678, or a common word). A longer one is much safer.\n\nUse it anyway?",
+     L"كلمة المرور هذه سهلة التخمين (نوع واحد فقط من الأحرف، أو تسلسل بسيط مثل 12345678، أو كلمة شائعة). الأطول أكثر أماناً بكثير.\n\nهل تريد استخدامها على أي حال؟"},
+    {S_TG_PIN_SHORT, L"The PIN needs at least 6 digits (numbers only).", L"يحتاج رمز PIN إلى 6 أرقام على الأقل (أرقام فقط)."},
 };
 static int g_lang = 0;                       // 0 English, 1 Arabic
 static const wchar_t* T(Str id) {
@@ -1169,6 +1177,25 @@ static void actLock() {
     appendLog(o); if (rc) msg(g_main, F(S_FAILED, rc), MB_ICONERROR);
     refresh();
 }
+// sec fix 16 (M5): 0 = too short (under 8), 1 = easy to guess, 2 = fine (same rules as the engine's hint)
+static int pwStrength(const std::wstring& pw) {
+    if (pw.size() < 8) return 0;
+    std::wstring l = pw; for (auto& c : l) c = (wchar_t)towlower(c);
+    static const wchar_t* common[] = { L"password", L"12345678", L"123456789", L"1234567890", L"qwertyui", L"qwerty123", L"iloveyou", L"admin123", L"11111111", L"00000000", L"abc12345", L"passw0rd" };
+    for (auto* c : common) if (l.find(c) != std::wstring::npos && l.size() <= wcslen(c) + 3) return 1;
+    bool same = true, run = true;
+    for (size_t i = 1; i < l.size(); ++i) { if (l[i] != l[0]) same = false; if (l[i] != l[i - 1] + 1 && l[i] != l[i - 1] - 1) run = false; }
+    if (same || run) return 1;
+    bool lo = false, up = false, di = false, ot = false;
+    for (wchar_t c : pw) { if (iswlower(c)) lo = true; else if (iswupper(c)) up = true; else if (iswdigit(c)) di = true; else ot = true; }
+    return (pw.size() < 12 && lo + up + di + ot <= 1) ? 1 : 2;
+}
+static bool pwAcceptable(HWND h, const std::wstring& pw) {      // ask before a weak password, refuse a short one
+    int s = pwStrength(pw);
+    if (s == 0) { msg(h, T(S_PW_SHORT), MB_ICONWARNING); return false; }
+    return s == 2 || msg(h, T(S_PW_WEAK), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+}
+static bool pinAcceptable(const std::wstring& pin) { if (pin.size() < 6) return false; for (wchar_t c : pin) if (c < L'0' || c > L'9') return false; return true; }
 static void actPassword() {
     bool set = passwordIsSet();
     std::vector<std::wstring> v;
@@ -1179,9 +1206,10 @@ static void actPassword() {
     if (b == 300) {
         std::vector<FieldSpec> f; if (set) f.push_back({T(S_CUR_PW), true, L""});
         f.push_back({T(S_NEW_PW), true, L""}); f.push_back({T(S_CONFIRM_PW), true, L""});
-        if (formDialog(g_main, T(S_PW_SET_BTN), L"", f, v) != IDOK) return;
+        if (formDialog(g_main, T(S_PW_SET_BTN), T(S_PW_HINT), f, v) != IDOK) return;
         size_t k = set ? 1 : 0;
         if (v.size() < k + 2 || v[k] != v[k + 1]) { msg(g_main, T(S_PW_MISMATCH), MB_ICONWARNING); return; }
+        if (!pwAcceptable(g_main, v[k])) return;
         EnvList env{{L"SK_NEW_PASSWORD", hexPw(v[k])}}; if (set) env.push_back({L"SK_PASSWORD", hexPw(v[0])});
         rc = runEngine(L"password set", o, env);
     } else if (b == 301) {
@@ -1196,6 +1224,7 @@ static void actPassword() {
         if (rc || code.empty()) { msg(g_main, F(S_FAILED, rc), MB_ICONERROR); return; }
         if (formDialog(g_main, T(S_PW_RESET_BTN), T(S_RESET_INFO), {{T(S_RESET_CODE), false, L""}, {T(S_NEW_PW), true, L""}, {T(S_CONFIRM_PW), true, L""}}, v, {}, code) != IDOK) return;
         if (v.size() < 3 || v[1] != v[2]) { msg(g_main, T(S_PW_MISMATCH), MB_ICONWARNING); return; }
+        if (!v[1].empty() && !pwAcceptable(g_main, v[1])) return;
         EnvList env; if (!v[1].empty()) env.push_back({L"SK_NEW_PASSWORD", hexPw(v[1])});
         rc = runEngine(L"reset-apply " + quoteArg(v[0]), o, env);
     } else return;
@@ -1464,6 +1493,7 @@ static void actTelegram(HWND owner) {
     std::vector<std::wstring> v;
     int r = formDialog(owner, T(S_TELEGRAM), T(S_TG_INFO), {{T(S_TG_TOKEN), true, L""}, {T(S_TG_CHAT), false, L""}, {T(S_TG_PIN), true, L""}}, v, {{350, T(S_TG_TEST)}});
     if (v.size() < 3) return;
+    if ((r == IDOK || r == 350) && !v[2].empty() && !pinAcceptable(v[2])) { msg(owner, T(S_TG_PIN_SHORT), MB_ICONWARNING); return; }   // sec fix 16
     std::wstring o; int rc = 0;
     if (r == IDOK || (r == 350 && !v[0].empty())) {
         EnvList env{{L"SK_TG_TOKEN", hexPw(v[0])}}; if (!v[2].empty()) env.push_back({L"SK_TG_PIN", hexPw(v[2])});
@@ -2483,6 +2513,11 @@ static int selftest(const std::wstring& logPath) {
                   ad.size() == 2 && ad[0] == L"10.0.0.7:47611" && sr[1][2] == T(S_LC_YES) && std::wstring(T(S_LC_ADD_WHERE)).find(L"192.168.1.20") != std::wstring::npos &&
                   (lang == 0 || (*STRINGS[S_LC_AGENT_OFF].ar && *STRINGS[S_LC_AGENT_OFF_CONFIRM].ar && *STRINGS[S_LC_NEWPC].ar)));
         }
+        check((std::wstring(L"sec16: password strength (8+ characters, weak warning) and 6-digit PIN rules + texts - ") + L_).c_str(),
+              pwStrength(L"abc1234") == 0 && pwStrength(L"12345678") == 1 && pwStrength(L"aaaaaaaaaa") == 1 && pwStrength(L"password1") == 1 && pwStrength(L"shopkeeper") == 1 &&
+              pwStrength(L"Shop-opens-at-9") == 2 && pwStrength(L"my shop opens at nine") == 2 && pinAcceptable(L"246813") && !pinAcceptable(L"2468") && !pinAcceptable(L"24681a") &&
+              std::wstring(T(S_PW_HINT)).find(L"8") != std::wstring::npos && std::wstring(T(S_TG_PIN)).find(L"6") != std::wstring::npos &&
+              (lang == 0 || (*STRINGS[S_PW_HINT].ar && *STRINGS[S_PW_SHORT].ar && *STRINGS[S_PW_WEAK].ar && *STRINGS[S_TG_PIN_SHORT].ar)));
         check((std::wstring(L"sec15: remote restore wrong-password and 15-minute block messages - ") + L_).c_str(),
               F(S_LC_PW_WRONG, L"PC9").find(L"PC9") != std::wstring::npos && F(S_LC_PW_LOCKED, L"PC9").find(L"PC9") != std::wstring::npos &&
               F(S_LC_PW_LOCKED, L"PC9").find(L"15") != std::wstring::npos && (lang == 0 || (*STRINGS[S_LC_PW_WRONG].ar && *STRINGS[S_LC_PW_LOCKED].ar)));

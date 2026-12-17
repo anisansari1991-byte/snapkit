@@ -786,7 +786,7 @@ static std::vector<ImgEntry> listImages(const std::vector<std::wstring>& dirs) {
 //   %ProgramData%\SnapKit\reset.req     pending reset request (single use)
 // Encrypted snapshot: random data key (DK) -> wrapped by MK; MK -> wrapped by password key AND by RK (both in the header).
 static const char*    AUTH_MAGIC   = "SKAUTH01";
-static const uint32_t PBKDF2_ITERS = 150000;
+static const uint32_t PBKDF2_ITERS = 600000;   // sec fix 16 (M5): OWASP 2023 (was 150000); each file keeps its own count
 enum : uint32_t { AF_PASSWORD = 1 };
 #pragma pack(push, 1)
 struct SkAuth {
@@ -849,7 +849,7 @@ static void verifierOf(const uint8_t kek[32], uint8_t out[32]) {
     uint8_t b[40]; memcpy(b, "SKVERIFY", 8); memcpy(b + 8, kek, 32); skc::sha256(b, 40, out);
 }
 static bool checkPw(const SkAuth& a, const std::wstring& pw, uint8_t kek[32]) {
-    if (!(a.flags & AF_PASSWORD) || !a.iters) return false;
+    if (!(a.flags & AF_PASSWORD) || !a.iters || a.iters > 10000000u) return false;   // sec fix 16: a crafted count cannot hang the PC
     uint8_t v[32];
     if (!kekFor(pw, a.salt, a.iters, kek)) return false;
     verifierOf(kek, v);
@@ -4519,6 +4519,21 @@ static int cmdInfo(const std::wstring& storeOpt, const std::wstring& sel) {
     pr(L"SEAL=%ls\n", sealWord(sealCheckPc(H)));     // sec fix 5: header check with this PC's key (encrypted other-PC: "other" until opened)
     return 0;
 }
+
+// sec fix 16 (M5): a password of 8+ characters can still be easy to guess: all one kind of character and short, the same
+// character repeated, a run like 12345678 / abcdefgh, or a well-known word. Only a hint - the length rule is the gate.
+static bool skPwWeak(const std::wstring& pw) {
+    std::wstring l = lower(pw);
+    static const wchar_t* common[] = { L"password", L"12345678", L"123456789", L"1234567890", L"qwertyui", L"qwerty123", L"iloveyou", L"admin123", L"11111111", L"00000000", L"abc12345", L"passw0rd" };
+    for (auto* c : common) if (l.find(c) != std::wstring::npos && l.size() <= wcslen(c) + 3) return true;
+    bool same = true, run = true;
+    for (size_t i = 1; i < l.size(); ++i) { if (l[i] != l[0]) same = false; if (l[i] != l[i - 1] + 1 && l[i] != l[i - 1] - 1) run = false; }
+    if (same || run) return true;
+    int kinds = 0; bool lo = false, up = false, di = false, ot = false;
+    for (wchar_t c : pw) { if (iswlower(c)) lo = true; else if (iswupper(c)) up = true; else if (iswdigit(c)) di = true; else ot = true; }
+    kinds = lo + up + di + ot;
+    return pw.size() < 12 && kinds <= 1;
+}
 static int diskNumberOf(const std::wstring& volPathOrLetter) {
     std::wstring raw = rawVolumePath(volPathOrLetter);
     HANDLE h = CreateFileW(raw.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
@@ -4644,7 +4659,7 @@ static int cmdPassword(const std::wstring& sub) {
         if (set) { if (int rc = requirePassword(L"changing the password")) return rc; cur = g_opt.password; }
         std::wstring nw;
         if (!newPasswordInput(nw) || nw.empty()) { epr(L"ERROR: give the new password with --new <password> (or SK_NEW_PASSWORD).\n"); return 1; }
-        if (nw.size() < 4) { epr(L"ERROR: the password needs at least 4 characters.\n"); return 1; }
+        if (nw.size() < 8) { epr(L"ERROR: the restore password needs at least 8 characters (a short sentence you can remember is best).\n"); return 1; } if (skPwWeak(nw)) epr(L"HINT: this password is easy to guess. A longer one (a short sentence) is much safer.\n");
         if (!have) { memset(&a, 0, sizeof(a)); memcpy(a.magic, AUTH_MAGIC, 8); a.version = 1; skc::randomBytes(a.installId, 8); }
         uint8_t mk[32]; bool haveMk = false;
         if (!isZero(a.mkId, 8)) {
@@ -4727,7 +4742,7 @@ static int cmdResetApply(const std::wstring& code) {
             setNew = true;
         }
     }
-    if (setNew && nw.size() < 4) { epr(L"ERROR: the password needs at least 4 characters.\n"); return 1; }
+    if (setNew && nw.size() < 8) { epr(L"ERROR: the restore password needs at least 8 characters (a short sentence you can remember is best).\n"); return 1; }
     if (setNew) {
         uint8_t kek[32];
         skc::randomBytes(a.salt, 16); a.iters = PBKDF2_ITERS;
@@ -6864,11 +6879,21 @@ static bool tgSave(const TgCfg& c) {
     SecureZeroMemory(plain.data(), plain.size()); SecureZeroMemory(&s[0], s.size());
     return ok;
 }
-static std::string pinHashOf(const std::string& pin, const std::string& saltHex) {
+// sec fix 16 (M5): new PINs use 600,000 PBKDF2 rounds, stored as "i600000:<hash>"; PINs saved by older versions
+// (plain hash) are still checked with their 20,000 rounds.
+static const uint32_t TG_PIN_ITERS = 600000;
+static std::string pinHashOf(const std::string& pin, const std::string& saltHex, uint32_t iters = 20000) {
     uint8_t salt[16] = {0}; for (size_t i = 0; i < 16 && i * 2 + 1 < saltHex.size(); ++i) salt[i] = (uint8_t)strtoul(saltHex.substr(i * 2, 2).c_str(), nullptr, 16);
-    uint8_t k[32]; skc::pbkdf2(pin.data(), pin.size(), salt, 16, 20000, k, 32);
-    return hexOf(k, 32);
+    uint8_t k[32]; skc::pbkdf2(pin.data(), pin.size(), salt, 16, iters, k, 32);
+    return iters == 20000 ? hexOf(k, 32) : "i" + std::to_string(iters) + ":" + hexOf(k, 32);
 }
+static bool pinMatches(const std::string& pin, const std::string& saltHex, const std::string& stored) {
+    uint32_t iters = 20000;
+    if (!stored.empty() && stored[0] == 'i') { iters = (uint32_t)strtoul(stored.c_str() + 1, nullptr, 10); if (iters < 1000 || iters > 10000000u) return false; }
+    std::string h = pinHashOf(pin, saltHex, iters);
+    return h.size() == stored.size() && skc::ctEqual((const uint8_t*)h.data(), (const uint8_t*)stored.data(), h.size());
+}
+static bool pinOk(const std::wstring& pin) { if (pin.size() < 6) return false; for (wchar_t c : pin) if (c < L'0' || c > L'9') return false; return true; }
 static std::string jsonEsc(const std::string& s) {
     std::string r; for (unsigned char c : s) { if (c == '"' || c == '\\') { r += '\\'; r += (char)c; } else if (c == '\n') r += "\\n"; else if (c == '\r') {} else if (c < 0x20) r += ' '; else r += (char)c; }
     return r;
@@ -6946,7 +6971,7 @@ static int tgHandle(TgCfg& c, const std::string& chat, const std::string& text) 
     if (cmd != "/status" && cmd != "/snapshot") { tgSendWith(c, L"SnapKit commands: /status <PIN>, /snapshot <PIN>"); return 0; }
     uint64_t lockUntil = _wcstoui64(setting(L"tglock", L"0").c_str(), nullptr, 10);
     if (lockUntil && nowFt() < lockUntil) { tgSendWith(c, L"Too many wrong PINs - commands are locked for 15 minutes."); return 0; }
-    if (c.pinHash.empty() || pin.empty() || pinHashOf(pin, c.pinSalt) != c.pinHash) {
+    if (c.pinHash.empty() || pin.empty() || !pinMatches(pin, c.pinSalt, c.pinHash)) {
         int bad = _wtoi(setting(L"tgbad", L"0").c_str()) + 1;
         if (bad >= 5) { saveSetting(L"tglock", std::to_wstring(nowFt() + 15ull * 60 * 10000000ull)); saveSetting(L"tgbad", L"0"); }
         else saveSetting(L"tgbad", std::to_wstring(bad));
@@ -7016,8 +7041,8 @@ static int cmdTelegram(const std::vector<std::wstring>& a) {
         TgCfg c; c.token = t; c.chat = toUtf8(g_opt.chat);
         std::wstring pin; if (envPassword(L"SK_TG_PIN", pin) || !g_opt.pin.empty()) {
             if (pin.empty()) pin = g_opt.pin;
-            if (pin.size() < 4) { epr(L"ERROR: the PIN needs at least 4 characters.\n"); return 1; }
-            uint8_t salt[16]; skc::randomBytes(salt, 16); c.pinSalt = hexOf(salt, 16); c.pinHash = pinHashOf(toUtf8(pin), c.pinSalt);
+            if (!pinOk(pin)) { epr(L"ERROR: the PIN needs at least 6 digits (numbers only).\n"); return 1; }   // sec fix 16
+            uint8_t salt[16]; skc::randomBytes(salt, 16); c.pinSalt = hexOf(salt, 16); c.pinHash = pinHashOf(toUtf8(pin), c.pinSalt, TG_PIN_ITERS);
         }
         if (!tgSave(c)) { epr(L"ERROR: cannot save the Telegram settings.\n"); return 1; }
         pr(L"Telegram set up (token + chat id stored encrypted with Windows DPAPI)%ls.\n", c.pinHash.empty() ? L"; no PIN, so commands are off" : L", PIN set");
