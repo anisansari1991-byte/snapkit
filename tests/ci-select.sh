@@ -46,6 +46,7 @@
 #                                                  selected (or [full]): builds both APKs + skcore-cli.jar, Linux checks
 #                                                  tests/unit/apk_check.sh, then the Windows test cross-checks with the engine
 #                                                  (changes under android/ alone select it too)
+#   "gui pass N: " (GUI completeness pass)      -> tgui_pass only (build + smoke incl. both GUIs' --selftest + the guiN lines)
 #   "vss fix" (VSS snapshot-set fixes)          -> tests/tvss_*.ps1 + t06_clone (+ build + smoke)
 #   changed tests/t05b_X.ps1 / t05c_X / t06_X / tsecN_X -> that test
 #   nothing matched                             -> build + Windows smoke check only
@@ -83,6 +84,7 @@ else
     [ "$sn" = 10 ] && add fix_storereg_gui   # sec fix 10: GUI button for store-register -> tests/tfix_storereg_gui.ps1 only
     [ "$sn" = 7 ] && add online   # sec fix 7: SnapKitSetup /update + signed update manifest checks (t07_online)
   done
+  echo "$MSGS" | grep -qiE '(^|[^a-z])gui pass [0-9]+' && add gui_pass   # GUI completeness pass -> tests/tgui_pass.ps1 only
   if echo "$MSGS" | grep -qiE '(^|[^a-z])vss fix'; then
     for t in "${TSEC[@]}"; do case "$t" in vss_*) add "$t";; esac; done
     add clone   # disk clone builds its VSS set with the same guarded code
@@ -91,7 +93,7 @@ else
   if git cat-file -e "$AFTER~1^{commit}" 2>/dev/null; then
     git diff --name-only "$AFTER~1" "$AFTER" | grep -qE '^android/|^tests/unit/(apk_check\.sh|lic_java_check\.cpp)$' && add apk
     add $(git diff --name-only "$AFTER~1" "$AFTER" | sed -nE 's#^tests/t0(5b|5c|6|7)_([A-Za-z0-9-]+)\.ps1$#\2#p')
-    add $(git diff --name-only "$AFTER~1" "$AFTER" | sed -nE 's#^tests/t((sec[0-9]+|vss|fix)_[A-Za-z0-9-]+)\.ps1$#\1#p')
+    add $(git diff --name-only "$AFTER~1" "$AFTER" | sed -nE 's#^tests/t((sec[0-9]+|vss|fix|gui)_[A-Za-z0-9-]+)\.ps1$#\1#p')
   fi
 fi
 names=$(echo $names | tr ' ' ',')

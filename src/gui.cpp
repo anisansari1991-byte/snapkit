@@ -108,6 +108,11 @@ enum Str {
     S_PW_HINT, S_PW_SHORT, S_PW_WEAK, S_TG_PIN_SHORT,
     // sec fix 27: Arabic text for messages of sec fixes 17, 18 and 22 that only showed the engine's English text
     S_TG_CHAT_BAD, S_RESET_REFUSED, S_SCHED_ADMIN,
+    // gui pass 1: CLI-only features now in the window app (add backup drive, store encryption, remove NAS, Rescue USB,
+    // check all snapshots + history, resume a program paused by the shield, Telegram status + turn off)
+    S_ADD_STORE, S_ADD_STORE_PICK, S_ADD_STORE_DEF, S_ADD_STORE_NONE, S_COL_DRIVE, S_COL_LABEL, S_COL_FS, S_COL_SIZE,
+    S_STORE_ENC, S_STORE_ENC_ASK, S_STORE_ENC_PW, S_NAS_REMOVE, S_NAS_REMOVE_ASK, S_NAS_NOT, S_RESCUE_USB, S_RUSB_PICK, S_RUSB_CONFIRM, S_RUSB_NONE,
+    S_VERIFY_ALL, S_VERIFY_LOG, S_SHIELD_RESUME, S_SHIELD_RESUME_ASK, S_SHIELD_NONE, S_TG_OFF, S_TG_OFF_ASK, S_TG_ST_NONE, S_TG_ST_SET, S_W_ON, S_W_OFF,
     S_COUNT
 };
 struct StrRow { Str id; const wchar_t* en; const wchar_t* ar; };
@@ -536,6 +541,36 @@ static const StrRow STRINGS[] = {
                       L"لم يُقبل رمز إعادة التعيين. يعمل الرمز مرة واحدة فقط، ولأحدث طلب فقط، لمدة 7 أيام، وما دامت كلمة المرور لم تتغير. أنشئ طلباً جديداً واطلب رمزاً جديداً."},
     {S_SCHED_ADMIN, L"Not saved: scheduled tasks run as SYSTEM, so they are made only for SnapKit installed with SnapKitSetup (in Program Files), not for a copy in a folder that normal users can change.",
                     L"لم يُحفظ: المهام المجدولة تعمل بصلاحيات SYSTEM، لذلك تُنشأ فقط لبرنامج SnapKit المثبّت عبر SnapKitSetup (في Program Files)، وليس لنسخة في مجلد يستطيع المستخدمون العاديون تغييره."},
+    // gui pass 1
+    {S_ADD_STORE, L"Add backup drive...", L"إضافة قرص نسخ احتياطي..."},
+    {S_ADD_STORE_PICK, L"Choose the drive (a second hard disk or a USB hard disk) where snapshots should be kept:", L"اختر القرص (قرص صلب ثانٍ أو قرص USB خارجي) الذي تُحفظ عليه اللقطات:"},
+    {S_ADD_STORE_DEF, L"Save new snapshots on %ls from now on?\n\nYes = %ls becomes the main place for new snapshots.\nNo = add it only as an extra backup drive.", L"هل تريد حفظ اللقطات الجديدة على %ls من الآن؟\n\nنعم = يصبح %ls المكان الرئيسي للقطات الجديدة.\nلا = يُضاف فقط كقرص نسخ احتياطي إضافي."},
+    {S_ADD_STORE_NONE, L"No other drive was found. Connect a second hard disk or a USB hard disk (NTFS) and try again.", L"لم يتم العثور على قرص آخر. وصّل قرصاً صلباً ثانياً أو قرص USB خارجياً (NTFS) ثم حاول مرة أخرى."},
+    {S_COL_DRIVE, L"Drive", L"محرك الأقراص"},
+    {S_COL_LABEL, L"Name", L"الاسم"},
+    {S_COL_FS, L"Format", L"التنسيق"},
+    {S_COL_SIZE, L"Size", L"الحجم"},
+    {S_STORE_ENC, L"Encryption...", L"التشفير..."},
+    {S_STORE_ENC_ASK, L"Encrypt new snapshots saved in %ls?\n\nYes = encrypt (AES-256, the restore password is needed).\nNo = do not encrypt new snapshots.\n\nSnapshots already made stay as they are.", L"هل تريد تشفير اللقطات الجديدة المحفوظة في %ls؟\n\nنعم = تشفير (AES-256، وتلزم كلمة مرور الاستعادة).\nلا = عدم تشفير اللقطات الجديدة.\n\nاللقطات الموجودة تبقى كما هي."},
+    {S_STORE_ENC_PW, L"Set a restore password first (button \"Restore password\"). Encrypted snapshots need it.", L"عيّن كلمة مرور الاستعادة أولاً (زر \"كلمة مرور الاستعادة\"). اللقطات المشفرة تحتاج إليها."},
+    {S_NAS_REMOVE, L"Remove network store", L"إزالة مخزن الشبكة"},
+    {S_NAS_REMOVE_ASK, L"Stop using the network store %ls?\n\nThe snapshots on it are NOT deleted. SnapKit only stops saving there.", L"هل تريد إيقاف استخدام مخزن الشبكة %ls؟\n\nلن تُحذف اللقطات الموجودة عليه. يتوقف SnapKit فقط عن الحفظ هناك."},
+    {S_NAS_NOT, L"First select a network store (\\\\server\\share) in the list.", L"اختر أولاً مخزن شبكة (\\\\server\\share) من القائمة."},
+    {S_RESCUE_USB, L"Make Rescue USB...", L"إنشاء USB للإنقاذ..."},
+    {S_RUSB_PICK, L"Choose the USB disk for the SnapKit Rescue USB. Start the PC from it when its hard disk has failed.", L"اختر قرص USB لإنشاء USB الإنقاذ من SnapKit. شغّل الجهاز منه عند تعطل القرص الصلب."},
+    {S_RUSB_CONFIRM, L"Disk %ls (%ls) will be COMPLETELY ERASED and made into a SnapKit Rescue USB.\n\nContinue?", L"سيتم مسح القرص %ls (%ls) بالكامل وتحويله إلى USB إنقاذ من SnapKit.\n\nهل تريد المتابعة؟"},
+    {S_RUSB_NONE, L"No USB disk was found. Plug in a USB pendrive or a USB hard disk and try again.", L"لم يتم العثور على قرص USB. وصّل ذاكرة USB أو قرص USB خارجياً ثم حاول مرة أخرى."},
+    {S_VERIFY_ALL, L"Check all snapshots now", L"فحص كل اللقطات الآن"},
+    {S_VERIFY_LOG, L"Check history", L"سجل الفحص"},
+    {S_SHIELD_RESUME, L"Resume paused program", L"استئناف البرنامج المتوقف"},
+    {S_SHIELD_RESUME_ASK, L"The ransomware shield paused a program that changed many files. Resume it only if you are sure it is safe (for example your own backup or photo program).\n\nResume it now?", L"أوقف درع برامج الفدية برنامجاً غيّر ملفات كثيرة. استأنفه فقط إذا كنت متأكداً أنه آمن (مثل برنامج النسخ الاحتياطي أو الصور الخاص بك).\n\nهل تريد استئنافه الآن؟"},
+    {S_SHIELD_NONE, L"No program is paused by the ransomware shield right now.", L"لا يوجد الآن أي برنامج أوقفه درع برامج الفدية."},
+    {S_TG_OFF, L"Turn off", L"إيقاف"},
+    {S_TG_OFF_ASK, L"Turn off Telegram alerts and commands, and remove the saved bot token from this PC?", L"هل تريد إيقاف تنبيهات وأوامر تيليجرام وإزالة رمز البوت المحفوظ من هذا الجهاز؟"},
+    {S_TG_ST_NONE, L"Now: Telegram is not set up.", L"الحالة الآن: تيليجرام غير مُعد."},
+    {S_TG_ST_SET, L"Now: set up (chat %ls). Commands: %ls.", L"الحالة الآن: مُعد (المحادثة %ls). الأوامر: %ls."},
+    {S_W_ON, L"on", L"مفعّلة"},
+    {S_W_OFF, L"off", L"متوقفة"},
 };
 static int g_lang = 0;                       // 0 English, 1 Arabic
 static const wchar_t* T(Str id) {
@@ -596,10 +631,16 @@ static std::wstring quoteArg(const std::wstring& a) {
     return r + L"\"";
 }
 typedef std::vector<std::pair<std::wstring, std::wstring>> EnvList;
+static int runCmdLine(std::wstring cmd, std::wstring& out, const EnvList& env, std::function<void(const std::wstring&)> onLine, const std::wstring& exe);
 static int runEngine(const std::wstring& args, std::wstring& out, const EnvList& env = {}, std::function<void(const std::wstring&)> onLine = nullptr) {
     out.clear();
     std::wstring exe = enginePath();
     if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) { out = F(S_ENGINE_MISSING, exe.c_str()); return -1; }
+    return runCmdLine(quoteArg(exe) + L" " + args, out, env, onLine, exe);
+}
+// gui pass 1: any command line (also a SnapKit .cmd script through cmd.exe), output captured like the engine's
+static int runCmdLine(std::wstring cmd, std::wstring& out, const EnvList& env, std::function<void(const std::wstring&)> onLine, const std::wstring& exe) {
+    out.clear();
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     HANDLE rd = nullptr, wr = nullptr;
     if (!CreatePipe(&rd, &wr, &sa, 0)) return -1;
@@ -607,7 +648,6 @@ static int runEngine(const std::wstring& args, std::wstring& out, const EnvList&
     HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
     STARTUPINFOW si{}; si.cb = sizeof(si); si.dwFlags = STARTF_USESTDHANDLES; si.hStdOutput = wr; si.hStdError = wr; si.hStdInput = nul;
     PROCESS_INFORMATION pi{};
-    std::wstring cmd = quoteArg(exe) + L" " + args;
     for (auto& e : env) SetEnvironmentVariableW(e.first.c_str(), e.second.c_str());
     SetEnvironmentVariableW(L"SK_GUI", L"1");
     BOOL ok = CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
@@ -974,7 +1014,7 @@ static int formDialog(HWND owner, const std::wstring& title, const std::wstring&
                       std::vector<std::wstring>& values, const std::vector<std::pair<int, std::wstring>>& extra = {}, const std::wstring& readonlyText = L"",
                       bool showOkCancel = true) {
     DlgState st;
-    int W = 460, y = 12, textH = text.empty() ? 0 : (text.size() > 200 ? 120 : text.size() > 90 ? 60 : 36);
+    int W = (std::max)(460, (int)(extra.size() + (showOkCancel ? 2 : 1)) * 128 + 16), y = 12, textH = text.empty() ? 0 : (text.size() > 200 ? 120 : text.size() > 90 ? 60 : 36);
     int H = 12 + textH + (readonlyText.empty() ? 0 : 34) + (int)fields.size() * 52 + 56;
     HWND d = newDialog(owner, title, W, H, &st);
     if (textH) { addCtl(d, L"STATIC", text, 0, 12, y, W - 24, textH, -1); y += textH; }
@@ -1043,29 +1083,30 @@ static bool ensureTrusted(int r, EnvList& env) {
 }
 
 // ---------------------------------------------------------------- background jobs
-struct Job { std::wstring args; EnvList env; };
+struct Job { std::wstring args; EnvList env; bool raw = false; };   // raw (gui pass 1): args is a whole command line (a SnapKit .cmd script)
 static std::wstring g_jobArgs;
 static DWORD WINAPI jobThread(LPVOID p) {
     Job* j = (Job*)p; std::wstring out, url = L"google.com/device";
-    int rc = runEngine(j->args, out, j->env, [&url](const std::wstring& l) {
+    auto onl = [&url](const std::wstring& l) {
         size_t a = l.find(L" open  "), b = l.find(L"  and enter the code");
         if (a != std::wstring::npos && b != std::wstring::npos && b > a + 7) url = l.substr(a + 7, b - a - 7);
         if (l.compare(0, 13, L"DEVICE-CODE: ") == 0) PostMessageW(g_main, WM_APP_CODE, 0, (LPARAM)new std::wstring(F(S_CL_CODE_SHOW, url.c_str(), l.substr(13).c_str())));
         bool progress = l.size() > 3 && l[0] == L' ' && l[1] == L' ' && l.find(L'%') != std::wstring::npos;
         PostMessageW(g_main, progress ? WM_APP_STATUS : WM_APP_LOG, 0, (LPARAM)new std::wstring(l));
-    });
+    };
+    int rc = j->raw ? runCmdLine(j->args, out, j->env, onl, L"cmd.exe") : runEngine(j->args, out, j->env, onl);
     for (auto& e : j->env) SecureZeroMemory(&e.second[0], e.second.size() * sizeof(wchar_t));
     delete j;
     PostMessageW(g_main, WM_APP_DONE, (WPARAM)rc, 0);
     return 0;
 }
-static void startJob(const std::wstring& args, const EnvList& env = {}) {
+static void startJob(const std::wstring& args, const EnvList& env = {}, bool raw = false) {
     g_busy = true;
     for (int i = 0; i < NBUTTONS; ++i) EnableWindow(g_btn[i], BUTTONS[i] == S_LANG || BUTTONS[i] == S_ABOUT);
     setStatus(T(S_WORKING));
     appendLog(L"> snapkit " + args);
     g_jobArgs = args;
-    Job* j = new Job{args, env};
+    Job* j = new Job{args, env, raw};
     HANDLE t = CreateThread(nullptr, 0, jobThread, j, 0, nullptr);
     if (t) CloseHandle(t); else { delete j; g_busy = false; }
 }
@@ -1281,11 +1322,71 @@ static std::wstring healthText(const std::wstring& st) {
 
 // Stores: list (with NAS + per-drive map), move store (copy + verify), add NAS, cross-store plan, space check, disks
 struct StoresUi { HWND d = nullptr, list = nullptr; std::vector<std::wstring> paths; };
+static int pickDialog(HWND owner, const std::wstring& title, const std::vector<std::pair<Str, int>>& cols, const std::vector<std::vector<std::wstring>>& rows, Str action);
+// gui pass 1 helpers (CLI: store-init, store-encrypt, make-rescue-usb.cmd)
+static std::wstring storeEncArgs(const std::wstring& where, bool on) { return std::wstring(L"store-encrypt ") + (on ? L"on" : L"off") + L" --store " + quoteArg(where); }
+static std::wstring storeInitArgs(const std::wstring& letter, bool makeDefault) { return L"store-init " + letter + (makeDefault ? L" --default" : L""); }
+static std::vector<std::vector<std::wstring>> addStoreRows(const std::wstring& volTsv) {   // other NTFS / exFAT drives, not Windows, not a store
+    wchar_t win[MAX_PATH] = {0}; GetWindowsDirectoryW(win, MAX_PATH);
+    std::vector<std::vector<std::wstring>> rows;
+    for (auto& l : splitLines(volTsv)) {
+        auto f = splitTab(l); if (f.size() < 3 || f[0].size() < 2) continue;
+        if (towupper(f[0][0]) == towupper(win[0]) || _wcsicmp(f[1].c_str(), L"SNAPSTORE") == 0) continue;
+        if (_wcsicmp(f[2].c_str(), L"NTFS") != 0 && _wcsicmp(f[2].c_str(), L"exFAT") != 0) continue;
+        rows.push_back({f[0].substr(0, 2), f[1], f[2]});
+    }
+    return rows;
+}
+static std::vector<std::vector<std::wstring>> usbDiskRows(const std::wstring& disksTsv) {   // disk# size bus parts letters notes model
+    std::vector<std::vector<std::wstring>> rows;
+    for (auto& l : splitLines(disksTsv)) {
+        auto f = splitTab(l); if (f.size() < 7) continue;
+        bool usb = f[5].find(L"removable") != std::wstring::npos || _wcsicmp(f[2].c_str(), L"USB") == 0;
+        if (!usb || f[5].find(L"WINDOWS") != std::wstring::npos || f[5].find(L"HAS-SNAPSHOTS") != std::wstring::npos) continue;
+        rows.push_back({f[0], f[6], sizeText(_wcstoui64(f[1].c_str(), nullptr, 10)), f[4]});
+    }
+    return rows;
+}
+static std::wstring rescueUsbCmd(const std::wstring& disk) {
+    wchar_t sys[MAX_PATH] = {0}; GetSystemDirectoryW(sys, MAX_PATH);
+    return quoteArg(std::wstring(sys) + L"\\cmd.exe") + L" /c \"" + quoteArg(exeDir() + L"\\make-rescue-usb.cmd") + L" " + disk + L" --yes\"";
+}
+static bool actAddStore(HWND h) {
+    std::wstring o; runEngine(L"volumes --tsv", o);
+    auto rows = addStoreRows(o);
+    if (rows.empty()) { msg(h, T(S_ADD_STORE_NONE), MB_ICONINFORMATION); return false; }
+    int i = pickDialog(h, T(S_ADD_STORE_PICK), {{S_COL_DRIVE, 120}, {S_COL_LABEL, 300}, {S_COL_FS, 120}}, rows, S_ADD_STORE);
+    if (i < 0 || i >= (int)rows.size()) return false;
+    const std::wstring letter = rows[(size_t)i][0];
+    int a = msg(h, F(S_ADD_STORE_DEF, letter.c_str(), letter.c_str()), MB_YESNOCANCEL | MB_ICONQUESTION);
+    if (a == IDCANCEL) return false;
+    HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
+    int rc = runEngine(storeInitArgs(letter, a == IDYES), o); SetCursor(old);
+    appendLog(o);
+    msg(h, rc ? F(S_FAILED, rc) + L"\n" + o : std::wstring(T(S_DONE)) + L"\n" + o, rc ? MB_ICONERROR : MB_ICONINFORMATION);
+    return true;
+}
+static bool actRescueUsb(HWND h) {   // true = the job started (the caller closes its dialog)
+    std::wstring o; runEngine(L"disks --tsv", o);
+    auto rows = usbDiskRows(o);
+    if (rows.empty()) { msg(h, T(S_RUSB_NONE), MB_ICONINFORMATION); return false; }
+    int i = pickDialog(h, T(S_RUSB_PICK), {{S_COL_DISK, 70}, {S_COL_MODEL, 360}, {S_COL_SIZE, 120}, {S_COL_DRIVE, 120}}, rows, S_RESCUE_USB);
+    if (i < 0 || i >= (int)rows.size()) return false;
+    const auto& r = rows[(size_t)i];
+    if (msg(h, F(S_RUSB_CONFIRM, r[0].c_str(), r[1].c_str()), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return false;
+    startJob(rescueUsbCmd(r[0]), {}, true);
+    return true;
+}
 static HWND buildStoresDialog(DlgState& st, StoresUi& ui) {
-    int W = 1080, H = 470;
+    int W = 1080, H = 510;
     ui.d = newDialog(g_main, T(S_STORES_TITLE), W, H, &st);
-    ui.list = addList(ui.d, 12, 12, W - 24, H - 110, {{S_COL_STORE, 300}, {S_COL_FREE, 90}, {S_COL_SNAPS, 80}, {S_COL_KIND, 70}, {S_COL_FOR, 90}, {S_DEFAULT_MARK, 80}});
-    addCtl(ui.d, L"STATIC", T(S_FOOTER), 0, 12, H - 92, W - 24, 20, -1);
+    ui.list = addList(ui.d, 12, 12, W - 24, H - 150, {{S_COL_STORE, 300}, {S_COL_FREE, 90}, {S_COL_SNAPS, 80}, {S_COL_KIND, 70}, {S_COL_FOR, 90}, {S_DEFAULT_MARK, 80}});
+    addCtl(ui.d, L"STATIC", T(S_FOOTER), 0, 12, H - 132, W - 24, 20, -1);
+    {   // gui pass 1: add a backup drive, store encryption, remove a network store, make a Rescue USB
+        const std::pair<int, Str> row2[] = { {308, S_ADD_STORE}, {309, S_STORE_ENC}, {310, S_NAS_REMOVE}, {311, S_RESCUE_USB} };
+        int x2 = 12, bw2 = (W - 24 - 3 * 8) / 4;
+        for (auto& b : row2) { addCtl(ui.d, L"BUTTON", T(b.second), WS_TABSTOP, x2, H - 92, bw2, 32, b.first); x2 += bw2 + 8; }
+    }
     const std::pair<int, Str> btns[] = { {300, S_MOVE_STORE}, {301, S_ADD_NAS}, {302, S_PLAN}, {303, S_SPACE}, {304, S_DISKS}, {305, S_CLONE}, {306, S_HWFIX}, {307, S_TRUST_STORE}, {IDCANCEL, S_CLOSE} };
     int x = 12, bw = (W - 24 - 8 * 8) / 9;
     for (auto& b : btns) { addCtl(ui.d, L"BUTTON", T(b.second), WS_TABSTOP, x, H - 50, bw, 32, b.first); x += bw + 8; }
@@ -1337,6 +1438,24 @@ static void actStores() {
         int sel = ListView_GetNextItem(ui.list, -1, LVNI_SELECTED);
         std::wstring o; int rc = 0;
         if (id == 307) { actTrustStore(h, sel >= 0 && sel < (int)ui.paths.size() ? ui.paths[(size_t)sel] : L""); loadStores(ui); return false; }
+        if (id == 311) return actRescueUsb(h);   // gui pass 1: a started job closes this dialog (progress in the main window)
+        if (id == 308) { if (actAddStore(h)) loadStores(ui); return false; }
+        if (id == 309 || id == 310) {
+            if (sel < 0 || sel >= (int)ui.paths.size()) { msg(h, T(id == 310 ? S_NAS_NOT : S_SELECT_STORE), MB_ICONINFORMATION); return false; }
+            const std::wstring where = ui.paths[(size_t)sel];
+            if (id == 310) {
+                if (where.compare(0, 2, L"\\\\") != 0) { msg(h, T(S_NAS_NOT), MB_ICONINFORMATION); return false; }
+                if (msg(h, F(S_NAS_REMOVE_ASK, where.c_str()), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return false;
+                rc = runEngine(L"nas-remove " + quoteArg(where), o);
+                if (rc == 1 && where.size() > 10 && _wcsicmp(where.c_str() + where.size() - 8, L"\\snapkit") == 0)   // saved as the share, listed as share\snapkit
+                    rc = runEngine(L"nas-remove " + quoteArg(where.substr(0, where.size() - 8)), o);
+            } else {
+                int a = msg(h, F(S_STORE_ENC_ASK, where.c_str()), MB_YESNOCANCEL | MB_ICONQUESTION);
+                if (a == IDCANCEL) return false;
+                rc = runEngine(storeEncArgs(where, a == IDYES), o);
+                if (rc == 20) { appendLog(o); msg(h, T(S_STORE_ENC_PW), MB_ICONWARNING); return false; }
+            }
+        }
         if (id == 300) {
             if (sel < 0 || sel >= (int)ui.paths.size()) { msg(h, T(S_SELECT_STORE), MB_ICONINFORMATION); return false; }
             std::vector<std::wstring> v;
@@ -1400,6 +1519,8 @@ static HWND buildHealthDialog(DlgState& st, HealthUi& ui) {
     ui.d = newDialog(g_main, T(S_HEALTH_TITLE), W, H, &st);
     ui.list = addList(ui.d, 12, 12, W - 24, H - 80, {{S_COL_DISK, 50}, {S_COL_MODEL, 200}, {S_COL_HEALTH, 150}, {S_COL_TEMP, 60}, {S_COL_HOURS, 100}, {S_COL_NOTE, 230}});
     addCtl(ui.d, L"BUTTON", T(S_REFRESH), WS_TABSTOP, 12, H - 50, 120, 32, 300);
+    addCtl(ui.d, L"BUTTON", T(S_VERIFY_ALL), WS_TABSTOP, 140, H - 50, 240, 32, 301);   // gui pass 1: verify-all
+    addCtl(ui.d, L"BUTTON", T(S_VERIFY_LOG), WS_TABSTOP, 388, H - 50, 180, 32, 302);   // gui pass 1: verify-log
     addCtl(ui.d, L"BUTTON", T(S_CLOSE), WS_TABSTOP | BS_DEFPUSHBUTTON, W - 132, H - 50, 120, 32, IDCANCEL);
     return ui.d;
 }
@@ -1417,8 +1538,15 @@ static void actHealth() {
     DlgState st; HealthUi ui;
     buildHealthDialog(st, ui);
     loadHealth(ui);
-    st.onCommand = [&](HWND, int id) { if (id == 300) { loadHealth(ui); return false; } return true; };
+    bool verifyAll = false;
+    st.onCommand = [&](HWND h, int id) {
+        if (id == 300) { loadHealth(ui); return false; }
+        if (id == 302) { std::wstring o; int rc = runEngine(L"verify-log 50", o); textDialog(h, T(S_VERIFY_LOG), rc ? F(S_FAILED, rc) + L"\n" + o : o); return false; }
+        if (id == 301) { verifyAll = true; return true; }
+        return true;
+    };
     runModal(g_main, ui.d, st);
+    if (verifyAll) startJob(L"verify-all --log");
 }
 
 // Settings: exclude list (Skip / Keep), retention, compression, incremental, schedules
@@ -1515,9 +1643,20 @@ static void actSettings() {
     };
     runModal(g_main, ui.d, st);
 }
+static std::wstring tgStatusText(const std::wstring& tsv) {   // gui pass 1: 'telegram status --tsv' = set|not set, chat, pin|nopin, on|off
+    for (auto& l : splitLines(tsv)) { auto f = splitTab(l); if (f.size() >= 4 && f[0] == L"set") return F(S_TG_ST_SET, f[1].c_str(), T(f[3] == L"on" ? S_W_ON : S_W_OFF)); }
+    return T(S_TG_ST_NONE);
+}
 static void actTelegram(HWND owner) {
     std::vector<std::wstring> v;
-    int r = formDialog(owner, T(S_TELEGRAM), T(S_TG_INFO), {{T(S_TG_TOKEN), true, L""}, {T(S_TG_CHAT), false, L""}, {T(S_TG_PIN), true, L""}}, v, {{350, T(S_TG_TEST)}});
+    std::wstring st; runEngine(L"telegram status --tsv", st);
+    int r = formDialog(owner, T(S_TELEGRAM), std::wstring(T(S_TG_INFO)) + L"\n" + tgStatusText(st), {{T(S_TG_TOKEN), true, L""}, {T(S_TG_CHAT), false, L""}, {T(S_TG_PIN), true, L""}}, v, {{350, T(S_TG_TEST)}, {351, T(S_TG_OFF)}});
+    if (r == 351) {   // gui pass 1: telegram off + clear
+        if (msg(owner, T(S_TG_OFF_ASK), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
+        std::wstring o, o2; runEngine(L"telegram off", o); int rc = runEngine(L"telegram clear", o2); o += o2; appendLog(o);
+        msg(owner, rc ? F(S_FAILED, rc) + L"\n" + o : std::wstring(T(S_DONE)), rc ? MB_ICONERROR : MB_ICONINFORMATION);
+        return;
+    }
     if (v.size() < 3) return;
     if ((r == IDOK || r == 350) && !v[2].empty() && !pinAcceptable(v[2])) { msg(owner, T(S_TG_PIN_SHORT), MB_ICONWARNING); return; }   // sec fix 16
     if ((r == IDOK || (r == 350 && !v[0].empty())) && !chatAcceptable(v[1])) { msg(owner, T(S_TG_CHAT_BAD), MB_ICONWARNING); return; }   // sec fix 27 (engine rule of sec fix 22)
@@ -1654,7 +1793,7 @@ static bool actCloud(HWND owner) {   // true = a background job was started (the
     return true;
 }
 // ---- 0.5c: Protection dialog (install watcher; later features add their rows here)
-struct ProtUi { HWND d = nullptr, watch = nullptr, gap = nullptr, bootkey = nullptr, bootmenu = nullptr, rescue = nullptr, shield = nullptr, tg = nullptr, report = nullptr, cloud = nullptr; int y = 0; };
+struct ProtUi { HWND d = nullptr, watch = nullptr, gap = nullptr, bootkey = nullptr, bootmenu = nullptr, rescue = nullptr, shield = nullptr, tg = nullptr, report = nullptr, cloud = nullptr, resume = nullptr; int y = 0; };
 static HWND buildProtectDialog(DlgState& st, ProtUi& ui) {
     int W = 620, H = 470;
     ui.d = newDialog(g_main, T(S_PROTECT_TITLE), W, H, &st);
@@ -1672,6 +1811,7 @@ static HWND buildProtectDialog(DlgState& st, ProtUi& ui) {
     ui.tg = addCtl(ui.d, L"BUTTON", T(S_TELEGRAM), WS_TABSTOP, 12, ui.y, 200, 30, 340);
     ui.report = addCtl(ui.d, L"BUTTON", T(S_REPORT), WS_TABSTOP, 224, ui.y, 220, 30, 341);
     ui.cloud = addCtl(ui.d, L"BUTTON", T(S_CLOUD), WS_TABSTOP, 12, ui.y + 38, 260, 30, 342);
+    ui.resume = addCtl(ui.d, L"BUTTON", T(S_SHIELD_RESUME), WS_TABSTOP, 284, ui.y + 38, 260, 30, 343);   // gui pass 1: shield resume
     addCtl(ui.d, L"STATIC", T(S_FOOTER), 0, 12, H - 76, W - 24, 20, -1);
     addCtl(ui.d, L"BUTTON", T(S_APPLY), WS_TABSTOP | BS_DEFPUSHBUTTON, W - 264, H - 44, 120, 30, IDOK);
     addCtl(ui.d, L"BUTTON", T(S_CLOSE), WS_TABSTOP, W - 136, H - 44, 120, 30, IDCANCEL);
@@ -1693,6 +1833,12 @@ static void actProtect() {
     bool wasKey = SendMessageW(ui.bootkey, BM_GETCHECK, 0, 0) == BST_CHECKED, wasMenu = SendMessageW(ui.bootmenu, BM_GETCHECK, 0, 0) == BST_CHECKED;
     st.onCommand = [&](HWND h, int id) {
         if (id == 340) { actTelegram(h); return false; }
+        if (id == 343) {   // gui pass 1: resume the program the shield paused (shield resume)
+            if (msg(h, T(S_SHIELD_RESUME_ASK), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return false;
+            std::wstring o; int rc = runEngine(L"shield resume", o); appendLog(o);
+            msg(h, rc ? std::wstring(T(S_SHIELD_NONE)) : std::wstring(T(S_DONE)) + L"\n" + o, rc ? MB_ICONINFORMATION : MB_ICONINFORMATION);
+            return false;
+        }
         if (id == 342) return actCloud(h);   // a started job closes this dialog (progress in the main window)
         if (id == 341) {
             wchar_t docs[MAX_PATH] = {0}; SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr, 0, docs);
@@ -2388,6 +2534,39 @@ static int selftest(const std::wstring& logPath) {
                 storeRegText(5, L"E:") == T(S_TRUST_ADMIN) && storeRegText(20, L"E:") == T(S_TRUST_PW) && storeRegText(9, L"E:").find(L"9") != std::wstring::npos &&
                 F(S_TRUST_CONFIRM, L"E:").find(L"E:") != std::wstring::npos);
           DestroyWindow(d); }
+        {   // gui pass 1: new buttons exist with EN / AR text + RTL; command lines the buttons run
+            auto tx = [&](Str id) { return std::wstring(lang ? STRINGS[id].ar : STRINGS[id].en); };
+            DlgState st; StoresUi ui; HWND d = buildStoresDialog(st, ui);
+            bool ok = d != nullptr;
+            for (auto bp : std::vector<std::pair<int, Str>>{{308, S_ADD_STORE}, {309, S_STORE_ENC}, {310, S_NAS_REMOVE}, {311, S_RESCUE_USB}}) { HWND b = GetDlgItem(d, bp.first); ok = ok && b && text(b) == tx(bp.second) && isRtl(b) == rtlWant; }
+            check((std::wstring(L"gui1: Stores dialog - Add backup drive, Encryption, Remove network store, Make Rescue USB - ") + L_).c_str(), ok);
+            DestroyWindow(d);
+            DlgState st2; HealthUi hu; HWND d2 = buildHealthDialog(st2, hu);
+            HWND va = GetDlgItem(d2, 301), vl = GetDlgItem(d2, 302);
+            check((std::wstring(L"gui1: Disk health dialog - Check all snapshots now + Check history - ") + L_).c_str(), va && vl && text(va) == tx(S_VERIFY_ALL) && text(vl) == tx(S_VERIFY_LOG) && isRtl(va) == rtlWant);
+            DestroyWindow(d2);
+            DlgState st3; ProtUi pu; HWND d3 = buildProtectDialog(st3, pu);
+            check((std::wstring(L"gui1: Protection dialog - Resume paused program - ") + L_).c_str(), pu.resume && GetDlgItem(d3, 343) == pu.resume && text(pu.resume) == tx(S_SHIELD_RESUME) && isRtl(pu.resume) == rtlWant);
+            DestroyWindow(d3);
+            check((std::wstring(L"gui1: Telegram status text (set / not set, commands on / off) - ") + L_).c_str(),
+                  tgStatusText(L"set\t12345\tpin\ton\n").find(L"12345") != std::wstring::npos && tgStatusText(L"set\t12345\tpin\ton\n").find(tx(S_W_ON)) != std::wstring::npos &&
+                  tgStatusText(L"not set\t\tnopin\toff\n") == tx(S_TG_ST_NONE));
+            check((std::wstring(L"gui1: messages with drive / disk / store names - ") + L_).c_str(),
+                  F(S_ADD_STORE_DEF, L"E:", L"E:").find(L"E:") != std::wstring::npos && F(S_RUSB_CONFIRM, L"3", L"Kingston").find(L"Kingston") != std::wstring::npos &&
+                  F(S_STORE_ENC_ASK, L"E:\\snapkit").find(L"E:") != std::wstring::npos && F(S_NAS_REMOVE_ASK, L"\\\\nas\\s").find(L"nas") != std::wstring::npos);
+            if (lang == 0) {
+                check(L"gui1: command lines (store-init, store-encrypt, verify-all, Rescue USB script)",
+                      storeInitArgs(L"E:", true) == L"store-init E: --default" && storeInitArgs(L"E:", false) == L"store-init E:" &&
+                      storeEncArgs(L"E:\\snapkit", true) == L"store-encrypt on --store \"E:\\snapkit\"" && storeEncArgs(L"E:\\snapkit", false) == L"store-encrypt off --store \"E:\\snapkit\"" &&
+                      rescueUsbCmd(L"3").find(L"make-rescue-usb.cmd\" 3 --yes") != std::wstring::npos);
+                auto vr = addStoreRows(L"C:\tWin\tNTFS\t1\nE:\tData\tNTFS\t1\nF:\tStick\tFAT32\t1\nG:\tSNAPSTORE\tNTFS\t1\nH:\tUsb\texFAT\t1\n");
+                wchar_t win[MAX_PATH] = {0}; GetWindowsDirectoryW(win, MAX_PATH);
+                bool cIsWin = towupper(win[0]) == L'C';
+                check(L"gui1: add-backup-drive list (no Windows drive, no FAT32, no hidden store)", vr.size() == (cIsWin ? 2u : 3u) && vr.back()[0] == L"H:");
+                auto ur = usbDiskRows(L"0\t500000000000\tSATA\t3\tC:\tWINDOWS \tWDC\n1\t16000000000\tUSB\t1\tE:\tremovable \tKingston\n2\t64000000000\tUSB\t1\tF:\tHAS-SNAPSHOTS removable \tSanDisk\n");
+                check(L"gui1: Rescue USB disk list (USB only, never Windows or snapshot disks)", ur.size() == 1 && ur[0][0] == L"1" && ur[0][1] == L"Kingston");
+            }
+        }
         if (lang == 1) check(L"0.5b: Arabic text on new buttons", text(btnOf(S_SETTINGS)) == STRINGS[S_SETTINGS].ar && text(btnOf(S_HEALTH)) == STRINGS[S_HEALTH].ar);
     }
     // ---- 0.5c
