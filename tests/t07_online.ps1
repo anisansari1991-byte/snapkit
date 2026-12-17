@@ -33,6 +33,8 @@ function OBoard($n) { $env:SK_LIC_TEST_SMBIOS = "$od\$n.bin"; $env:SK_LIC_TEST_D
 function OReq() { $r = Run $sk @('license', 'request'); if ($r.out -match 'Request code: ([A-Z2-7-]+)') { return $Matches[1] }; return '' }
 function OBoardHex() { $r = Run $sk @('license', 'machine'); if ($r.out -match 'Motherboard: ([0-9a-f]{16})') { return $Matches[1] }; return '' }
 function OKey($serial) { $r = Run $skl @('key', '--pack', "$od\pack.pack", '--packkey', "$od\packkey.txt", '--serial', "$serial", '--request', (OReq)); return [string]($r.out -split "`n" | Where-Object { $_ -match '^SK1-' } | Select-Object -First 1) }
+# 'test base' is sealed under the real board; OBoard fakes another board, so the seal says 'another PC' (46) - correct, not a licence refusal (88/89)
+function VerOk($v) { return ($v.code -eq 0 -or ($v.code -eq 46 -and $v.out -match 'sealed on ANOTHER PC')) }
 function OTsv() { $r = Run $sk @('license', 'status', '--tsv'); return ,(($r.out -split "`n" | Where-Object { $_ -match "`t" } | Select-Object -First 1) -split "`t") }
 function OOnl() { $r = Run $sk @('license', 'online', '--tsv'); return ,(($r.out -split "`n" | Where-Object { $_ -match "`t" } | Select-Object -First 1) -split "`t") }
 function OUpd($exe = $sk) { $r = Run $exe @('update', 'check', '--tsv'); $f = ($r.out -split "`n" | Where-Object { $_ -match "`t" } | Select-Object -First 1) -split "`t"; return @{ code = $r.code; f = $f; out = $r.out } }
@@ -128,9 +130,9 @@ Result 'blacklisted: signed block marker kept beside the licence (ProgramData + 
 # ---- 6. admin: token required; Anis unblocks -> the PC works again after its next check
 $u0 = Api 'POST' '/v1/admin/unblock' @{ serial = 2000 } 8787 -auth -tok 'wrong-token-wrong-token-xx'
 $u1 = Api 'POST' '/v1/admin/unblock' @{ serial = 2000 } 8787 -auth
-$cg = Run $sk @('license', 'check', '--force'); $fg = OTsv; $vg = Run $sk @('verify', "$tbase", '--store', 'auto')
+$cg = Run $sk @('license', 'check', '--force'); $fg = OTsv; $vg = Run $sk @('verify', "$tbase", '--store', 'auto', '--trust-unverified')
 Result 'admin calls need the admin token (401 without it)' ($u0.code -eq 401 -and $u1.code -eq 200)
-Result 'unblocked by admin: light check confirms again, block markers removed, verify works (0)' ($cg.code -eq 0 -and $fg[0] -eq 'licensed' -and $fg[12] -eq 'ok' -and $vg.code -eq 0 -and -not (Test-Path "$env:ProgramData\SnapKitLicense\online-blocko1.dat"))
+Result 'unblocked by admin: light check confirms again, block markers removed, verify works (0)' ($cg.code -eq 0 -and $fg[0] -eq 'licensed' -and $fg[12] -eq 'ok' -and (VerOk $vg) -and -not (Test-Path "$env:ProgramData\SnapKitLicense\online-blocko1.dat"))
 $bl = Api 'POST' '/v1/admin/blacklist' @{ serial = 2999; reason = 'refund' } 8787 -auth
 Result 'admin can blacklist a serial before it is used' ($bl.code -eq 200 -and $bl.text -match '"status":"blacklisted"')
 
@@ -139,8 +141,8 @@ OTag 'o4'; OBoard 'b1'
 Run $sk @('online', 'server', 'http://127.0.0.1:8799') | Out-Null
 $k4 = OKey 2001
 $a4 = Run $sk @('license', 'activate', $k4); $f4 = OTsv
-$vv = Run $sk @('verify', "$tbase", '--store', 'auto')
-Result 'no server reachable: offline activation still works ("Activated offline"), status licensed, online pending' ($a4.code -eq 0 -and $a4.out -match 'Activated offline' -and $f4[0] -eq 'licensed' -and $f4[12] -eq 'pending' -and $vv.code -eq 0) ($f4 -join ' | ')
+$vv = Run $sk @('verify', "$tbase", '--store', 'auto', '--trust-unverified')
+Result 'no server reachable: offline activation still works ("Activated offline"), status licensed, online pending' ($a4.code -eq 0 -and $a4.out -match 'Activated offline' -and $f4[0] -eq 'licensed' -and $f4[12] -eq 'pending' -and (VerOk $vv)) ($f4 -join ' | ')
 Run $sk @('online', 'server', 'http://127.0.0.1:8787') | Out-Null
 $n1 = Run $sk @('license', 'check'); $c4 = Run $sk @('license', 'check', '--force'); $f4b = OTsv; $n2 = Run $sk @('license', 'check')
 Result 'internet back: the light check confirms the offline activation online; next check not due right away' ($c4.code -eq 0 -and $c4.out -match 'confirmed by the SnapKit server' -and $f4b[12] -eq 'ok' -and $n2.out -match 'not due yet')

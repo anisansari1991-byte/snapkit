@@ -24,6 +24,7 @@ for ($i = 0; $i -lt 40; $i++) { $inf = Run $sk @('info',"$n",'--store',$wst); if
 Result 'watcher snapshot: tagged pre-install, verifies' ($inf.out -match 'pre-install' -and (Run $sk @('verify',"$n",'--store',$wst)).code -eq 0)
 # a second installer within the gap is rate-limited
 Start-Sleep 2
+$dp.Refresh(); if (-not $dp.HasExited) { $dp.WaitForExit(60000) | Out-Null }   # the first demo holds the Telegram listener mutex: a second 'telegram listen' started while it runs exits at once (never seen by the watcher)
 $dp2 = Start-Process $demo -ArgumentList @('telegram','listen','10') -PassThru -WindowStyle Hidden   # the demo is an engine copy since sec fix 25: cmd-style args made it exit at once (never seen)
 Start-Sleep 10
 $log = if (Test-Path $wl) { Get-Content $wl -Raw } else { '' }
