@@ -34,7 +34,7 @@ jobs:
       full: ${{ steps.select.outputs.full }}
       only: ${{ steps.select.outputs.only }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4.4.0 (sec fix 26: pinned to a commit)
         with:
           fetch-depth: 30
       - name: Choose tests for this push
@@ -71,14 +71,14 @@ jobs:
         timeout-minutes: 10
         run: sudo apt-get install -y poppler-utils fonts-dejavu-core && sh tests/unit/pdf_test.sh
       - name: Hand binaries to the test job (throw-away, 1 day)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02   # v4.6.2 (sec fix 26)
         with:
           name: snapkit-ci-build
           path: out/*.exe
           retention-days: 1
       - name: Hand the dummy-key RELEASE binaries to the test job (sec fix 4, throw-away, 1 day)
         if: steps.select.outputs.full == '1' || contains(format(',{0},', steps.select.outputs.only), ',sec4_keys,') || contains(format(',{0},', steps.select.outputs.only), ',sec19_hooks,') || contains(format(',{0},', steps.select.outputs.only), ',sec20_license,')
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02   # v4.6.2 (sec fix 26)
         with:
           name: snapkit-ci-release-dummy
           path: out-release/*.exe
@@ -91,12 +91,12 @@ jobs:
       SK_FULL: ${{ needs.build.outputs.full }}
       SK_ONLY: ${{ needs.build.outputs.only }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4.4.0 (sec fix 26: pinned to a commit)
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093   # v4.3.0 (sec fix 26)
         with:
           name: snapkit-ci-build
           path: out
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093   # v4.3.0 (sec fix 26)
         if: needs.build.outputs.full == '1' || contains(format(',{0},', needs.build.outputs.only), ',sec4_keys,') || contains(format(',{0},', needs.build.outputs.only), ',sec19_hooks,') || contains(format(',{0},', needs.build.outputs.only), ',sec20_license,')
         with:
           name: snapkit-ci-release-dummy
@@ -106,7 +106,7 @@ jobs:
         run: ./tests/run-tests.ps1
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02   # v4.6.2 (sec fix 26)
         with:
           name: snapkit-test-logs
           path: logs

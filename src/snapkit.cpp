@@ -7098,6 +7098,21 @@ static std::string jsonEsc(const std::string& s) {
     return r;
 }
 // one HTTP(S) request with WinHTTP; returns status code (0 = no connection)
+// ---- sec fix 26 (audit L9): Windows 8.1 and newer talk TLS 1.2 / 1.3 only (no TLS 1.0 / 1.1). Windows 7 / 8 keep TLS 1.0 /
+// 1.1 as a fallback, because TLS 1.2 there needs update KB3140245; WinHTTP checks the server certificate in every case.
+static bool skWin81OrNewer() {
+    static int r = -1;
+    if (r < 0) { typedef LONG (WINAPI *RGV)(PRTL_OSVERSIONINFOW); RTL_OSVERSIONINFOW v{}; v.dwOSVersionInfoSize = sizeof(v);
+                 RGV f = (RGV)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
+                 r = (f && f(&v) == 0 && (v.dwMajorVersion > 6 || (v.dwMajorVersion == 6 && v.dwMinorVersion >= 3))) ? 1 : 0; }
+    return r == 1;
+}
+static void skTlsSet(HINTERNET s) {
+    DWORD p = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | 0x00002000;   // 0x2000 = TLS 1.3 (Windows 11 / Server 2022)
+    if (skWin81OrNewer()) { if (!WinHttpSetOption(s, WINHTTP_OPTION_SECURE_PROTOCOLS, &p, sizeof(p))) { p = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2; WinHttpSetOption(s, WINHTTP_OPTION_SECURE_PROTOCOLS, &p, sizeof(p)); } return; }
+    p = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+    WinHttpSetOption(s, WINHTTP_OPTION_SECURE_PROTOCOLS, &p, sizeof(p));
+}
 static int tgHttp(const std::wstring& url, const std::string& body, std::string& resp) {
     resp.clear();
     URL_COMPONENTS uc{}; uc.dwStructSize = sizeof(uc);
@@ -7105,6 +7120,7 @@ static int tgHttp(const std::wstring& url, const std::string& body, std::string&
     if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) return 0;
     HINTERNET s = WinHttpOpen(L"SnapKit/0.5c (Anis Ansari)", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!s) return 0;
+    skTlsSet(s);   // sec fix 26
     WinHttpSetTimeouts(s, 10000, 10000, 15000, 40000);
     int code = 0;
     if (HINTERNET c = WinHttpConnect(s, host, uc.nPort, 0)) {
@@ -9355,9 +9371,7 @@ static int clHttp(const std::wstring& method, const std::wstring& url, const std
     if (!g_clSes) {
         g_clSes = WinHttpOpen(L"SnapKit/0.6 (Anis Ansari)", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
         if (!g_clSes) { r.err = GetLastError(); return 0; }
-        // Windows 7: TLS 1.2 in WinHTTP needs update KB3140245; asking for it here is harmless where it is missing
-        DWORD prot = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
-        WinHttpSetOption(g_clSes, WINHTTP_OPTION_SECURE_PROTOCOLS, &prot, sizeof(prot));
+        skTlsSet(g_clSes);   // sec fix 26: TLS 1.2+ on Windows 8.1 and newer (Windows 7 / 8: TLS 1.0 - 1.2, see skTlsSet)
         WinHttpSetTimeouts(g_clSes, 15000, 20000, 120000, 120000);
     }
     HINTERNET c = WinHttpConnect(g_clSes, host.data(), uc.nPort, 0);
@@ -11732,8 +11746,7 @@ static int onlHttp(const std::wstring& method, const std::wstring& url, const st
     std::wstring full = std::wstring(path.data()) + extra.data();
     HINTERNET s = WinHttpOpen((L"SnapKit/" + std::wstring(SK_VER) + L" (Anis Ansari)").c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!s) { r.err = GetLastError(); return 0; }
-    DWORD prot = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
-    WinHttpSetOption(s, WINHTTP_OPTION_SECURE_PROTOCOLS, &prot, sizeof(prot));
+    skTlsSet(s);   // sec fix 26
     WinHttpSetTimeouts(s, 8000, 8000, 15000, (int)recvMs);
     if (HINTERNET c = WinHttpConnect(s, host.data(), uc.nPort, 0)) {
         DWORD fl = uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0;
@@ -12437,6 +12450,9 @@ static int dispatch(const std::wstring& cmd, std::vector<std::wstring>& poss, co
     if (cmd == L"password") return cmdPassword(pos);
 #if SK_BUILD_IS_TEST && SKF_DATASHIFT
     if (cmd == L"winget-path") { pr(L"%ls\n", dsWingetExe().c_str()); return 0; }   // sec fix 18 test (TEST builds only)
+#endif
+#if SK_BUILD_IS_TEST
+    if (cmd == L"tls-check" && !pos.empty()) { std::string resp; int code = tgHttp(pos, "", resp); pr(L"HTTP %d\n", code); return code ? 0 : 1; }   // sec fix 26 test
 #endif
     if (cmd == L"reset-request") return cmdResetRequest();
     if (cmd == L"reset-apply") { if (pos.empty()) { usage(); return 1; } return cmdResetApply(pos); }
