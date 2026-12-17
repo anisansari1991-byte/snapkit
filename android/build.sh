@@ -14,8 +14,9 @@
 #                      without them a throw-away key is made (fine for CI, NOT for phones that should get updates)
 #   CLI_ONLY=1         only skcore-cli.jar (no Android SDK needed)
 set -euo pipefail
-cd "$(dirname "$0")"
-OUT=$(mkdir -p "${1:-../out-android}" && cd "${1:-../out-android}" && pwd)
+HERE=$(cd "$(dirname "$0")" && pwd)
+OUT=$(mkdir -p "${1:-$HERE/../out-android}" && cd "${1:-$HERE/../out-android}" && pwd)   # relative to the caller's folder
+cd "$HERE"
 B=$(mktemp -d)
 trap 'rm -rf "$B"' EXIT
 VERSION=0.7; VCODE=7
