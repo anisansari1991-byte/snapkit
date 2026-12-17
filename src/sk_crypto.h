@@ -53,6 +53,17 @@ bool unwrapKey(const uint8_t kek[32], const uint8_t in[60], const char* aad, uin
 bool ecdsaVerify(const uint8_t pub[64], const uint8_t hash[32], const uint8_t sig[64]);
 bool ecdsaSign(const uint8_t priv[96], const uint8_t hash[32], uint8_t sig[64]);
 bool ecdsaGenerate(uint8_t priv[96]);
+// sec fix 14 (audit M2): ephemeral ECDH P-256 (Windows CNG). generate() makes a fresh key pair and gives the public
+// point X|Y; agree() checks the peer's point (CNG refuses points not on the curve) and gives SHA-256 of the shared
+// secret (BCRYPT_KDF_HASH, works on Windows 7). The private key never leaves CNG and dies with the object.
+class Ecdh {
+public:
+    Ecdh() = default; ~Ecdh(); Ecdh(const Ecdh&) = delete; Ecdh& operator=(const Ecdh&) = delete;
+    bool generate(uint8_t pub[64]);
+    bool agree(const uint8_t peer[64], uint8_t out[32]);
+private:
+    void* alg_ = nullptr; void* key_ = nullptr;
+};
 
 // DPAPI, local-machine scope + a per-PC entropy key kept in an admin-only folder (sec fix 1). Not usable from WinPE.
 // dpapiProtect writes "SKP2"|blob when the entropy provider gives a key, else the old raw form.

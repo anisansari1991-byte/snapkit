@@ -268,6 +268,39 @@ bool ecdsaGenerate(uint8_t priv[96]) {
     return ok;
 }
 
+// ---------------------------------------------------------------- ECDH P-256 (sec fix 14)
+Ecdh::~Ecdh() {
+    if (key_) BCryptDestroyKey((BCRYPT_KEY_HANDLE)key_);
+    if (alg_) BCryptCloseAlgorithmProvider((BCRYPT_ALG_HANDLE)alg_, 0);
+}
+bool Ecdh::generate(uint8_t pub[64]) {
+    if (key_) { BCryptDestroyKey((BCRYPT_KEY_HANDLE)key_); key_ = nullptr; }
+    if (!alg_ && BCryptOpenAlgorithmProvider((BCRYPT_ALG_HANDLE*)&alg_, BCRYPT_ECDH_P256_ALGORITHM, nullptr, 0) != STATUS_SUCCESS) { alg_ = nullptr; return false; }
+    BCRYPT_KEY_HANDLE k = nullptr;
+    if (BCryptGenerateKeyPair((BCRYPT_ALG_HANDLE)alg_, &k, 256, 0) != STATUS_SUCCESS) return false;
+    if (BCryptFinalizeKeyPair(k, 0) != STATUS_SUCCESS) { BCryptDestroyKey(k); return false; }
+    uint8_t blob[sizeof(BCRYPT_ECCKEY_BLOB) + 64]; ULONG got = 0;
+    if (BCryptExportKey(k, nullptr, BCRYPT_ECCPUBLIC_BLOB, blob, sizeof(blob), &got, 0) != STATUS_SUCCESS || got != sizeof(blob)) { BCryptDestroyKey(k); return false; }
+    memcpy(pub, blob + sizeof(BCRYPT_ECCKEY_BLOB), 64);
+    key_ = k; return true;
+}
+bool Ecdh::agree(const uint8_t peer[64], uint8_t out[32]) {
+    if (!key_ || !alg_) return false;
+    uint8_t blob[sizeof(BCRYPT_ECCKEY_BLOB) + 64];
+    BCRYPT_ECCKEY_BLOB* h = (BCRYPT_ECCKEY_BLOB*)blob; h->dwMagic = BCRYPT_ECDH_PUBLIC_P256_MAGIC; h->cbKey = 32;
+    memcpy(blob + sizeof(BCRYPT_ECCKEY_BLOB), peer, 64);
+    BCRYPT_KEY_HANDLE pk = nullptr; BCRYPT_SECRET_HANDLE sec = nullptr; bool ok = false;
+    if (BCryptImportKeyPair((BCRYPT_ALG_HANDLE)alg_, nullptr, BCRYPT_ECCPUBLIC_BLOB, &pk, blob, sizeof(blob), 0) != STATUS_SUCCESS) return false;
+    if (BCryptSecretAgreement((BCRYPT_KEY_HANDLE)key_, pk, &sec, 0) == STATUS_SUCCESS) {
+        BCryptBuffer b{ (ULONG)((wcslen(BCRYPT_SHA256_ALGORITHM) + 1) * sizeof(wchar_t)), KDF_HASH_ALGORITHM, (PVOID)BCRYPT_SHA256_ALGORITHM };
+        BCryptBufferDesc d{ BCRYPTBUFFER_VERSION, 1, &b }; ULONG got = 0;
+        ok = BCryptDeriveKey(sec, BCRYPT_KDF_HASH, &d, out, 32, &got, 0) == STATUS_SUCCESS && got == 32;
+        BCryptDestroySecret(sec);
+    }
+    BCryptDestroyKey(pk);
+    return ok;
+}
+
 // ---------------------------------------------------------------- DPAPI
 // sec fix 1 (C1): machine-scope DPAPI alone lets ANY program on the PC unwrap a blob. New blobs are
 //   "SKP2" | CryptProtectData(machine scope, entropy = 32-byte per-PC key)

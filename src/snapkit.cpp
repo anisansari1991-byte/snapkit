@@ -9938,6 +9938,13 @@ static void cloudAfterSnapshot(const std::vector<std::wstring>&) {}
 // with a tag that only a console paired with this PC can recognise (no name, no version, no id), never a bigger
 // packet than the question, and at most 4 answers per second per address. A console changes a paired PC's stored
 // address only after that PC proved the pairing key at the new address.
+// sec fix 14 (audit M2, 2026-12-17): protocol SKLAN2. Pairing AND every command connection run an ephemeral ECDH P-256
+// exchange (Windows CNG). Pairing: kp = PBKDF2(code, transcript incl. both ECDH points), km = HMAC(SHA-256(ECDH
+// secret), kp): the proofs and the long-term key K come from km, so a recorded pairing gives nothing to guess against
+// (the ECDH secret is missing); only someone actively in the middle during the 10 minutes could try codes offline,
+// and the code is now 12 characters (60 bits: ABCD-EFGH-JKLM), out of reach. Session key = HMAC(K, transcript incl.
+// both ephemeral points + SHA-256 of the ephemeral ECDH secret): forward secrecy - a K stolen later cannot open
+// recorded sessions (restore passwords included). Pairings made by older versions (SKLAN1) must be made again.
 #if SKF_LAN
 #include <iphlpapi.h>
 static const wchar_t* LAN_TASK = L"SnapKit LAN Agent";
@@ -9982,7 +9989,7 @@ static bool lanSeal(LanSess& s, const std::string& plain, std::string& out) {
     skc::Gcm g; if (!g.setKey(s.key)) return false;
     uint8_t n[12], tag[16]; lanNonce(s.agent, s.sent++, n);
     out = plain.empty() ? std::string(" ") : plain;
-    if (!g.encrypt(n, "SKLAN1", 6, (uint8_t*)&out[0], out.size(), tag)) return false;
+    if (!g.encrypt(n, "SKLAN2", 6, (uint8_t*)&out[0], out.size(), tag)) return false;
     out.append((const char*)tag, 16); return true;
 }
 static bool lanOpen(LanSess& s, const std::string& in, std::string& plain) {
@@ -9990,12 +9997,15 @@ static bool lanOpen(LanSess& s, const std::string& in, std::string& plain) {
     skc::Gcm g; if (!g.setKey(s.key)) return false;
     uint8_t n[12]; lanNonce(!s.agent, s.got, n);
     plain = in.substr(0, in.size() - 16);
-    if (!g.decrypt(n, "SKLAN1", 6, (uint8_t*)&plain[0], plain.size(), (const uint8_t*)in.data() + in.size() - 16)) { plain.clear(); return false; }
+    if (!g.decrypt(n, "SKLAN2", 6, (uint8_t*)&plain[0], plain.size(), (const uint8_t*)in.data() + in.size() - 16)) { plain.clear(); return false; }
     ++s.got; return true;
 }
-static void lanSessKey(const uint8_t K[32], const std::string& cid, const std::string& aid, const std::string& nc, const std::string& na, uint8_t out[32]) {
-    lanMac(K, "SKLAN1-SESSION", cid + "|" + aid + "|" + nc + "|" + na, out);
+// sec fix 14: session key from the long-term key K AND the ephemeral ECDH secret of this connection (forward secrecy)
+static void lanSessKey(const uint8_t K[32], const std::string& tr, const uint8_t zh[32], uint8_t out[32]) {
+    lanMac(K, "SKLAN2-SESSION", tr + "|" + hexOf(zh, 32), out);
 }
+static bool lanPoint(const std::string& hex, uint8_t pt[64]) { std::vector<uint8_t> b; if (!lanHex(hex, 64) || !skc::hexDec(hex, b) || b.size() != 64) return false; memcpy(pt, b.data(), 64); return true; }
+static const size_t LAN_CODE_LEN = 12;     // sec fix 14: 12 characters = 60 bits (was 8 = 40 bits)
 static void lanTimeouts(SOCKET s, DWORD ms) { setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&ms, sizeof(ms)); setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&ms, sizeof(ms)); }
 static bool lanWsa() { static bool ok = false; if (!ok) { WSADATA w; ok = WSAStartup(MAKEWORD(2, 2), &w) == 0; } return ok; }
 
@@ -10246,23 +10256,28 @@ static void lanServe(SOCKET c, const std::string& ip) {
     lanTimeouts(c, 3000);                    // sec fix 13: 3 s to say who it is (was 20 s, one connection at a time)
     std::string f; if (!lanRecvFrame(c, f, 4096)) return;
     auto t = lanSplit(f, ' ');
-    if (t.size() < 2 || t[0] != "SKLAN1") return;
+    if (t.size() >= 2 && t[0] == "SKLAN1") { lanSendFrame(c, "SKLAN1 ERR update"); return; }   // a console with an older SnapKit
+    if (t.size() < 2 || t[0] != "SKLAN2") return;
     ClCfg cfg; std::string aid;
     { LanLock lk(&g_lanCs); clLoadKv(lanAgentPath(), cfg); aid = lanAgentId(cfg); }
-    if (t[1] == "PAIR" && t.size() >= 5 && lanHex(t[2], 16) && lanHex(t[3], 32)) {
-        std::wstring cname = lanUnhexS(t[4]);
+    uint8_t epkC[64], epkA[64], zh[32];
+    if (t[1] == "PAIR" && t.size() >= 6 && lanHex(t[2], 16) && lanHex(t[3], 32) && lanPoint(t[4], epkC)) {   // PAIR cid nc epkC name
+        std::wstring cname = lanUnhexS(t[5]);
         std::string code = cfg.get("code"); uint64_t exp = _strtoui64(cfg.get("code_exp").c_str(), nullptr, 10);
-        if (code.empty() || nowFt() > exp) { lanSendFrame(c, "SKLAN1 ERR nocode"); return; }
+        if (code.empty() || nowFt() > exp) { lanSendFrame(c, "SKLAN2 ERR nocode"); return; }
+        skc::Ecdh eph;
+        if (!eph.generate(epkA) || !eph.agree(epkC, zh)) { lanSendFrame(c, "SKLAN2 ERR key"); return; }
         std::string na = lanRand(32), salt = lanRand(16);
-        if (!lanSendFrame(c, "SKLAN1 PCHAL " + aid + " " + na + " " + salt + " " + lanHexS(lanName()))) return;
+        if (!lanSendFrame(c, "SKLAN2 PCHAL " + aid + " " + na + " " + salt + " " + hexOf(epkA, 64) + " " + lanHexS(lanName()))) return;
         lanTimeouts(c, 10000);               // the console computes PBKDF2 (slow PCs: about a second)
         std::string g; if (!lanRecvFrame(c, g, 4096)) return;
         auto p = lanSplit(g, ' ');
-        std::string tr = t[2] + "|" + aid + "|" + t[3] + "|" + na + "|" + salt;
-        uint8_t kp[32], want[32], got[32] = {0}; std::vector<uint8_t> gb2;
+        std::string tr = t[2] + "|" + aid + "|" + t[3] + "|" + na + "|" + salt + "|" + t[4] + "|" + hexOf(epkA, 64);
+        uint8_t kp[32], km[32], want[32], got[32] = {0}; std::vector<uint8_t> gb2;
         skc::pbkdf2(code.data(), code.size(), (const uint8_t*)tr.data(), tr.size(), LAN_PAIR_ITERS, kp, 32);
-        lanMac(kp, "SKLAN1-PAIR-C", tr, want);
-        bool ok = p.size() >= 3 && p[0] == "SKLAN1" && p[1] == "PPROOF" && skc::hexDec(p[2], gb2) && gb2.size() == 32;
+        lanMac(zh, "SKLAN2-PAIR", hexOf(kp, 32), km);       // the code alone is not enough: the ECDH secret is mixed in
+        lanMac(km, "SKLAN2-PAIR-C", tr, want);
+        bool ok = p.size() >= 3 && p[0] == "SKLAN2" && p[1] == "PPROOF" && skc::hexDec(p[2], gb2) && gb2.size() == 32;
         if (ok) { memcpy(got, gb2.data(), 32); ok = skc::ctEqual(want, got, 32); }
         LanLock lk(&g_lanCs);
         ClCfg cur; clLoadKv(lanAgentPath(), cur);   // re-read: the admin may have made a new code meanwhile
@@ -10271,25 +10286,29 @@ static void lanServe(SOCKET c, const std::string& ip) {
             if (tries >= 5) { cur.v.erase("code"); cur.v.erase("code_exp"); cur.v.erase("code_tries"); } else cur.v["code_tries"] = std::to_string(tries);
             lanSave(lanAgentPath(), cur);
             auditWrite(L"console", L"fail(73)", L"pairing with a wrong code from " + cname + L" (" + fromUtf8(ip) + L")" + (tries >= 5 ? L" - code cancelled after 5 tries" : L""));
-            lanSendFrame(c, "SKLAN1 ERR badcode"); SecureZeroMemory(kp, 32); Sleep(1000); return;
+            lanSendFrame(c, "SKLAN2 ERR badcode"); SecureZeroMemory(kp, 32); SecureZeroMemory(km, 32); SecureZeroMemory(zh, 32); Sleep(1000); return;
         }
-        uint8_t K[32], proofA[32]; lanMac(kp, "SKLAN1-KEY", tr, K); lanMac(kp, "SKLAN1-PAIR-A", tr, proofA);
+        uint8_t K[32], proofA[32]; lanMac(km, "SKLAN2-KEY", tr, K); lanMac(km, "SKLAN2-PAIR-A", tr, proofA);
         cur.v.erase("code"); cur.v.erase("code_exp"); cur.v.erase("code_tries");
-        cur.v["c." + t[2]] = hexOf(K, 32) + "|" + t[4] + "|" + std::to_string(nowFt());
+        cur.v["c." + t[2]] = hexOf(K, 32) + "|" + t[5] + "|" + std::to_string(nowFt()) + "|2";
         lanSave(lanAgentPath(), cur);
-        lanSendFrame(c, "SKLAN1 POK " + hexOf(proofA, 32) + " " + lanHexS(lanName()));
+        lanSendFrame(c, "SKLAN2 POK " + hexOf(proofA, 32) + " " + lanHexS(lanName()));
         auditWrite(L"console", L"ok", L"paired with office console " + cname + L" (" + fromUtf8(ip) + L")");
-        SecureZeroMemory(kp, 32); SecureZeroMemory(K, 32);
+        SecureZeroMemory(kp, 32); SecureZeroMemory(km, 32); SecureZeroMemory(K, 32); SecureZeroMemory(zh, 32);
         return;
     }
-    if (t[1] == "HELLO" && t.size() >= 4 && lanHex(t[2], 16) && lanHex(t[3], 32)) {
+    if (t[1] == "HELLO" && t.size() >= 5 && lanHex(t[2], 16) && lanHex(t[3], 32) && lanPoint(t[4], epkC)) {   // HELLO cid nc epkC
         std::string e = cfg.get(("c." + t[2]).c_str());
         auto ev = lanSplit(e, '|'); std::vector<uint8_t> K;
-        if (e.empty() || !skc::hexDec(ev[0], K) || K.size() != 32) { lanSendFrame(c, "SKLAN1 ERR unpaired"); return; }
+        if (e.empty() || !skc::hexDec(ev[0], K) || K.size() != 32) { lanSendFrame(c, "SKLAN2 ERR unpaired"); return; }
+        if (ev.size() < 4 || ev[3] != "2") { lanSendFrame(c, "SKLAN2 ERR repair"); return; }   // made by an older version: pair again
         std::wstring by = (ev.size() > 1 ? lanUnhexS(ev[1]) : L"?") + L" " + fromUtf8(ip);
+        skc::Ecdh eph;
+        if (!eph.generate(epkA) || !eph.agree(epkC, zh)) { lanSendFrame(c, "SKLAN2 ERR key"); return; }
         std::string na = lanRand(32);
-        if (!lanSendFrame(c, "SKLAN1 CHAL " + aid + " " + na)) return;
-        LanSess s; s.agent = true; lanSessKey(K.data(), t[2], aid, t[3], na, s.key);
+        if (!lanSendFrame(c, "SKLAN2 CHAL " + aid + " " + na + " " + hexOf(epkA, 64))) return;
+        LanSess s; s.agent = true; lanSessKey(K.data(), t[2] + "|" + aid + "|" + t[3] + "|" + na + "|" + t[4] + "|" + hexOf(epkA, 64), zh, s.key);
+        SecureZeroMemory(zh, 32);
         std::string ef, req;
         lanTimeouts(c, 5000);
         if (!lanRecvFrame(c, ef, 1u << 20)) return;
@@ -10307,7 +10326,7 @@ static void lanServe(SOCKET c, const std::string& ip) {
         SecureZeroMemory(s.key, 32); SecureZeroMemory(K.data(), K.size());
         return;
     }
-    lanSendFrame(c, "SKLAN1 ERR what");
+    lanSendFrame(c, "SKLAN2 ERR what");
 }
 struct LanConn { SOCKET s; std::string ip; uint32_t addr; };
 static volatile LONG g_lanActive = 0, g_lanServed = 0;
@@ -10384,7 +10403,7 @@ static int lanAgentRun(int tcpPort, int udpPort, int forSeconds) {
 }
 
 // ---- console side ----------------------------------------------------------------------------------------------
-struct LanPeer { std::string id, key; std::wstring name; std::string ip; int port = LAN_TCP; };
+struct LanPeer { std::string id, key; std::wstring name; std::string ip; int port = LAN_TCP; bool v2 = false; };
 static std::string lanConsoleId(ClCfg& c) {
     if (!lanHex(c.get("id"), 16)) { c.v["id"] = lanRand(16); lanSave(lanConsolePath(), c); }
     return c.get("id");
@@ -10394,12 +10413,12 @@ static std::vector<LanPeer> lanPeers(const ClCfg& c) {
     for (auto& kv : c.v) {
         if (kv.first.compare(0, 2, "a.") != 0) continue;
         auto f = lanSplit(kv.second, '|'); if (f.size() < 4) continue;
-        LanPeer p; p.id = kv.first.substr(2); p.key = f[0]; p.name = lanUnhexS(f[1]); p.ip = f[2]; p.port = atoi(f[3].c_str()); v.push_back(p);
+        LanPeer p; p.id = kv.first.substr(2); p.key = f[0]; p.name = lanUnhexS(f[1]); p.ip = f[2]; p.port = atoi(f[3].c_str()); p.v2 = f.size() > 4 && f[4] == "2"; v.push_back(p);
     }
     std::sort(v.begin(), v.end(), [](const LanPeer& a, const LanPeer& b) { return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0 || (_wcsicmp(a.name.c_str(), b.name.c_str()) == 0 && a.port < b.port); });
     return v;
 }
-static void lanPutPeer(ClCfg& c, const LanPeer& p) { c.v["a." + p.id] = p.key + "|" + lanHexS(p.name) + "|" + p.ip + "|" + std::to_string(p.port); }
+static void lanPutPeer(ClCfg& c, const LanPeer& p) { c.v["a." + p.id] = p.key + "|" + lanHexS(p.name) + "|" + p.ip + "|" + std::to_string(p.port) + (p.v2 ? "|2" : ""); }
 static int lanConnect(const std::string& ip, int port, SOCKET& s, std::wstring& why) {
     if (!lanWsa()) { why = L"Winsock"; return 71; }
     s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -10418,15 +10437,22 @@ static int lanConnect(const std::string& ip, int port, SOCKET& s, std::wstring& 
 }
 // one encrypted command to a paired PC; returns the remote result code, or 70 (not paired there) / 71 (cannot reach) / 72 (wrong key)
 static int lanCall(const std::string& cid, const LanPeer& p, const std::vector<std::string>& req, std::string& body, std::wstring& why) {
-    body.clear(); SOCKET s; if (int rc = lanConnect(p.ip, p.port, s, why)) return rc;
+    body.clear();
+    if (!p.v2) { why = L"this pairing was made by an older SnapKit - pair that PC again (stronger pairing since sec fix 14)"; return 70; }
+    SOCKET s; if (int rc = lanConnect(p.ip, p.port, s, why)) return rc;
     std::string nc = lanRand(32), f;
     int rc = 72;
-    if (lanSendFrame(s, "SKLAN1 HELLO " + cid + " " + nc) && lanRecvFrame(s, f, 4096)) {
+    skc::Ecdh eph; uint8_t epkC[64], epkA[64], zh[32];
+    if (!eph.generate(epkC)) { closesocket(s); why = L"cannot make a session key (Windows CNG)"; return 71; }
+    if (lanSendFrame(s, "SKLAN2 HELLO " + cid + " " + nc + " " + hexOf(epkC, 64)) && lanRecvFrame(s, f, 4096)) {
         auto t = lanSplit(f, ' ');
         if (t.size() >= 3 && t[1] == "ERR" && t[2] == "unpaired") { rc = 70; why = L"that PC does not know this console any more - pair it again"; }
-        else if (t.size() >= 4 && t[0] == "SKLAN1" && t[1] == "CHAL" && t[2] == p.id && lanHex(t[3], 32)) {
+        else if (t.size() >= 3 && t[1] == "ERR" && t[2] == "repair") { rc = 70; why = L"that PC needs a new pairing (stronger pairing since sec fix 14) - pair it again"; }
+        else if (t.size() >= 3 && t[1] == "ERR" && t[0] == "SKLAN1") { rc = 71; why = L"that PC runs an older SnapKit - update SnapKit there"; }
+        else if (t.size() >= 5 && t[0] == "SKLAN2" && t[1] == "CHAL" && t[2] == p.id && lanHex(t[3], 32) && lanPoint(t[4], epkA) && eph.agree(epkA, zh)) {
             std::vector<uint8_t> K; skc::hexDec(p.key, K);
-            LanSess ss; if (K.size() == 32) lanSessKey(K.data(), cid, p.id, nc, t[3], ss.key);
+            LanSess ss; if (K.size() == 32) lanSessKey(K.data(), cid + "|" + p.id + "|" + nc + "|" + t[3] + "|" + hexOf(epkC, 64) + "|" + t[4], zh, ss.key);
+            SecureZeroMemory(zh, 32);
             std::string r; for (size_t i = 0; i < req.size(); ++i) r += (i ? "\n" : "") + req[i];
             std::string e, in, plain;
             if (lanSeal(ss, r, e) && lanSendFrame(s, e) && lanRecvFrame(s, in, 64u << 20)) {
@@ -10434,9 +10460,10 @@ static int lanCall(const std::string& cid, const LanPeer& p, const std::vector<s
                 else why = L"the answer was not made with the pairing key (refused)";
             } else why = L"that PC refused the command: the pairing key does not match - pair it again";
             SecureZeroMemory(ss.key, 32);
-        } else if (t.size() >= 3 && t[1] == "CHAL") why = L"a different PC answers at " + fromUtf8(p.ip) + L" - scan again";
+        } else if (t.size() >= 3 && t[1] == "CHAL" && t[2] != p.id) why = L"a different PC answers at " + fromUtf8(p.ip) + L" - scan again";
+        else if (t.size() >= 2 && t[0] == "SKLAN2" && t[1] == "CHAL") why = L"that PC sent an invalid session key (refused)";
         else why = L"not a SnapKit agent at " + fromUtf8(p.ip);
-    } else { rc = 71; why = L"connection to " + fromUtf8(p.ip) + L" was closed"; }
+    } else { rc = 71; why = L"connection to " + fromUtf8(p.ip) + L" was closed (older SnapKit there? update it)"; }
     closesocket(s);
     return rc;
 }
@@ -10556,32 +10583,37 @@ static int cmdConsole(const std::vector<std::wstring>& a, const std::wstring& st
             return 71;
         }
         std::string code = lanNormCode(pos[2]);
-        if (code.size() != 8) { epr(L"ERROR: the pairing code has 8 letters/digits (like ABCD-EFGH), shown on that PC.\n"); return 73; }
+        if (code.size() != LAN_CODE_LEN) { epr(L"ERROR: the pairing code has 12 letters/digits (like ABCD-EFGH-JKLM), shown on that PC.\n"); return 73; }
         SOCKET s; if (int rc = lanConnect(ip, port, s, why)) { epr(L"ERROR: %ls\n", why.c_str()); return rc; }
         std::string nc = lanRand(32), f; int rc = 72;
-        if (lanSendFrame(s, "SKLAN1 PAIR " + cid + " " + nc + " " + lanHexS(lanName())) && lanRecvFrame(s, f, 4096)) {
+        skc::Ecdh eph; uint8_t epkC[64], epkA[64], zh[32];
+        if (!eph.generate(epkC)) { closesocket(s); epr(L"ERROR: cannot make a key (Windows CNG).\n"); return 71; }
+        if (lanSendFrame(s, "SKLAN2 PAIR " + cid + " " + nc + " " + hexOf(epkC, 64) + " " + lanHexS(lanName())) && lanRecvFrame(s, f, 4096)) {
             auto t = lanSplit(f, ' ');
-            if (t.size() >= 3 && t[1] == "ERR") { rc = 74; why = L"no pairing code is active on that PC - press \"Allow an office console\" there (or 'snapkit agent pair') and try within 10 minutes"; }
-            else if (t.size() >= 6 && t[1] == "PCHAL" && lanHex(t[2], 16) && lanHex(t[3], 32) && lanHex(t[4], 16)) {
-                std::string tr = cid + "|" + t[2] + "|" + nc + "|" + t[3] + "|" + t[4];
-                uint8_t kp[32], proof[32], wantA[32], K[32];
+            if (t.size() >= 3 && t[0] == "SKLAN1") { rc = 71; why = L"that PC runs an older SnapKit - update SnapKit there first"; }
+            else if (t.size() >= 3 && t[1] == "ERR" && t[2] == "nocode") { rc = 74; why = L"no pairing code is active on that PC - press \"Allow an office console\" there (or 'snapkit agent pair') and try within 10 minutes"; }
+            else if (t.size() >= 3 && t[1] == "ERR") { rc = 74; why = L"that PC refused the pairing (" + fromUtf8(t[2]) + L")"; }
+            else if (t.size() >= 7 && t[0] == "SKLAN2" && t[1] == "PCHAL" && lanHex(t[2], 16) && lanHex(t[3], 32) && lanHex(t[4], 16) && lanPoint(t[5], epkA) && eph.agree(epkA, zh)) {
+                std::string tr = cid + "|" + t[2] + "|" + nc + "|" + t[3] + "|" + t[4] + "|" + hexOf(epkC, 64) + "|" + t[5];
+                uint8_t kp[32], km[32], proof[32], wantA[32], K[32];
                 skc::pbkdf2(code.data(), code.size(), (const uint8_t*)tr.data(), tr.size(), LAN_PAIR_ITERS, kp, 32);
-                lanMac(kp, "SKLAN1-PAIR-C", tr, proof); lanMac(kp, "SKLAN1-PAIR-A", tr, wantA); lanMac(kp, "SKLAN1-KEY", tr, K);
+                lanMac(zh, "SKLAN2-PAIR", hexOf(kp, 32), km);
+                lanMac(km, "SKLAN2-PAIR-C", tr, proof); lanMac(km, "SKLAN2-PAIR-A", tr, wantA); lanMac(km, "SKLAN2-KEY", tr, K);
                 std::string g;
-                if (lanSendFrame(s, "SKLAN1 PPROOF " + hexOf(proof, 32)) && lanRecvFrame(s, g, 4096)) {
+                if (lanSendFrame(s, "SKLAN2 PPROOF " + hexOf(proof, 32)) && lanRecvFrame(s, g, 4096)) {
                     auto q = lanSplit(g, ' '); std::vector<uint8_t> pa;
                     if (q.size() >= 3 && q[1] == "POK" && skc::hexDec(q[2], pa) && pa.size() == 32 && skc::ctEqual(pa.data(), wantA, 32)) {
-                        LanPeer p; p.id = t[2]; p.key = hexOf(K, 32); p.name = lanUnhexS(t[5]); p.ip = ip; p.port = port; name = p.name;
+                        LanPeer p; p.id = t[2]; p.key = hexOf(K, 32); p.name = lanUnhexS(t[6]); p.ip = ip; p.port = port; p.v2 = true; name = p.name;
                         lanPutPeer(c, p); rc = lanSave(lanConsolePath(), c) ? 0 : 1;
                     } else if (q.size() >= 3 && q[2] == "badcode") { rc = 73; why = L"wrong pairing code (after 5 wrong tries the code is cancelled on that PC)"; }
                     else why = L"that PC did not prove the code";
                 } else { rc = 71; why = L"connection closed"; }
-                SecureZeroMemory(kp, 32); SecureZeroMemory(K, 32);
-            } else why = L"not a SnapKit agent";
+                SecureZeroMemory(kp, 32); SecureZeroMemory(km, 32); SecureZeroMemory(K, 32); SecureZeroMemory(zh, 32);
+            } else why = L"not a SnapKit agent (or an invalid key)";
         } else { rc = 71; why = L"connection closed"; }
         closesocket(s);
         if (rc) { epr(L"ERROR: %ls\n", why.c_str()); return rc; }
-        pr(L"Paired with %ls (%ls:%d). A shared key is stored encrypted on both PCs; everything between them is encrypted (AES-256-GCM).\n", name.c_str(), fromUtf8(ip).c_str(), port);
+        pr(L"Paired with %ls (%ls:%d). A shared key is stored encrypted on both PCs; every connection gets its own one-time key (ECDH P-256) and everything is encrypted (AES-256-GCM).\n", name.c_str(), fromUtf8(ip).c_str(), port);
         auditWrite(L"console", L"ok", L"paired with " + name + L" (" + fromUtf8(ip) + L")");
         return 0;
     }
@@ -10689,11 +10721,11 @@ static int cmdAgent(const std::vector<std::wstring>& a) {
     if (sub == L"run") return lanAgentRun(tcp, udp, pos.size() >= 2 ? _wtoi(pos[1].c_str()) : 0);
     if (sub == L"pair") {
         int mins = _wtoi(lanOpt(a, L"--minutes").c_str()); if (mins <= 0 || mins > 60) mins = 10;
-        uint8_t r[5]; skc::randomBytes(r, 5); std::string code = skc::base32Enc(r, 5);
+        uint8_t r[10]; skc::randomBytes(r, 10); std::string code = skc::base32Enc(r, 10).substr(0, LAN_CODE_LEN);   // sec fix 14: 60 bits
         ClCfg c; clLoadKv(lanAgentPath(), c); lanAgentId(c);
         c.v["code"] = code; c.v["code_exp"] = std::to_string(nowFt() + (uint64_t)mins * 60 * 10000000ull); c.v.erase("code_tries");
         if (!lanSave(lanAgentPath(), c)) { epr(L"ERROR: cannot save the pairing code.\n"); return 1; }
-        std::wstring shown = fromUtf8(code.substr(0, 4) + "-" + code.substr(4));
+        std::wstring shown = fromUtf8(code.substr(0, 4) + "-" + code.substr(4, 4) + "-" + code.substr(8));
         if (g_opt.tsv) pr(L"%ls\t%d\t%ls\n", shown.c_str(), mins, lanName().c_str());
         else pr(L"Pairing code for this PC (%ls):\n\n    %ls\n\nType it on the office console PC within %d minutes (Office console -> Add PC). It works once.\nPAIR-CODE: %ls\n", lanName().c_str(), shown.c_str(), mins, shown.c_str());
         auditWrite(L"console", L"ok", L"pairing code made on this PC");

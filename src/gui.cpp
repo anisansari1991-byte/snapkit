@@ -388,7 +388,7 @@ static const StrRow STRINGS[] = {
     {S_LC_REMOVE, L"Remove PC", L"إزالة الجهاز"},
     {S_LC_ALLOW, L"This PC: allow a console", L"هذا الجهاز: السماح لوحدة تحكم"},
     {S_LC_ADD_WHERE, L"Address of that PC (see Find PCs), like 192.168.1.20:", L"عنوان ذلك الجهاز (انظر البحث عن الأجهزة)، مثل 192.168.1.20:"},
-    {S_LC_ADD_CODE, L"Pairing code shown on that PC (like ABCD-EFGH):", L"رمز الإقران الظاهر على ذلك الجهاز (مثل ABCD-EFGH):"},
+    {S_LC_ADD_CODE, L"Pairing code shown on that PC (12 letters, like ABCD-EFGH-JKLM):", L"رمز الإقران الظاهر على ذلك الجهاز (12 حرفاً، مثل ABCD-EFGH-JKLM):"},
     {S_LC_ADD_HELP, L"On the other PC open SnapKit > Office PCs > This PC: allow a console. It shows a code for 10 minutes. Type that code here.",
      L"على الجهاز الآخر افتح SnapKit > أجهزة المكتب > هذا الجهاز: السماح لوحدة تحكم. سيظهر رمز لمدة 10 دقائق. اكتب ذلك الرمز هنا."},
     {S_LC_FOUND, L"SnapKit PCs found in this office", L"أجهزة SnapKit الموجودة في هذا المكتب"},
@@ -2476,6 +2476,8 @@ static int selftest(const std::wstring& logPath) {
                   ad.size() == 2 && ad[0] == L"10.0.0.7:47611" && sr[1][2] == T(S_LC_YES) && std::wstring(T(S_LC_ADD_WHERE)).find(L"192.168.1.20") != std::wstring::npos &&
                   (lang == 0 || (*STRINGS[S_LC_AGENT_OFF].ar && *STRINGS[S_LC_AGENT_OFF_CONFIRM].ar && *STRINGS[S_LC_NEWPC].ar)));
         }
+        check((std::wstring(L"sec14: Add PC asks for the 12-character pairing code (ABCD-EFGH-JKLM) - ") + L_).c_str(),
+              std::wstring(T(S_LC_ADD_CODE)).find(L"ABCD-EFGH-JKLM") != std::wstring::npos && std::wstring(T(S_LC_ADD_CODE)).find(L"12") != std::wstring::npos);
         DestroyWindow(d);
     }
     {
