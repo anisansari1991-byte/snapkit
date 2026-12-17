@@ -33,6 +33,8 @@
 #include <cstdarg>
 #include <cstdlib>
 #include <cwctype>
+#include <commdlg.h>   // gui pass 2: "Browse..." for a Windows ISO
+#include <shlobj.h>    // gui pass 2: Start menu + desktop shortcut
 #include "setup_res.h"
 #include "sk_crypto.h"
 #include "sk_build.h"   // sec fix 4 (H4): the banner says "TEST BUILD" in a TEST build; release builds show nothing extra
@@ -78,15 +80,66 @@ static void outw(const wchar_t* fmt, ...) {
     }
 }
 #define wprintf outw
+// ---- gui pass 2: setup wizard window (English + Arabic live switch, RTL, credit) ------------------------------
+// A double-clicked SnapKitSetup.exe asks its questions in one simple window instead of the console. /silent, /dryrun,
+// /update ... stay as they were; /text keeps the old console questions. The answers become the same values a deploy
+// config gives (Protect, Store, DailyTime, LicenseKey, /winre), so the install steps below are unchanged.
+static bool g_wizard = false;      // the answers came from the wizard window (messages at the end in a window too)
+static int  g_wlang = 0;           // 0 English, 1 Arabic
+enum WzId { W_TITLE, W_INTRO, W_DRIVES, W_WHERE, W_AUTO, W_OTHER, W_DAILY, W_DAILY_NONE, W_KEY, W_ISO, W_BROWSE, W_INSTALL, W_CANCEL,
+            W_LANG, W_WARN, W_CONFIRM, W_NEED_DRIVE, W_BAD_TIME, W_NEED_LETTER, W_BAD_LETTER, W_DONE, W_FAILED, W_NO_WINRE, W_CREDIT, W_COUNT };
+struct WzText { int id; const wchar_t* en; const wchar_t* ar; };
+static const WzText WZ[] = {
+    {W_TITLE, L"SnapKit Setup", L"إعداد SnapKit"},
+    {W_INTRO, L"SnapKit takes snapshots of your drives so you can bring the PC back to an earlier day. Answer these questions and press Install.",
+              L"يأخذ SnapKit لقطات لأقراصك حتى تتمكن من إعادة الجهاز إلى يوم سابق. أجب عن هذه الأسئلة ثم اضغط تثبيت."},
+    {W_DRIVES, L"Drives to protect:", L"الأقراص المراد حمايتها:"},
+    {W_WHERE, L"Where should snapshots be kept?", L"أين تُحفظ اللقطات؟"},
+    {W_AUTO, L"Automatic (recommended): a hidden part of the hard disk, or the other disk on PCs with two disks",
+             L"تلقائي (موصى به): جزء مخفي من القرص الصلب، أو القرص الآخر في الأجهزة ذات القرصين"},
+    {W_OTHER, L"Another drive (second hard disk or USB hard disk):", L"قرص آخر (قرص صلب ثانٍ أو قرص USB خارجي):"},
+    {W_DAILY, L"Daily automatic snapshot at (HH:MM, 24-hour):", L"لقطة تلقائية يومية في الساعة (HH:MM، بنظام 24 ساعة):"},
+    {W_DAILY_NONE, L"No daily snapshot", L"بدون لقطة يومية"},
+    {W_KEY, L"Activation key (empty = 15-day free trial):", L"مفتاح التفعيل (فارغ = تجربة مجانية لمدة 15 يوماً):"},
+    {W_ISO, L"Windows ISO or USB (only if this PC has no Windows Recovery):", L"ملف ISO أو USB لويندوز (فقط إذا لم يكن في الجهاز استرداد ويندوز):"},
+    {W_BROWSE, L"Browse...", L"استعراض..."},
+    {W_INSTALL, L"Install", L"تثبيت"},
+    {W_CANCEL, L"Cancel", L"إلغاء"},
+    {W_LANG, L"العربية", L"English"},
+    {W_WARN, L"Setup makes a small hidden part on the disk and adds \"SnapKit Restore\" to the start menu of the PC. Back up important files first and suspend BitLocker.",
+             L"ينشئ الإعداد جزءاً مخفياً صغيراً على القرص ويضيف \"SnapKit Restore\" إلى قائمة بدء تشغيل الجهاز. انسخ ملفاتك المهمة احتياطياً أولاً وأوقف BitLocker مؤقتاً."},
+    {W_CONFIRM, L"Install SnapKit now?\n\nProtect: %ls\nSnapshots: %ls\nDaily snapshot: %ls", L"هل تريد تثبيت SnapKit الآن؟\n\nالحماية: %ls\nاللقطات: %ls\nاللقطة اليومية: %ls"},
+    {W_NEED_DRIVE, L"Choose at least one drive to protect.", L"اختر قرصاً واحداً على الأقل لحمايته."},
+    {W_BAD_TIME, L"The time is not valid. Use HH:MM, for example 20:00 or 07:30.", L"الوقت غير صحيح. استخدم HH:MM، مثل 20:00 أو 07:30."},
+    {W_NEED_LETTER, L"Choose the other drive for snapshots.", L"اختر القرص الآخر لحفظ اللقطات."},
+    {W_BAD_LETTER, L"Snapshots must go to a drive that is not being protected. Choose another drive.", L"يجب حفظ اللقطات على قرص غير محمي. اختر قرصاً آخر."},
+    {W_DONE, L"SnapKit is installed.\n\nOpen \"SnapKit\" from the Start menu or the desktop to take a snapshot or restore. If Windows does not start, choose \"SnapKit Restore\" when the PC starts.",
+             L"تم تثبيت SnapKit.\n\nافتح \"SnapKit\" من قائمة ابدأ أو سطح المكتب لأخذ لقطة أو للاستعادة. إذا لم يبدأ ويندوز، اختر \"SnapKit Restore\" عند تشغيل الجهاز."},
+    {W_FAILED, L"Setup could not finish (code %d). The black window behind this message shows what happened.",
+               L"تعذر إكمال الإعداد (الرمز %d). تعرض النافذة السوداء خلف هذه الرسالة ما حدث."},
+    {W_NO_WINRE, L"This PC has no Windows Recovery image, which the start-up restore needs.\n\nChoose a Windows ISO file now? (A Windows USB or DVD in the drive also works.)\n\nNo = stop setup.",
+                 L"لا يحتوي هذا الجهاز على صورة استرداد ويندوز، وهي لازمة للاستعادة عند بدء التشغيل.\n\nهل تريد اختيار ملف ISO لويندوز الآن؟ (يعمل أيضاً USB أو DVD لويندوز في المحرك.)\n\nلا = إيقاف الإعداد."},
+    {W_CREDIT, L"Developed by Anis Ansari  -  anis.ansari1991@gmail.com", L"تطوير: Anis Ansari  -  anis.ansari1991@gmail.com"},
+};
+static const wchar_t* WT(int id) { return g_wlang ? WZ[id].ar : WZ[id].en; }
+static wstring WF(int id, ...) { wchar_t b[2048]; va_list a; va_start(a, id); vswprintf(b, 2048, WT(id), a); va_end(a); return b; }
+static UINT wzMb() { return g_wlang ? (MB_RTLREADING | MB_RIGHT) : 0; }
+static void wzFinishBox(int code) {
+    if (!g_wizard) return;
+    wstring t = code == 0 ? wstring(WT(W_DONE)) : WF(W_FAILED, code);
+    t += L"\n\n"; t += WT(W_CREDIT);
+    MessageBoxW(nullptr, t.c_str(), WT(W_TITLE), (code == 0 ? MB_ICONINFORMATION : MB_ICONERROR) | MB_SETFOREGROUND | wzMb());
+}
 static void pauseI() { if (!g_silent) system("pause"); }
 static void cleanupWork();
 static int finish(int code) {
     cleanupWork();
     if (g_silent || g_dry) wprintf(L"SnapKit Setup finished with exit code %d.\n", code);
     if (g_logf) { fclose(g_logf); g_logf = nullptr; }
+    wzFinishBox(code);   // gui pass 2
     return code;
 }
-static int cfgFail() { wprintf(L"  ! Setup stopped: fix the deploy config and run it again (exit code 10).\n"); return finish(10); }
+static int cfgFail() { wprintf(g_wizard ? L"  ! Setup stopped: an answer was not valid (see above).\n" : L"  ! Setup stopped: fix the deploy config and run it again (exit code 10).\n"); return finish(10); }
 static wstring trimW(const wstring& s) {
     size_t a = 0, b = s.size();
     while (a < b && iswspace(s[a])) a++;
@@ -704,10 +757,24 @@ static bool findWinREAnywhere(const wstring& work, wstring& wimOut, bool& reDisa
     return false;
 }
 
+static bool wzBrowseIso(HWND owner, wstring& path) {   // gui pass 2
+    wchar_t f[MAX_PATH * 2] = {0};
+    OPENFILENAMEW of{}; of.lStructSize = sizeof(of); of.hwndOwner = owner; of.lpstrFile = f; of.nMaxFile = MAX_PATH * 2;
+    of.lpstrFilter = L"Windows ISO / WIM / ESD\0*.iso;*.wim;*.esd\0All files\0*.*\0\0"; of.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
+    if (!GetOpenFileNameW(&of)) return false;
+    path = f; return true;
+}
+static bool wzAskIso() {
+    if (MessageBoxW(nullptr, WT(W_NO_WINRE), WT(W_TITLE), MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND | wzMb()) != IDYES) return false;
+    wstring p; if (!wzBrowseIso(nullptr, p)) return false;
+    g_winreArg = p; return true;
+}
 static bool buildFromWinRE(const wstring& work, const wstring& exeName, wstring& wimOut, wstring& sdiOut) {
     wprintf(L"\n[2/4] Building the SnapKit Restore system from this PC's Windows Recovery image...\n");
     wstring src; bool reOff = false;
-    if (!findWinREAnywhere(work, src, reOff)) {
+    bool found = findWinREAnywhere(work, src, reOff);
+    if (!found && g_wizard && wzAskIso()) found = findWinREAnywhere(work, src, reOff);   // gui pass 2: choose a Windows ISO in a window
+    if (!found) {
         wprintf(L"  ! No Windows Recovery image (winre.wim) was found on this PC, and no Windows disc / USB / ISO was given.\n"
                 L"    What you can do (any one):\n"
                 L"      - run again with a Windows ISO:  SnapKitSetup.exe /winre D:\\Windows.iso   (a Windows USB or DVD in the drive works too)\n"
@@ -1096,6 +1163,224 @@ static int doUpdate(wstring dir) {
     return irc;
 }
 
+// ---- gui pass 2: the wizard window ------------------------------------------------------------------------------
+struct WzState {
+    std::vector<wchar_t> letters;   // fixed drives that can be protected (NTFS)
+    std::vector<bool> protect;      // checked
+    std::vector<wchar_t> others;    // drives that can hold snapshots (not FAT)
+    int where = 0;                  // 0 automatic, 1 another drive
+    int other = -1;                 // index in others
+    wstring daily = L"20:00"; bool noDaily = false; wstring key, iso;
+};
+enum { WZ_LANG = 100, WZ_AUTO = 101, WZ_OTHER = 102, WZ_COMBO = 103, WZ_DAILY = 104, WZ_NODAILY = 105, WZ_KEY = 106, WZ_ISO = 107, WZ_BROWSE = 108, WZ_CREDIT = 109, WZ_DRIVE0 = 120 };
+static WzState g_wz; static HWND g_wzWnd = nullptr; static HFONT g_wzFont = nullptr; static int g_wzResult = 0; static bool g_wzDone = false;
+static void wzScanDrives(WzState& st) {
+    wchar_t win[MAX_PATH] = {0}; GetWindowsDirectoryW(win, MAX_PATH);
+    for (wchar_t c = L'C'; c <= L'Z'; c++) {
+        wchar_t root[4] = { c, L':', L'\\', 0 }; UINT t = GetDriveTypeW(root);
+        if (t != DRIVE_FIXED && t != DRIVE_REMOVABLE) continue;
+        wchar_t fs[32] = {0}; if (!GetVolumeInformationW(root, nullptr, 0, nullptr, nullptr, nullptr, fs, 32)) continue;
+        if (_wcsnicmp(fs, L"FAT", 3) == 0) continue;
+        st.others.push_back(c);
+        if (t == DRIVE_FIXED && _wcsicmp(fs, L"NTFS") == 0) { st.letters.push_back(c); st.protect.push_back(towupper(win[0]) == c); }
+    }
+}
+// answers -> the same values a deploy config gives; returns -1 when fine, else the W_ message to show
+static int wzToCfg(const WzState& st, std::map<wstring, wstring>& cfg, wstring& winre) {
+    wstring prot;
+    for (size_t i = 0; i < st.letters.size() && i < st.protect.size(); i++) if (st.protect[i]) { if (!prot.empty()) prot += L","; prot += st.letters[i]; prot += L":"; }
+    if (prot.empty()) return W_NEED_DRIVE;
+    wstring store = L"auto";
+    if (st.where == 1) {
+        if (st.other < 0 || st.other >= (int)st.others.size()) return W_NEED_LETTER;
+        wchar_t c = st.others[(size_t)st.other];
+        if (prot.find(c) != wstring::npos) return W_BAD_LETTER;
+        store = wstring(1, c);
+    }
+    wstring daily = L"N";
+    if (!st.noDaily) {
+        unsigned hh = 99, mm = 99; wchar_t extra = 0;
+        if (swscanf(st.daily.c_str(), L"%u:%u%lc", &hh, &mm, &extra) != 2 || hh > 23 || mm > 59) return W_BAD_TIME;
+        wchar_t b[8]; swprintf(b, 8, L"%02u:%02u", hh, mm); daily = b;
+    }
+    cfg[L"protect"] = prot; cfg[L"store"] = store; cfg[L"dailytime"] = daily;
+    wstring k; for (wchar_t c : st.key) if (c > L' ') k += c;
+    if (!k.empty()) cfg[L"licensekey"] = k;
+    wstring iso = st.iso; while (!iso.empty() && (iso.back() == L' ' || iso.back() == L'"')) iso.pop_back(); while (!iso.empty() && (iso[0] == L' ' || iso[0] == L'"')) iso.erase(0, 1);
+    if (!iso.empty()) winre = iso;
+    return -1;
+}
+static HWND wzCtl(HWND p, const wchar_t* cls, const wstring& t, DWORD style, int x, int y, int w, int h, int id) {
+    HWND c = CreateWindowExW(g_wlang ? WS_EX_LAYOUTRTL : 0, cls, t.c_str(), WS_CHILD | WS_VISIBLE | style, x, y, w, h, p, (HMENU)(INT_PTR)id, GetModuleHandleW(nullptr), nullptr);
+    SendMessageW(c, WM_SETFONT, (WPARAM)g_wzFont, TRUE); return c;
+}
+static wstring wzText(HWND h) { int n = GetWindowTextLengthW(h); wstring s(n + 1, 0); GetWindowTextW(h, &s[0], n + 1); s.resize(n); return s; }
+static void wzRead(HWND w) {
+    for (size_t i = 0; i < g_wz.letters.size(); i++) g_wz.protect[i] = SendDlgItemMessageW(w, WZ_DRIVE0 + (int)i, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    g_wz.where = SendDlgItemMessageW(w, WZ_OTHER, BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0;
+    g_wz.other = (int)SendDlgItemMessageW(w, WZ_COMBO, CB_GETCURSEL, 0, 0);
+    g_wz.daily = wzText(GetDlgItem(w, WZ_DAILY)); g_wz.noDaily = SendDlgItemMessageW(w, WZ_NODAILY, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    g_wz.key = wzText(GetDlgItem(w, WZ_KEY)); g_wz.iso = wzText(GetDlgItem(w, WZ_ISO));
+}
+static void wzBuild(HWND w) {   // (re)creates every control in the current language
+    for (HWND c = GetWindow(w, GW_CHILD); c; c = GetWindow(w, GW_CHILD)) DestroyWindow(c);
+    LONG_PTR ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
+    SetWindowLongPtrW(w, GWL_EXSTYLE, g_wlang ? (ex | WS_EX_LAYOUTRTL) : (ex & ~(LONG_PTR)WS_EX_LAYOUTRTL));
+    SetWindowTextW(w, WT(W_TITLE));
+    const int W = 600; int y = 12;
+    wzCtl(w, L"BUTTON", WT(W_LANG), WS_TABSTOP, W - 112, y, 100, 28, WZ_LANG);
+    wzCtl(w, L"STATIC", WT(W_INTRO), 0, 12, y, W - 136, 48, -1); y += 56;
+    wzCtl(w, L"STATIC", WT(W_DRIVES), 0, 12, y, W - 24, 20, -1); y += 22;
+    for (size_t i = 0; i < g_wz.letters.size() && i < 12; i++) {
+        wchar_t t[8] = { g_wz.letters[i], L':', 0 };
+        HWND b = wzCtl(w, L"BUTTON", t, WS_TABSTOP | BS_AUTOCHECKBOX, 24 + (int)(i % 6) * 90, y + (int)(i / 6) * 26, 80, 24, WZ_DRIVE0 + (int)i);
+        SendMessageW(b, BM_SETCHECK, g_wz.protect[i] ? BST_CHECKED : BST_UNCHECKED, 0);
+    }
+    y += g_wz.letters.size() > 6 ? 58 : 32;
+    wzCtl(w, L"STATIC", WT(W_WHERE), 0, 12, y, W - 24, 20, -1); y += 22;
+    HWND ra = wzCtl(w, L"BUTTON", WT(W_AUTO), WS_TABSTOP | WS_GROUP | BS_AUTORADIOBUTTON | BS_MULTILINE, 24, y, W - 36, 36, WZ_AUTO); y += 40;
+    HWND ro = wzCtl(w, L"BUTTON", WT(W_OTHER), WS_TABSTOP | BS_AUTORADIOBUTTON, 24, y, 360, 24, WZ_OTHER);
+    HWND cb = wzCtl(w, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, 392, y - 2, 120, 200, WZ_COMBO);
+    for (wchar_t c : g_wz.others) { wchar_t t[4] = { c, L':', 0 }; SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)t); }
+    if (g_wz.other >= 0) SendMessageW(cb, CB_SETCURSEL, g_wz.other, 0);
+    SendMessageW(g_wz.where ? ro : ra, BM_SETCHECK, BST_CHECKED, 0); y += 36;
+    wzCtl(w, L"STATIC", WT(W_DAILY), 0, 12, y + 3, 380, 20, -1);
+    wzCtl(w, L"EDIT", g_wz.daily, WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, 392, y, 80, 24, WZ_DAILY);
+    HWND nd = wzCtl(w, L"BUTTON", WT(W_DAILY_NONE), WS_TABSTOP | BS_AUTOCHECKBOX, 24, y + 28, 360, 24, WZ_NODAILY);
+    SendMessageW(nd, BM_SETCHECK, g_wz.noDaily ? BST_CHECKED : BST_UNCHECKED, 0); y += 62;
+    wzCtl(w, L"STATIC", WT(W_KEY), 0, 12, y, W - 24, 20, -1); y += 22;
+    wzCtl(w, L"EDIT", g_wz.key, WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, 12, y, W - 24, 24, WZ_KEY); y += 34;
+    wzCtl(w, L"STATIC", WT(W_ISO), 0, 12, y, W - 24, 20, -1); y += 22;
+    wzCtl(w, L"EDIT", g_wz.iso, WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, 12, y, W - 144, 24, WZ_ISO);
+    wzCtl(w, L"BUTTON", WT(W_BROWSE), WS_TABSTOP, W - 124, y - 1, 112, 26, WZ_BROWSE); y += 36;
+    wzCtl(w, L"STATIC", WT(W_WARN), 0, 12, y, W - 24, 52, -1); y += 58;
+    wzCtl(w, L"STATIC", WT(W_CREDIT), 0, 12, y + 6, W - 284, 20, WZ_CREDIT);
+    wzCtl(w, L"BUTTON", WT(W_INSTALL), WS_TABSTOP | BS_DEFPUSHBUTTON, W - 264, y, 120, 32, IDOK);
+    wzCtl(w, L"BUTTON", WT(W_CANCEL), WS_TABSTOP, W - 136, y, 120, 32, IDCANCEL); y += 44;
+    RECT r{0, 0, W, y}; AdjustWindowRectEx(&r, WS_CAPTION | WS_SYSMENU, FALSE, 0);
+    SetWindowPos(w, nullptr, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER);
+    InvalidateRect(w, nullptr, TRUE);
+}
+static LRESULT CALLBACK wzProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
+    if (m == WM_CLOSE) { g_wzResult = 0; g_wzDone = true; return 0; }
+    if (m == WM_COMMAND && HIWORD(wp) == BN_CLICKED) {
+        int id = LOWORD(wp);
+        if (id == WZ_LANG) { wzRead(w); g_wlang = 1 - g_wlang; wzBuild(w); return 0; }
+        if (id == WZ_BROWSE) { wstring p; if (wzBrowseIso(w, p)) SetDlgItemTextW(w, WZ_ISO, p.c_str()); return 0; }
+        if (id == IDCANCEL) { g_wzResult = 0; g_wzDone = true; return 0; }
+        if (id == IDOK) {
+            wzRead(w);
+            std::map<wstring, wstring> cfg; wstring winre;
+            int bad = wzToCfg(g_wz, cfg, winre);
+            if (bad >= 0) { MessageBoxW(w, WT(bad), WT(W_TITLE), MB_ICONWARNING | wzMb()); return 0; }
+            wstring where = cfg[L"store"] == L"auto" ? wstring(WT(W_AUTO)) : cfg[L"store"] + L":";
+            wstring daily = cfg[L"dailytime"] == L"N" ? wstring(WT(W_DAILY_NONE)) : cfg[L"dailytime"];
+            wstring q = WF(W_CONFIRM, cfg[L"protect"].c_str(), where.c_str(), daily.c_str()) + L"\n\n" + WT(W_WARN);
+            if (MessageBoxW(w, q.c_str(), WT(W_TITLE), MB_YESNO | MB_ICONQUESTION | wzMb()) != IDYES) return 0;
+            for (auto& kv : cfg) g_cfg[kv.first] = kv.second;
+            if (!winre.empty()) g_winreArg = winre;
+            g_wzResult = 1; g_wzDone = true; return 0;
+        }
+    }
+    if (m == WM_CTLCOLORSTATIC && (HWND)lp == GetDlgItem(w, WZ_CREDIT)) { HDC dc = (HDC)wp; SetTextColor(dc, RGB(90, 90, 90)); SetBkMode(dc, TRANSPARENT); return (LRESULT)GetSysColorBrush(COLOR_BTNFACE); }
+    return DefWindowProcW(w, m, wp, lp);
+}
+static HWND wzCreate(bool show) {
+    WNDCLASSW wc{}; wc.lpfnWndProc = wzProc; wc.hInstance = GetModuleHandleW(nullptr); wc.lpszClassName = L"SnapKitSetupWizard";
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW); wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1); wc.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
+    RegisterClassW(&wc);
+    if (!g_wzFont) { NONCLIENTMETRICSW nm{}; nm.cbSize = sizeof(nm); SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(nm), &nm, 0); g_wzFont = CreateFontIndirectW(&nm.lfMessageFont); }
+    HWND w = CreateWindowExW(0, wc.lpszClassName, WT(W_TITLE), WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, CW_USEDEFAULT, CW_USEDEFAULT, 640, 640, nullptr, nullptr, wc.hInstance, nullptr);
+    if (!w) return nullptr;
+    wzBuild(w);
+    if (show) {
+        RECT r; GetWindowRect(w, &r); int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+        SetWindowPos(w, HWND_TOP, (sw - (r.right - r.left)) / 2, (sh - (r.bottom - r.top)) / 2, 0, 0, SWP_NOSIZE);
+        ShowWindow(w, SW_SHOW); SetForegroundWindow(w);
+    }
+    return w;
+}
+// returns true = install with the answers (g_cfg filled), false = cancelled
+static bool setupWizard() {
+    wzScanDrives(g_wz);
+    LANGID ui = GetUserDefaultUILanguage(); if (PRIMARYLANGID(ui) == LANG_ARABIC) g_wlang = 1;
+    HWND con = GetConsoleWindow(); if (con) ShowWindow(con, SW_MINIMIZE);
+    g_wzWnd = wzCreate(true); if (!g_wzWnd) { if (con) ShowWindow(con, SW_RESTORE); return false; }
+    MSG msg; g_wzDone = false;
+    while (!g_wzDone && GetMessageW(&msg, nullptr, 0, 0) > 0) { if (!IsDialogMessageW(g_wzWnd, &msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); } }
+    DestroyWindow(g_wzWnd); g_wzWnd = nullptr;
+    if (con) ShowWindow(con, SW_RESTORE);
+    return g_wzResult == 1;
+}
+// SnapKitSetup.exe /wizardtest <log>: builds the window in English and Arabic without showing it and checks it (CI)
+static int wizardSelftest(const wstring& logPath) {
+    FILE* f = _wfopen(logPath.c_str(), L"wb"); int fails = 0, n = 0;
+    auto put = [&](bool ok, const wstring& name) { ++n; if (!ok) ++fails; std::string u = toUtf8W(wstring(ok ? L"PASS  " : L"FAIL  ") + name + L"\r\n"); if (f) { fwrite(u.data(), 1, u.size(), f); fflush(f); } };
+    if (f) fwrite("\xEF\xBB\xBF", 1, 3, f);
+    bool tbl = sizeof(WZ) / sizeof(WZ[0]) == W_COUNT;
+    for (int i = 0; tbl && i < W_COUNT; i++) {
+        if (WZ[i].id != i || !*WZ[i].en || !*WZ[i].ar) tbl = false;
+        bool arabic = false; for (const wchar_t* c = WZ[i].ar; *c; c++) if (*c >= 0x0600 && *c <= 0x06FF) arabic = true;
+        if (i != W_LANG && !arabic) tbl = false;
+    }
+    put(tbl, L"gui2: wizard text table complete (English + Arabic)");
+    g_wz = WzState(); g_wz.letters = { L'C', L'D' }; g_wz.protect = { true, false }; g_wz.others = { L'C', L'D', L'E' };
+    for (int lang = 0; lang < 2; lang++) {
+        g_wlang = lang; const wchar_t* L_ = lang ? L" - Arabic" : L" - English";
+        HWND w = wzCreate(false);
+        bool rtl = w && (GetWindowLongPtrW(w, GWL_EXSTYLE) & WS_EX_LAYOUTRTL) != 0;
+        put(w && rtl == (lang == 1) && wzText(w) == WT(W_TITLE), wstring(L"gui2: wizard window, title, right-to-left only in Arabic") + L_);
+        bool ctl = w && GetDlgItem(w, WZ_DRIVE0) && GetDlgItem(w, WZ_DRIVE0 + 1) && GetDlgItem(w, WZ_AUTO) && GetDlgItem(w, WZ_OTHER) && GetDlgItem(w, WZ_COMBO) &&
+                   GetDlgItem(w, WZ_DAILY) && GetDlgItem(w, WZ_NODAILY) && GetDlgItem(w, WZ_KEY) && GetDlgItem(w, WZ_ISO) && GetDlgItem(w, WZ_BROWSE) && GetDlgItem(w, IDOK) && GetDlgItem(w, IDCANCEL);
+        put(ctl && wzText(GetDlgItem(w, IDOK)) == WT(W_INSTALL) && SendDlgItemMessageW(w, WZ_DRIVE0, BM_GETCHECK, 0, 0) == BST_CHECKED && wzText(GetDlgItem(w, WZ_DAILY)) == L"20:00",
+            wstring(L"gui2: drives, where, daily time, key, Windows ISO + Browse, Install / Cancel") + L_);
+        wstring cr = w ? wzText(GetDlgItem(w, WZ_CREDIT)) : L"";
+        put(cr.find(L"Anis Ansari") != wstring::npos && cr.find(L"anis.ansari1991@gmail.com") != wstring::npos, wstring(L"gui2: credit line + email") + L_);
+        put(w && wzText(GetDlgItem(w, WZ_LANG)) == (lang ? L"English" : WZ[W_LANG].en), wstring(L"gui2: language button offers the other language") + L_);
+        if (w) {   // live switch keeps the answers
+            SetDlgItemTextW(w, WZ_DAILY, L"21:15"); SendDlgItemMessageW(w, WZ_DRIVE0 + 1, BM_SETCHECK, BST_CHECKED, 0);
+            SendMessageW(w, WM_COMMAND, MAKEWPARAM(WZ_LANG, BN_CLICKED), (LPARAM)GetDlgItem(w, WZ_LANG));
+            bool kept = wzText(GetDlgItem(w, WZ_DAILY)) == L"21:15" && SendDlgItemMessageW(w, WZ_DRIVE0 + 1, BM_GETCHECK, 0, 0) == BST_CHECKED && g_wlang == 1 - lang &&
+                        ((GetWindowLongPtrW(w, GWL_EXSTYLE) & WS_EX_LAYOUTRTL) != 0) == (g_wlang == 1);
+            put(kept, wstring(L"gui2: live language switch keeps the answers and flips right-to-left") + L_);
+            g_wlang = lang; DestroyWindow(w);
+            g_wz.daily = L"20:00"; g_wz.protect = { true, false };
+        }
+    }
+    g_wlang = 0;
+    {   std::map<wstring, wstring> c; wstring wr; WzState a = g_wz;
+        int r = wzToCfg(a, c, wr);
+        put(r == -1 && c[L"protect"] == L"C:" && c[L"store"] == L"auto" && c[L"dailytime"] == L"20:00" && !c.count(L"licensekey") && wr.empty(), L"gui2: answers -> Protect=C: Store=auto DailyTime=20:00 (trial)");
+        a.protect = { true, true }; a.where = 1; a.other = 2; a.noDaily = true; a.key = L" ABCD-EFGH "; a.iso = L"\"D:\\Win10.iso\"";
+        c.clear(); r = wzToCfg(a, c, wr);
+        put(r == -1 && c[L"protect"] == L"C:,D:" && c[L"store"] == L"E" && c[L"dailytime"] == L"N" && c[L"licensekey"] == L"ABCD-EFGH" && wr == L"D:\\Win10.iso", L"gui2: answers -> two drives, other drive E, no daily, key, Windows ISO");
+        WzState b = g_wz; b.protect = { false, false }; c.clear(); put(wzToCfg(b, c, wr) == W_NEED_DRIVE, L"gui2: no drive chosen -> message");
+        b = g_wz; b.daily = L"25:00"; put(wzToCfg(b, c, wr) == W_BAD_TIME, L"gui2: bad time -> message");
+        b = g_wz; b.daily = L"7:5"; c.clear(); put(wzToCfg(b, c, wr) == -1 && c[L"dailytime"] == L"07:05", L"gui2: time 7:5 -> 07:05");
+        b = g_wz; b.where = 1; b.other = -1; put(wzToCfg(b, c, wr) == W_NEED_LETTER, L"gui2: other drive not chosen -> message");
+        b = g_wz; b.where = 1; b.other = 0; put(wzToCfg(b, c, wr) == W_BAD_LETTER, L"gui2: snapshots on a protected drive -> message");
+    }
+    put(WF(W_FAILED, 3).find(L"3") != wstring::npos && WF(W_CONFIRM, L"C:", L"E:", L"20:00").find(L"E:") != wstring::npos, L"gui2: end / confirm messages carry their values");
+    std::string sum = std::to_string(n) + " checks, " + std::to_string(fails) + " failure(s)\r\n";
+    if (f) { fwrite(sum.data(), 1, sum.size(), f); fclose(f); }
+    return fails;
+}
+// Start menu + desktop shortcut "SnapKit" (gui pass 2: a non-technical user finds the app)
+static void makeShortcuts(const wstring& skdir) {
+    CoInitialize(nullptr);
+    for (int csidl : { CSIDL_COMMON_PROGRAMS, CSIDL_COMMON_DESKTOPDIRECTORY }) {
+        wchar_t dir[MAX_PATH] = {0}; if (FAILED(SHGetFolderPathW(nullptr, csidl, nullptr, 0, dir))) continue;
+        IShellLinkW* sl = nullptr;
+        if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, (void**)&sl))) continue;
+        wstring exe = skdir + L"\\SnapKit.exe";
+        sl->SetPath(exe.c_str()); sl->SetWorkingDirectory(skdir.c_str()); sl->SetIconLocation(exe.c_str(), 0);
+        sl->SetDescription(L"SnapKit - snapshot & restore. Developed by Anis Ansari - anis.ansari1991@gmail.com");
+        IPersistFile* pf = nullptr;
+        if (SUCCEEDED(sl->QueryInterface(IID_IPersistFile, (void**)&pf))) { wstring lnk = wstring(dir) + L"\\SnapKit.lnk"; pf->Save(lnk.c_str(), TRUE); pf->Release(); }
+        sl->Release();
+    }
+    CoUninitialize();
+}
 int wmain(int argc, wchar_t** argv) {
     SetConsoleTitleW(L"SnapKit Setup");
     {   // sec fix 2: DLLs only from System32 (Windows 7 without KB2533623: unchanged), and cmd / child programs never look
@@ -1105,7 +1390,7 @@ int wmain(int argc, wchar_t** argv) {
         SetEnvironmentVariableW(L"NoDefaultCurrentDirectoryInExePath", L"1");
     }
     // ---- 0.6 switches: /silent /config <file> /log <file> /dryrun /makeconfig <file> /help ----
-    wstring cfgPath, logPath, makeCfg, buildImg, updDir; bool help = false, update = false, refreshImg = false;
+    wstring cfgPath, logPath, makeCfg, buildImg, updDir; bool help = false, update = false, refreshImg = false, textMode = false;
     for (int i = 1; i < argc; i++) {
         wstring a = lowerW(argv[i]);
         if (!a.empty() && a[0] == L'-') a[0] = L'/';
@@ -1119,6 +1404,8 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"/update") { update = true; g_silent = true; }
         else if (a == L"/refreshimage") { refreshImg = true; g_silent = true; }   // sec fix 9: only the restore system
         else if (a == L"/dir" && i + 1 < argc) updDir = argv[++i];
+        else if (a == L"/text") textMode = true;                                      // gui pass 2: old console questions
+        else if (a == L"/wizardtest" && i + 1 < argc) return wizardSelftest(argv[++i]);   // gui pass 2: CI check of the wizard window
         else if (a == L"/help" || a == L"/?" || a == L"/h") help = true;
         else { fwprintf(stdout, L"Unknown option: %ls  (SnapKitSetup.exe /help)\n", argv[i]); return 10; }
     }
@@ -1145,6 +1432,7 @@ int wmain(int argc, wchar_t** argv) {
                 L"  SnapKitSetup.exe /refreshimage [/dir folder] [/log file]   only bring the SnapKit Restore system\n"
                 L"      (boot entry) up to this version; the old one is kept if anything fails (/update does this too)\n"
                 L"  SnapKitSetup.exe /winre <iso|wim|esd|drive>  use this Windows disc / USB / image when the PC has no Windows Recovery\n"
+                L"  SnapKitSetup.exe /text   ask the questions in this console window instead of the setup window (English only)\n"
                 L"  SnapKitSetup.exe /buildimage <folder>    only build the restore system (boot.wim + boot.sdi) from this PC's\n"
                 L"      Windows Recovery image into <folder> (nothing is installed)\n"
                 L"  /dryrun  check the config and show what would be done, change nothing\n"
@@ -1236,6 +1524,14 @@ int wmain(int argc, wchar_t** argv) {
         return finish(refreshAndTell(dir));
     }
 
+    // gui pass 2: a double-clicked setup asks in a window (English + Arabic); /text keeps the console questions
+    // (only when typed answers would come from a console: answers piped in by a script or a test keep the console questions)
+    if (!g_silent && !g_dry && !textMode && GetFileType(GetStdHandle(STD_INPUT_HANDLE)) == FILE_TYPE_CHAR) {
+        if (!setupWizard()) { wprintf(L"Cancelled.\n"); return finish(0); }
+        g_wizard = true; g_silent = true;   // the answers are in g_cfg now, like a deploy config; no console pauses
+        g_cfg[L"_yes"] = L"YES";
+        wprintf(L"Answers from the setup window: Protect=%ls  Store=%ls  DailyTime=%ls\n", g_cfg[L"protect"].c_str(), g_cfg[L"store"].c_str(), g_cfg[L"dailytime"].c_str());
+    }
     // ---- questions --------------------------------------------------------------------
     auto usedGBof = [](wchar_t L, uint64_t* freeOut) -> uint64_t {
         ULARGE_INTEGER fr{}, tot{};
@@ -1424,6 +1720,8 @@ int wmain(int argc, wchar_t** argv) {
     wstring skdir = pfd; if (skdir.find(L'%') != wstring::npos) { ExpandEnvironmentStringsW(L"%ProgramFiles%", pfd, MAX_PATH); skdir = pfd; }
     skdir += L"\\SnapKit";
     if (_wcsicmp(daily.c_str(), L"N") != 0) run(pf + skdir + L"\\schedule-daily.cmd\" " + daily + L"\"");
+    makeShortcuts(skdir);   // gui pass 2: "SnapKit" in the Start menu and on the desktop
+    wprintf(L"  Shortcut \"SnapKit\" added to the Start menu and the desktop.\n");
     // sec fix 7 (H5): no certificate is trusted any more (install.cmd already removed the old one with "snapkit cert-clean")
     // 0.7: optional activation (the 15-day trial already started in install.cmd; it never restarts on a reinstall)
     {

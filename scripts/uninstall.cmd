@@ -20,6 +20,9 @@ if not exist "%EXE%" for %%S in (Root TrustedPublisher) do certutil -delstore %%
 netsh advfirewall firewall delete rule name="SnapKit LAN Agent" >nul 2>&1
 for %%T in ("SnapKit Daily Snapshot" "SnapKit Weekly Verify" "SnapKit Health Check" "SnapKit LAN Agent" "SnapKit Online Check") do schtasks /delete /f /tn %%T >nul 2>&1
 reg delete "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SnapKit" /f >nul 2>&1
+rem gui pass 2: the "SnapKit" shortcuts made by setup (Start menu + desktop)
+del /f /q "%ProgramData%\Microsoft\Windows\Start Menu\Programs\SnapKit.lnk" >nul 2>&1
+if defined PUBLIC del /f /q "%PUBLIC%\Desktop\SnapKit.lnk" >nul 2>&1
 if exist "%ProgramData%\SnapKit" rmdir /s /q "%ProgramData%\SnapKit"
 cd /d "%SystemRoot%\System32"
 rmdir /s /q "%ProgramFiles%\SnapKit"
