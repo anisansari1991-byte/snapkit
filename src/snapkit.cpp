@@ -11038,20 +11038,27 @@ static const int LIC_RC_ENDED = 80, LIC_RC_CLOCK = 81, LIC_RC_BADKEY = 82, LIC_R
                  LIC_RC_CAP = 86, LIC_RC_CHANGED = 87;
 
 static bool licTestBuild() { return SK_LIC_MASTER_IS_TEST != 0; }
-static std::wstring licTestEnv(const wchar_t* name) {          // test-only switches: ignored by release builds
-    if (!licTestBuild()) return L"";
+// sec fix 20 (audit M9): the licence test switches (trial bypass, clock shift, fake SMBIOS / disk serial, caps, tag) exist
+// only in TEST builds. In a release build they are compiled out: their names and the bypass marker file name are not in the
+// program, so there is nothing to find or switch on. (Offline licensing limits that stay: see product/docs/LICENSING-SECURITY.md.)
+#if SK_LIC_MASTER_IS_TEST
+static std::wstring licTestEnv(const wchar_t* name) {          // test-only switches
     wchar_t b[1024] = {0}; DWORD n = GetEnvironmentVariableW(name, b, 1024);
     return (n && n < 1024) ? std::wstring(b) : L"";
 }
-static bool licTestEnvSet(const wchar_t* name) { if (!licTestBuild()) return false; wchar_t b[4]; SetLastError(0); return GetEnvironmentVariableW(name, b, 4) > 0 || GetLastError() != ERROR_ENVVAR_NOT_FOUND; }
+static bool licTestEnvSet(const wchar_t* name) { wchar_t b[4]; SetLastError(0); return GetEnvironmentVariableW(name, b, 4) > 0 || GetLastError() != ERROR_ENVVAR_NOT_FOUND; }
 static bool licBypass() {                                       // CI only: the other feature tests run without trial limits
-    if (!licTestBuild()) return false;
     std::wstring e = licTestEnv(L"SK_LIC_TEST_BYPASS");
     if (e == L"1") return true;
     if (e == L"0") return false;
     wchar_t sd[8] = L"C:"; GetEnvironmentVariableW(L"SystemDrive", sd, 8);
     return fileExists(std::wstring(sd) + L"\\snapkit-lic-test-bypass.txt");
 }
+#else
+#define licTestEnv(name) std::wstring()
+#define licTestEnvSet(name) false
+static bool licBypass() { return false; }
+#endif
 static std::wstring licTag() { return licTestEnv(L"SK_LIC_TEST_TAG"); }
 static uint64_t licNow() {
     FILETIME ft; GetSystemTimeAsFileTime(&ft);
