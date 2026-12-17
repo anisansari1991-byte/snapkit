@@ -4534,6 +4534,61 @@ static bool skPwWeak(const std::wstring& pw) {
     kinds = lo + up + di + ot;
     return pw.size() < 12 && kinds <= 1;
 }
+
+// sec fix 17 (audit M6): a vendor reset code could be replayed by writing an old reset.req back. Now the 8-byte nonce
+// inside the request code (the part the vendor signs) is hash("SKRESET2" | install id | salt | verifier | rounds |
+// change counter | day | r), where r is a random secret kept only in reset.req next to the request. reset-apply
+// recomputes it from the CURRENT password file: after any password change (set / clear / reset - each also bumps the
+// counter kept in auth.dat) an old code no longer matches. The day is inside the hash too, so a request is valid for 7
+// days only, and the hashes of used requests are kept (reset.used, last 32) so the same code never works twice.
+// The request code keeps its 19-byte form, so the vendor tool (skreset) is unchanged.
+static uint32_t skAuthCounter(const SkAuth& a) { uint32_t c; memcpy(&c, a.reserved, 4); return c; }
+static void skAuthBump(SkAuth& a) { uint32_t c = skAuthCounter(a) + 1; memcpy(a.reserved, &c, 4); }
+static uint32_t skToday() { FILETIME f; GetSystemTimeAsFileTime(&f); uint64_t t = (uint64_t)f.dwHighDateTime << 32 | f.dwLowDateTime; return (uint32_t)(t / 864000000000ull) - 145731u; }   // days since 2000-01-01
+static uint8_t g_resetR[8]; static uint32_t g_resetDay = 0;
+static void skResetMix(const SkAuth& a, const uint8_t r[8], uint32_t day, uint8_t out[8]) {
+    uint32_t cnt = skAuthCounter(a);
+    skc::Sha256 h; h.update("SKRESET2", 8); h.update(a.installId, 8); h.update(a.salt, 16); h.update(a.verifier, 32); h.update(&a.iters, 4);
+    h.update(&cnt, 4); h.update(&day, 4); h.update(r, 8);
+    uint8_t d[32]; h.final(d); memcpy(out, d, 8);
+}
+static bool skResetNonce(const SkAuth& a, uint8_t nonce[8]) {
+    if (!skc::randomBytes(g_resetR, 8)) return false;
+    g_resetDay = skToday(); skResetMix(a, g_resetR, g_resetDay, nonce); return true;
+}
+static bool skResetWrite(const std::wstring& path, const uint8_t req[19]) {   // request 19 + r 8 + day 4
+    uint8_t b[31]; memcpy(b, req, 19); memcpy(b + 19, g_resetR, 8); memcpy(b + 27, &g_resetDay, 4);
+    bool ok = writeBytes(path, b, sizeof(b)); SecureZeroMemory(b, sizeof(b)); return ok;
+}
+static bool skResetRead(const std::wstring& path, std::vector<uint8_t>& req) {
+    std::vector<uint8_t> b;
+    if (!readBytes(path, b, 64) || b.size() != 31) return false;
+    memcpy(g_resetR, b.data() + 19, 8); memcpy(&g_resetDay, b.data() + 27, 4);
+    req.assign(b.begin(), b.begin() + 19); SecureZeroMemory(b.data(), b.size());
+    return true;
+}
+static int skResetBound(const uint8_t req[19]) {
+    SkAuth a;
+    if (!loadAuth(a)) { epr(L"ERROR: no password file found.\n"); return 22; }
+    uint8_t want[8]; skResetMix(a, g_resetR, g_resetDay, want);
+    if (memcmp(req + 1, a.installId, 8) != 0 || !skc::ctEqual(want, req + 9, 8)) {
+        epr(L"ERROR: this reset code belongs to an older request: the restore password was changed since. Run 'snapkit reset-request' again.\n");
+        auditWrite(L"reset-apply", L"fail(22)", L"old reset code refused (password changed since the request)");
+        return 22;
+    }
+    uint32_t today = skToday();
+    if (g_resetDay > today + 1 || today - g_resetDay > 7) {
+        epr(L"ERROR: this reset request is older than 7 days. Run 'snapkit reset-request' again and send the new code.\n");
+        auditWrite(L"reset-apply", L"fail(22)", L"expired reset request refused");
+        return 22;
+    }
+    uint8_t h[32]; skc::sha256(req, 19, h); std::string hx = skc::hexEnc(h, 16);
+    std::wstring uf = pdDir() + L"\\reset.used"; auto used = readLines(uf);
+    for (auto& u : used) if (toUtf8(trim(u)) == hx) { epr(L"ERROR: this reset code was already used.\n"); auditWrite(L"reset-apply", L"fail(22)", L"reset code used twice refused"); return 22; }
+    used.push_back(fromUtf8(hx)); if (used.size() > 32) used.erase(used.begin(), used.end() - 32);
+    writeLines(uf, used);
+    return 0;
+}
 static int diskNumberOf(const std::wstring& volPathOrLetter) {
     std::wstring raw = rawVolumePath(volPathOrLetter);
     HANDLE h = CreateFileW(raw.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
@@ -4680,7 +4735,7 @@ static int cmdPassword(const std::wstring& sub) {
         verifierOf(kek, a.verifier);
         if (!skc::wrapKey(kek, mk, "SKMK-PW", a.mkByPw)) die(L"wrap (password)");
         SecureZeroMemory(kek, 32); SecureZeroMemory(mk, 32);
-        a.flags |= AF_PASSWORD;
+        a.flags |= AF_PASSWORD; skAuthBump(a);
         saveAuth(a);
         updateSnapshotSlots(a);
         pr(L"Restore password set. It is now needed for restore and delete (also in the boot restore menu).\n");
@@ -4689,7 +4744,7 @@ static int cmdPassword(const std::wstring& sub) {
     if (sub == L"clear") {
         if (!set) { pr(L"No restore password is set.\n"); return 0; }
         if (int rc = requirePassword(L"clearing the password")) return rc;
-        a.flags &= ~AF_PASSWORD; memset(a.verifier, 0, 32); memset(a.mkByPw, 0, 60); memset(a.salt, 0, 16); a.iters = 0;
+        a.flags &= ~AF_PASSWORD; memset(a.verifier, 0, 32); memset(a.mkByPw, 0, 60); memset(a.salt, 0, 16); a.iters = 0; skAuthBump(a);
         saveAuth(a);
         updateSnapshotSlots(a);
         pr(L"Restore password removed.\n");
@@ -4707,15 +4762,15 @@ static int cmdResetRequest() {
     SkAuth a;
     if (!loadAuth(a) || !(a.flags & AF_PASSWORD)) { epr(L"No restore password is set - nothing to reset.\n"); return 1; }
     uint8_t req[19]; req[0] = 1; memcpy(req + 1, a.installId, 8);
-    if (!skc::randomBytes(req + 9, 8)) die(L"random");
+    if (!skResetNonce(a, req + 9)) die(L"random");   // sec fix 17: nonce = hash(password state, counter, day, secret r)
     uint8_t h[32]; skc::sha256(req, 17, h); req[17] = h[0]; req[18] = h[1];
     std::wstring pd = pdDir(); CreateDirectoryW(pd.c_str(), nullptr);
-    if (!writeBytes(pd + L"\\reset.req", req, 19)) die(L"write reset.req");
+    if (!skResetWrite(pd + L"\\reset.req", req)) die(L"write reset.req");
     std::string code = skc::group(skc::base32Enc(req, 19));
     pr(L"Request code: %ls\n", fromUtf8(code).c_str());
     pr(L"Send this code to Anis Ansari (anis.ansari1991@gmail.com). You will get a reset code back;\n"
        L"then run:  snapkit reset-apply <reset code> [--new <new password>]\n"
-       L"Only the newest request code is valid.\n");
+       L"Only the newest request code is valid, for 7 days, and only until the password is changed.\n");
 #if SK_RESET_PUBKEY_IS_TEST
     pr(L"NOTE: this build uses the TEST reset key (CI build).\n");
 #endif
@@ -4724,12 +4779,12 @@ static int cmdResetRequest() {
 static int cmdResetApply(const std::wstring& code) {
     std::wstring pd = pdDir();
     std::vector<uint8_t> req, sig, pub;
-    if (!readBytes(pd + L"\\reset.req", req) || req.size() != 19) { epr(L"ERROR: no pending reset request. Run 'snapkit reset-request' first.\n"); return 22; }
+    if (!skResetRead(pd + L"\\reset.req", req)) { epr(L"ERROR: no pending reset request (or one made by an older SnapKit). Run 'snapkit reset-request' first.\n"); return 22; }
     if (!skc::base32Dec(toUtf8(code), sig) || sig.size() != 64) { epr(L"ERROR: the reset code is not valid (wrong length or characters).\n"); return 22; }
     if (!skc::hexDec(SK_RESET_PUBKEY_HEX, pub) || pub.size() != 64) { epr(L"ERROR: bad built-in reset key.\n"); return 22; }
     uint8_t h[32]; resetHash(req.data(), h);
     if (!skc::ecdsaVerify(pub.data(), h, sig.data())) { epr(L"ERROR: the reset code is not valid for this PC's request code.\n"); return 22; }
-    DeleteFileW((pd + L"\\reset.req").c_str());         // single use
+    DeleteFileW((pd + L"\\reset.req").c_str()); if (int brc = skResetBound(req.data())) return brc;   // single use; sec fix 17: same state, not expired, not used
     SkAuth a;
     if (!loadAuth(a)) { epr(L"ERROR: no password file found.\n"); return 22; }
     uint8_t mk[32]; bool haveMk = mkByRecovery(a, mk);
@@ -4754,7 +4809,7 @@ static int cmdResetApply(const std::wstring& code) {
         a.flags &= ~AF_PASSWORD; memset(a.verifier, 0, 32); memset(a.mkByPw, 0, 60); memset(a.salt, 0, 16); a.iters = 0;
     }
     if (!haveMk && !isZero(a.mkId, 8)) epr(L"WARNING: the recovery key of this PC was not found - encrypted snapshots still need the OLD password.\n");
-    SecureZeroMemory(mk, 32);
+    SecureZeroMemory(mk, 32); skAuthBump(a);
     saveAuth(a);
     if (haveMk) updateSnapshotSlots(a);
     pr(setNew ? L"Reset done: new restore password set.\n" : L"Reset done: restore password removed.\n");
