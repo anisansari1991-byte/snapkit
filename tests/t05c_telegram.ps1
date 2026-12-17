@@ -32,10 +32,10 @@ $s = Sent; Result 'alert: failed snapshot sent to Telegram' ($s.Count -gt $c0 -a
 New-Item -ItemType Directory -Force 'S:\tgtest' | Out-Null
 Run $sk @('telegram','store','S:\tgtest') | Out-Null; Run $sk @('telegram','drives','T:') | Out-Null
 $ups = @(
-  @{ update_id = 101; message = @{ chat = @{ id = 4242 }; text = '/status 246813' } },
-  @{ update_id = 102; message = @{ chat = @{ id = 4242 }; text = '/status 1111' } },
-  @{ update_id = 103; message = @{ chat = @{ id = 9999 }; text = '/status 246813' } },
-  @{ update_id = 104; message = @{ chat = @{ id = 4242 }; text = '/snapshot 246813' } })
+  @{ update_id = 101; message = @{ message_id = 7; from = @{ id = 4242 }; chat = @{ id = 4242; type = 'private' }; text = '/status 246813' } },
+  @{ update_id = 102; message = @{ message_id = 7; from = @{ id = 4242 }; chat = @{ id = 4242; type = 'private' }; text = '/status 1111' } },
+  @{ update_id = 103; message = @{ message_id = 8; from = @{ id = 9999 }; chat = @{ id = 9999; type = 'private' }; text = '/status 246813' } },
+  @{ update_id = 104; message = @{ message_id = 7; from = @{ id = 4242 }; chat = @{ id = 4242; type = 'private' }; text = '/snapshot 246813' } })
 $ups | ConvertTo-Json -Depth 5 | Set-Content "$md\updates.json" -Encoding utf8
 $c0 = (Sent).Count
 $r = Run $sk @('telegram','listen','90') $null 300
@@ -48,8 +48,8 @@ $a = Run $sk @('audit','12','--tsv'); Result 'telegram commands recorded in the 
 $r = Run $sk @('telegram','listen','8') $null 60; $s2 = @(Sent | Select-Object -Skip ($c0 + $s.Count))
 Result 'updates are not handled twice (offset kept)' ($s2.Count -eq 0)
 # 5 wrong PINs lock the commands
-$ups = 201..206 | ForEach-Object { @{ update_id = $_; message = @{ chat = @{ id = 4242 }; text = '/status 0000' } } }
-$ups += @{ update_id = 207; message = @{ chat = @{ id = 4242 }; text = '/status 246813' } }
+$ups = 201..206 | ForEach-Object { @{ update_id = $_; message = @{ message_id = 7; from = @{ id = 4242 }; chat = @{ id = 4242; type = 'private' }; text = '/status 0000' } } }
+$ups += @{ update_id = 207; message = @{ message_id = 7; from = @{ id = 4242 }; chat = @{ id = 4242; type = 'private' }; text = '/status 246813' } }
 $ups | ConvertTo-Json -Depth 5 | Set-Content "$md\updates.json" -Encoding utf8
 $c1 = (Sent).Count; Run $sk @('telegram','listen','20') $null 120 | Out-Null; $s3 = @(Sent | Select-Object -Skip $c1)
 Result '5 wrong PINs lock the commands for 15 minutes (even the right PIN then)' (($s3 | Where-Object { $_.text -match 'locked for 15 minutes' }).Count -ge 1 -and ($s3 | Where-Object { $_.text -match 'snapshot\(s\)' }).Count -eq 0)
