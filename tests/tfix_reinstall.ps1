@@ -20,10 +20,13 @@ $G = $free[0]; $H = $free[1]
 Copy-Item (Join-Path $bin 'SnapKitSetup.exe') "$ri\s\SnapKitSetup.exe" -Force
 [IO.File]::WriteAllBytes("$ri\s\boot.wim", [byte[]](1..64)); [IO.File]::WriteAllBytes("$ri\s\boot.sdi", [byte[]](1..64))
 function RiDisk($path) { (Get-Disk | Where-Object { $_.Location -eq $path } | Select-Object -First 1).Number }
-function RiParts($dn) { @(Get-Partition -DiskNumber $dn -ErrorAction SilentlyContinue | Sort-Object Offset) }
+function RiParts($dn) { Update-HostStorageCache -ErrorAction SilentlyContinue; @(Get-Partition -DiskNumber $dn -ErrorAction SilentlyContinue | Sort-Object Offset) }
+function RiIsExt($p) { $p.MbrType -eq 5 -or $p.MbrType -eq 15 }
+# drive letter of the store volume right now (WMI, not the Storage cache)
+function RiStoreLetter { @(Get-CimInstance Win32_Volume | Where-Object { $_.Label -eq 'SNAPSTORE' -and $_.DriveLetter }).Count }
 function RiShow($dn, $why) { foreach ($p in (RiParts $dn)) { Log ("  disk $dn ($why): #{0} {1} type={2} mbr={3} off={4:N0} MB size={5:N0} MB letter={6}" -f $p.PartitionNumber, $p.Type, $p.Type, $p.MbrType, ($p.Offset / 1MB), ($p.Size / 1MB), $p.DriveLetter) } }
 function RiSize($L) { (Get-Partition -DriveLetter $L).Size }
-function RiStoreParts($dn) { @(RiParts $dn | Where-Object { $_.MbrType -eq 0x27 -or ((Get-Volume -Partition $_ -ErrorAction SilentlyContinue).FileSystemLabel -eq 'SNAPSTORE') }) }
+function RiStoreParts($dn) { @(RiParts $dn | Where-Object { -not (RiIsExt $_) -and ($_.MbrType -eq 0x27 -or ((Get-Volume -Partition $_ -ErrorAction SilentlyContinue).FileSystemLabel -eq 'SNAPSTORE')) }) }
 function RiSetup($ini, $tag) {
     $ini | Set-Content "$ri\$tag.ini" -Encoding ascii
     return (Run "$ri\s\SnapKitSetup.exe" @('/silent', '/config', "$ri\$tag.ini", '/log', "$logs\ri-$tag.log") $null 1200)
@@ -47,7 +50,12 @@ Result 'ri A1: first install exit 0, store = a new primary partition (shrunk fro
 $l = Run $ipe @('list', '--store', 'auto')
 $snapA = SnapNum $l.out 'First snapshot after install'
 Result 'ri A1: first snapshot taken into the hidden store' ($snapA -ne $null) "n=$snapA"
-# the 4th primary partition (like the Recovery partition of the VM) in the space left at the end of the disk
+# the 4th primary partition (like the Recovery partition of the VM): the store took the whole free end of the disk, so it
+# is made 1500 MB smaller first (temporary letter), then the "recovery" partition goes into that space
+$sg = ((Run $ipe @('store-part', 'find', '--tsv')).out -split "`t")[1]
+$R = $free[2]
+Run 'mountvol.exe' @("${R}:", $sg) | Out-Null
+DiskPart @("select volume $R", "shrink desired=1500", "remove letter=$R") | Out-Null
 DiskPart @("select disk $dA", "create partition primary", "format fs=ntfs label=AREC quick") | Out-Null
 Start-Sleep 2
 RiShow $dA 'with the 4th partition'
@@ -65,7 +73,7 @@ RiShow $dA 'after reinstall'
 Result 'ri A3: reinstall on the full 4-partition disk succeeds (exit 0)' ($r.code -eq 0) "exit $($r.code)"
 Result 'ri A3: EN + AR line "Found the SnapKit snapshot store from an earlier install - using it again (1 snapshots kept)"' ($r.out -match 'Found the SnapKit snapshot store from an earlier install - using it again \(1 snapshots kept\)' -and $r.out -match 'تم العثور على مخزن لقطات SnapKit من تثبيت سابق') ''
 Result 'ri A3: no new partition, data drive NOT shrunk, nothing tried to shrink' ((RiParts $dA).Count -eq 4 -and (RiStoreParts $dA).Count -eq 1 -and (RiSize $G) -eq $sizeA1 -and $r.out -notmatch 'Shrinking|shrunk the volume|No usable free extent') "size $sizeA1 -> $(RiSize $G)"
-Result 'ri A3: store hidden again (no drive letter)' (-not ((RiStoreParts $dA)[0].DriveLetter -match '[A-Z]')) ''
+Result 'ri A3: store hidden again (no drive letter)' ((RiStoreLetter) -eq 0) ''
 $l = Run $ipe @('list', '--store', 'auto')
 $old = SnapNum $l.out 'First snapshot after install'
 $cnt = @($l.out -split "`n" | Where-Object { $_ -match 'First snapshot after install' }).Count
@@ -110,15 +118,15 @@ $iniB = "[SnapKit]`r`nProtect=$H`r`nStore=hidden`r`nStoreGB=2`r`nDailyTime=none`
 $sizeB0 = RiSize $H
 $r = RiSetup $iniB 'b1'
 RiShow $dB 'after install'
-$types = @(RiParts $dB | ForEach-Object { $_.Type })
+$ext = @(RiParts $dB | Where-Object { RiIsExt $_ }).Count
 $f = Run $ipe @('store-part', 'find', '--tsv')
-Result 'ri B1: install exit 0, store = logical drive in a new extended partition' ($r.code -eq 0 -and $types -contains 'Extended' -and $types -contains 'Logical' -and $f.out -match "^found\t.*\tlogical") "exit $($r.code) types=$($types -join ',')"
+Result 'ri B1: install exit 0, store = logical drive in a new extended partition' ($r.code -eq 0 -and $ext -eq 1 -and $f.out -match "^found\t.*\tlogical") "exit $($r.code) extended=$ext"
 Result 'ri B1: first snapshot taken into the logical store' ((Run $ipe @('list', '--store', 'auto')).out -match 'First snapshot after install') ''
 $sizeB1 = RiSize $H
 $r = Run 'cmd.exe' @('/c', "$ip\uninstall.cmd", '/delete-snapshots') $null 900
 RiShow $dB 'after uninstall /delete-snapshots'
-$types = @(RiParts $dB | ForEach-Object { $_.Type })
-Result 'ri B2: delete removes the logical store AND the empty extended partition' ((RiParts $dB).Count -eq 3 -and $types -notcontains 'Extended' -and $types -notcontains 'Logical') "types=$($types -join ',')"
+$ext = @(RiParts $dB | Where-Object { RiIsExt $_ }).Count
+Result 'ri B2: delete removes the logical store AND the empty extended partition' ((RiParts $dB).Count -eq 3 -and $ext -eq 0 -and (RiStoreParts $dB).Count -eq 0) "parts=$((RiParts $dB).Count) extended=$ext"
 Result 'ri B2: data drive got the space back' ((RiSize $H) -gt $sizeB1 + 1GB -and $r.out -match 'got the space back') "size $sizeB1 -> $(RiSize $H)"
 
 # ---- C. 4 primary partitions and no SnapKit store: stop before shrinking, plain message

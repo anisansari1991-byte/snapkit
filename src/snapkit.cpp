@@ -5371,6 +5371,24 @@ static wchar_t spFreeLetter() {
 static uint64_t spVolSize(const std::wstring& root) { ULARGE_INTEGER fr{}, tot{}; return GetDiskFreeSpaceExW(root.c_str(), &fr, &tot, nullptr) ? tot.QuadPart : 0; }
 static void spSay(const wchar_t* en, const wchar_t* ar) { pr(L"%ls\n%ls\n", en, ar); }
 
+// an MBR extended partition with no logical drive left in it is removed (Storage module, Windows 8+; Windows 7: it stays).
+// The engine checks the partition table first (never while a logical drive is left). Get-Partition names an extended
+// partition by its type byte ("XINT13 Extended" = 0x0F, "Extended" = 0x05), so it is matched by MbrType.
+static bool spHasLogical(int disk) {
+    auto l = spLayout(disk); if (l.empty()) return true;
+    auto* L = (DRIVE_LAYOUT_INFORMATION_EX*)l.data();
+    if (L->PartitionStyle != PARTITION_STYLE_MBR) return true;
+    for (DWORD i = 4; i < L->PartitionCount; ++i) if (L->PartitionEntry[i].Mbr.PartitionType != 0 && !spIsContainer(L->PartitionEntry[i].Mbr.PartitionType) && L->PartitionEntry[i].PartitionLength.QuadPart > 0) return true;
+    return false;
+}
+static int spDropEmptyExtended(int disk) {
+    if (spHasLogical(disk)) return 2;
+    std::string po;
+    std::wstring ps = L"Get-Partition -DiskNumber " + std::to_wstring(disk) + L" -ErrorAction Stop | Where-Object { $_.MbrType -eq 5 -or $_.MbrType -eq 15 } | Remove-Partition -Confirm:$false -ErrorAction Stop";
+    int rc = runProcess(L"\"" + spSys(L"WindowsPowerShell\\v1.0\\powershell.exe") + L"\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"" + ps + L"\"", &po);
+    if (rc != 0) epr(L"%ls\n", fromUtf8(po).c_str());
+    return rc;
+}
 static int cmdStorePartDelete(bool yes) {
     if (skPeMode() || !secIsAdmin()) { epr(L"ERROR: run as Administrator on the installed Windows.\n"); return 5; }
     if (!yes) { epr(L"ERROR: this deletes every snapshot on the hidden SnapKit partition. Add --yes.\n"); return 1; }
@@ -5426,12 +5444,8 @@ static int cmdStorePartDelete(bool yes) {
     }
     // an extended partition that is empty now goes too (else the drive in front cannot grow into the space)
     if (s.logical) {
-        auto l2 = spLayout(s.disk); bool anyLogical = false;
-        if (!l2.empty()) { auto* L = (DRIVE_LAYOUT_INFORMATION_EX*)l2.data(); for (DWORD i = 4; i < L->PartitionCount; ++i) if (L->PartitionEntry[i].Mbr.PartitionType != 0 && !spIsContainer(L->PartitionEntry[i].Mbr.PartitionType) && L->PartitionEntry[i].PartitionLength.QuadPart > 0) anyLogical = true; }
-        if (!anyLogical) {
-            std::string po;
-            std::wstring ps = L"$p = @(Get-Partition -DiskNumber " + std::to_wstring(s.disk) + L" -ErrorAction Stop); if (-not ($p | Where-Object { $_.Type -eq 'Logical' })) { $p | Where-Object { $_.Type -eq 'Extended' } | Remove-Partition -Confirm:$false -ErrorAction Stop }";
-            int prc = runProcess(L"\"" + spSys(L"WindowsPowerShell\\v1.0\\powershell.exe") + L"\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"" + ps + L"\"", &po);
+        if (!spHasLogical(s.disk)) {
+            int prc = spDropEmptyExtended(s.disk);
             pr(L"Empty extended partition %ls.\n", prc == 0 ? L"removed" : L"could not be removed");
         }
     }
@@ -5530,6 +5544,11 @@ static int cmdStorePart(const std::vector<std::wstring>& a, bool yes) {
         return 0;
     }
     if (sub == L"delete") return cmdStorePartDelete(yes);
+    if (sub == L"drop-empty-extended") {                           // install.cmd: an extended partition it made, when the logical drive failed
+        if (skPeMode() || !secIsAdmin() || arg1.empty()) return 5;
+        int disk = diskNumberOf(normLetter(arg1)); if (disk < 0) return 4;
+        return spDropEmptyExtended(disk) == 0 ? 0 : 4;
+    }
     epr(L"usage: snapkit store-part find [X:] [--tsv] | plan <X:> | reuse-note [GB] | kept | ask-uninstall | delete --yes\n");
     return 1;
 }
@@ -13056,8 +13075,8 @@ static int dispatch(const std::wstring& cmd, std::vector<std::wstring>& poss, co
     auto arg = [&](size_t i) { return i < poss.size() ? poss[i] : std::wstring(); };
     // 0.7: licence / trial gate (after the trial: only licence, information, settings and turning things off still run)
     if (cmd != L"create") { int lrc = licGate(cmd, poss); if (lrc) return lrc; }
-    if (cmd == L"snapshot-why") return cmdSnapshotWhy(poss);
-    if (cmd == L"store-part") return cmdStorePart(poss, yes);       // reinstall fix: reuse / remove the hidden store partition    // vss writers fix: why the last snapshot failed (EN + AR)
+    if (cmd == L"snapshot-why") return cmdSnapshotWhy(poss);    // vss writers fix: why the last snapshot failed (EN + AR)
+    if (cmd == L"store-part") return cmdStorePart(poss, yes);       // reinstall fix: reuse / remove the hidden store partition
     if (cmd == L"secure") return cmdSecure();
     if (cmd == L"cert-clean") return cmdCertClean();             // sec fix 7 (H5): old SnapKit certificate out of Windows trust
     if (cmd == L"menu-ask") return cmdMenuAsk(poss);              // sec fix 3: text menu input (WinPE)
