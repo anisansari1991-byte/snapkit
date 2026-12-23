@@ -5322,7 +5322,7 @@ static std::vector<uint8_t> spLayout(int disk) {
     return b;
 }
 static bool spIsContainer(BYTE t) { return t == PARTITION_EXTENDED || t == PARTITION_XINT13_EXTENDED; }
-struct SpStore { std::wstring guid, letter; int disk = -1; uint64_t off = 0, len = 0, size = 0, freeB = 0; int snaps = 0; bool mbr = false, logical = false; };
+struct SpStore { std::wstring guid, letter; int disk = -1; DWORD partNo = 0; uint64_t off = 0, len = 0, size = 0, freeB = 0; int snaps = 0; bool mbr = false, logical = false; };
 // every SNAPSTORE partition on a fixed disk; the one on the disk of `near` (a drive letter) first
 static std::vector<SpStore> spFindStores(const std::wstring& nearL) {
     std::vector<SpStore> out; int nearDisk = nearL.empty() ? -1 : diskNumberOf(nearL);
@@ -5331,7 +5331,7 @@ static std::vector<SpStore> spFindStores(const std::wstring& nearL) {
         SpStore s; PARTITION_INFORMATION_EX pi{};
         if (!spVolPart(v.guidPath, s.disk, pi)) continue;
         DiskInfo d; if (queryDisk(s.disk, d) && (d.removable || d.bus == 7)) continue;          // never a USB disk
-        s.guid = v.guidPath; s.letter = v.letter; s.off = (uint64_t)pi.StartingOffset.QuadPart; s.len = (uint64_t)pi.PartitionLength.QuadPart;
+        s.guid = v.guidPath; s.letter = v.letter; s.partNo = pi.PartitionNumber; s.off = (uint64_t)pi.StartingOffset.QuadPart; s.len = (uint64_t)pi.PartitionLength.QuadPart;
         s.size = v.size; s.freeB = v.freeBytes; s.mbr = pi.PartitionStyle == PARTITION_STYLE_MBR;
         s.snaps = (int)listImages(v.guidPath + STORE_DIR).size();
         if (s.mbr) {                                         // logical drive = not one of the 4 entries of the MBR itself
@@ -5363,10 +5363,6 @@ static int spDiskpart(const std::vector<std::wstring>& lines, std::string& out) 
     int rc = runProcess(L"\"" + spSys(L"diskpart.exe") + L"\" /s \"" + f + L"\"", &out);
     DeleteFileW(f.c_str());
     return rc;
-}
-static wchar_t spFreeLetter() {
-    for (wchar_t c : std::wstring(L"STUVWRQPONM")) { wchar_t r[4] = { c, L':', L'\\', 0 }; if (GetDriveTypeW(r) == DRIVE_NO_ROOT_DIR) return c; }
-    return 0;
 }
 static uint64_t spVolSize(const std::wstring& root) { ULARGE_INTEGER fr{}, tot{}; return GetDiskFreeSpaceExW(root.c_str(), &fr, &tot, nullptr) ? tot.QuadPart : 0; }
 static void spSay(const wchar_t* en, const wchar_t* ar) { pr(L"%ls\n%ls\n", en, ar); }
@@ -5424,20 +5420,25 @@ static int cmdStorePartDelete(bool yes) {
             if (o >= prevEnd && o < ref) { prevLetter.clear(); break; }
         }
     }
-    std::wstring tmp; bool added = false;
-    if (s.letter.empty()) {
-        wchar_t c = spFreeLetter(); if (!c) { epr(L"ERROR: no free drive letter.\n"); return 4; }
-        tmp = std::wstring(1, c) + L":";
-        if (!SetVolumeMountPointW((tmp + L"\\").c_str(), s.guid.c_str())) { epr(L"ERROR: cannot open the SnapKit partition (error %lu).\n", GetLastError()); return 4; }
-        added = true;
-    } else tmp = s.letter.substr(0, 2);
+    // run 51319103954: diskpart "select volume <letter>" does not see a letter on a HIDDEN partition (type 0x27 / GPT
+    // recovery), so the partition is deleted by disk + partition number, after checking that number is still the store
+    // (same start offset): PowerShell Remove-Partition first (Windows 8+), diskpart by number as the fallback (Windows 7)
     uint64_t before = prevLetter.empty() ? 0 : spVolSize(prevLetter + L"\\");
-    pr(L"Deleting the hidden SnapKit partition (disk %d, %ls, %d snapshot(s))...\n", s.disk, gb(s.len).c_str(), s.snaps);
+    pr(L"Deleting the hidden SnapKit partition (disk %d, partition %lu, %ls, %d snapshot(s))...\n", s.disk, (unsigned long)s.partNo, gb(s.len).c_str(), s.snaps);
     std::string out;
-    spDiskpart({L"select volume " + tmp.substr(0, 1), L"delete partition override"}, out);
+    if (!s.letter.empty()) DeleteVolumeMountPointW((s.letter.substr(0, 2) + L"\\").c_str());
+    {   std::wstring ps = L"$p = Get-Partition -DiskNumber " + std::to_wstring(s.disk) + L" -PartitionNumber " + std::to_wstring(s.partNo) +
+                          L" -ErrorAction Stop; if ($p.Offset -ne " + std::to_wstring(s.off) + L") { exit 9 }; $p | Remove-Partition -Confirm:$false -ErrorAction Stop";
+        runProcess(L"\"" + spSys(L"WindowsPowerShell\\v1.0\\powershell.exe") + L"\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"" + ps + L"\"", &out);
+    }
+    if (fileExists(s.guid)) {
+        bool same = false; auto l2 = spLayout(s.disk);
+        if (!l2.empty()) { auto* L = (DRIVE_LAYOUT_INFORMATION_EX*)l2.data(); for (DWORD i = 0; i < L->PartitionCount; ++i) if (L->PartitionEntry[i].PartitionNumber == s.partNo && (uint64_t)L->PartitionEntry[i].StartingOffset.QuadPart == s.off) same = true; }
+        if (same) { out += "\r\n(diskpart)\r\n"; spDiskpart({L"select disk " + std::to_wstring(s.disk), L"select partition " + std::to_wstring(s.partNo), L"delete partition override"}, out); }
+    }
     bool gone = !fileExists(s.guid);
+    for (int w = 0; w < 10 && !gone; ++w) { Sleep(500); gone = !fileExists(s.guid); }
     if (!gone) {
-        if (added) DeleteVolumeMountPointW((tmp + L"\\").c_str());
         epr(L"ERROR: the partition could not be deleted:\n%ls\n", fromUtf8(out).c_str());
         spSay(L"The SnapKit partition was NOT deleted - your snapshots are still there.", L"لم يُحذف قسم SnapKit - لقطاتك ما زالت موجودة.");
         return 4;
@@ -5474,7 +5475,7 @@ static int cmdStorePart(const std::vector<std::wstring>& a, bool yes) {
         auto st = spFindStores(arg1.empty() ? L"" : normLetter(arg1));
         if (st.empty()) { if (g_opt.tsv) pr(L"none\n"); else pr(L"No hidden SnapKit store partition on this PC.\n"); return 3; }
         auto& s = st[0];
-        if (g_opt.tsv) { pr(L"found\t%ls\t%d\t%llu\t%llu\t%d\t%ls\n", s.guid.c_str(), s.disk, (unsigned long long)(s.size >> 20), (unsigned long long)(s.freeB >> 20), s.snaps, s.logical ? L"logical" : L"primary"); return 0; }
+        if (g_opt.tsv) { pr(L"found\t%ls\t%d\t%llu\t%llu\t%d\t%ls\t%lu\n", s.guid.c_str(), s.disk, (unsigned long long)(s.size >> 20), (unsigned long long)(s.freeB >> 20), s.snaps, s.logical ? L"logical" : L"primary", (unsigned long)s.partNo); return 0; }
         pr(L"SnapKit store partition: %ls  disk %d  %ls (%ls free)  %d snapshot(s)%ls\n", s.guid.c_str(), s.disk, gb(s.size).c_str(), gb(s.freeB).c_str(), s.snaps, s.logical ? L"  logical drive" : L"");
         return 0;
     }

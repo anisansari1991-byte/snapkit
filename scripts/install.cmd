@@ -155,6 +155,15 @@ bcdedit /timeout 5 >nul
 echo %GUID%>"%ProgramFiles%\SnapKit\bootentry.txt"
 
 rem --- 4. hide the store partition ----------------------------------------
+rem reinstall fix: a store used again already has the hidden partition type from its first install; only the temporary
+rem letter goes (mountvol /D also clears it from the mount manager - diskpart "select volume" does not see a letter on a
+rem hidden partition, run 51319103954)
+if defined REUSEGUID (
+  mountvol %LTR%: /D
+  if exist %LTR%:\ (echo WARNING: could not remove the temporary letter %LTR%: of the store partition.) else (echo Store partition hidden.)
+  del "%DP%" 2>nul
+  goto :hidden
+)
 (
  echo select volume %LTR%
  echo remove letter=%LTR% noerr
@@ -167,6 +176,7 @@ rem --- 4. hide the store partition ----------------------------------------
 diskpart /s "%DP%" > "%ProgramFiles%\SnapKit\hide-store.log" 2>&1
 if exist %LTR%:\ (echo WARNING: could not hide the store partition %LTR%: - see %ProgramFiles%\SnapKit\hide-store.log) else (echo Store partition hidden.)
 del "%DP%"
+:hidden
 
 rem --- 5. where snapshots go + which drives -----------------------------------
 echo %PROTECT%>"%ProgramFiles%\SnapKit\drives.txt"

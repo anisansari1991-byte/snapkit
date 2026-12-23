@@ -52,10 +52,9 @@ $snapA = SnapNum $l.out 'First snapshot after install'
 Result 'ri A1: first snapshot taken into the hidden store' ($snapA -ne $null) "n=$snapA"
 # the 4th primary partition (like the Recovery partition of the VM): the store took the whole free end of the disk, so it
 # is made 1500 MB smaller first (temporary letter), then the "recovery" partition goes into that space
-$sg = ((Run $ipe @('store-part', 'find', '--tsv')).out -split "`t")[1]
-$R = $free[2]
-Run 'mountvol.exe' @("${R}:", $sg) | Out-Null
-DiskPart @("select volume $R", "shrink desired=1500", "remove letter=$R") | Out-Null
+# (Resize-Partition by number: diskpart "select volume" does not see a letter on a hidden partition)
+$sp = (RiStoreParts $dA)[0]
+try { Resize-Partition -DiskNumber $dA -PartitionNumber $sp.PartitionNumber -Size ($sp.Size - 1500MB) -ErrorAction Stop; Log "  store partition made 1500 MB smaller" } catch { Log "  Resize-Partition: $_" }
 DiskPart @("select disk $dA", "create partition primary", "format fs=ntfs label=AREC quick") | Out-Null
 Start-Sleep 2
 RiShow $dA 'with the 4th partition'
@@ -63,7 +62,7 @@ $nA = (RiParts $dA).Count
 Result 'ri A1: disk now has 4 primary partitions (System Reserved, data, SnapKit store, Recovery) like the VM' ($nA -eq 4) "parts=$nA"
 # uninstall from a script (no window): keeps the store and this PC's keys, says so in EN + AR
 $r = Run 'cmd.exe' @('/c', "$ip\uninstall.cmd") $null 600
-Result 'ri A2: uninstall keeps the hidden store partition (snapshots not deleted)' ((RiStoreParts $dA).Count -eq 1 -and (RiParts $dA).Count -eq 4 -and -not (Test-Path $ipe)) ''
+Result 'ri A2: uninstall keeps the hidden store partition (snapshots not deleted), exit 0' ((RiStoreParts $dA).Count -eq 1 -and (RiParts $dA).Count -eq 4 -and -not (Test-Path $ipe) -and $r.code -eq 0) "exit $($r.code)"
 Result 'ri A2: uninstall says the snapshots were kept + how to remove them (EN + AR)' ($r.out -match 'Your snapshots were KEPT' -and $r.out -match 'Also delete all snapshots' -and $r.out -match 'تم الاحتفاظ بلقطاتك' -and $r.out -match 'uninstall.cmd /delete-snapshots') ''
 Result "ri A2: this PC's keys kept in ProgramData (machine.key), the rest removed" ((Test-Path "$env:ProgramData\SnapKit\machine.key") -and -not (Test-Path "$env:ProgramData\SnapKit\drives.txt")) ''
 # reinstall: the old store is used again - no shrink, no new partition
@@ -97,7 +96,7 @@ Result 'ri A4: uninstall window text EN + AR (keep recommended, second window co
 $sizeA2 = RiSize $G
 $r = Run 'cmd.exe' @('/c', "$ip\uninstall.cmd", '/delete-snapshots') $null 900
 RiShow $dA 'after uninstall /delete-snapshots'
-Result 'ri A5: uninstall /delete-snapshots removes the store partition' ((RiStoreParts $dA).Count -eq 0 -and (RiParts $dA).Count -eq 3) "parts=$((RiParts $dA).Count)"
+Result 'ri A5: uninstall /delete-snapshots removes the store partition, no error left by the deleted script' ((RiStoreParts $dA).Count -eq 0 -and (RiParts $dA).Count -eq 3 -and $r.code -eq 0 -and $r.out -notmatch 'cannot find the path') "parts=$((RiParts $dA).Count) exit $($r.code)"
 Result 'ri A5: data drive got the space back (EN + AR line)' ((RiSize $G) -gt $sizeA2 + 1GB -and $r.out -match 'got the space back' -and $r.out -match 'استعاد القرص') "size $sizeA2 -> $(RiSize $G)"
 Result 'ri A5: ProgramData\SnapKit removed with the snapshots, program removed' (-not (Test-Path "$env:ProgramData\SnapKit") -and -not (Test-Path $ipe)) ''
 DiskPart @("select vdisk file=`"$vdir\ria.vhdx`"", "detach vdisk") | Out-Null
