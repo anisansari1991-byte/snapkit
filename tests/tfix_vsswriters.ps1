@@ -33,7 +33,7 @@ $n1 = VwNum 'vw-nowriters'
 $v = if ($n1) { Run $sk @('verify', $n1, '--store', 'auto') $null 900 } else { $null }
 Result 'vw A1: the writer-less snapshot is listed and verifies' ($n1 -and $v.code -eq 0) "#$n1"
 $slog = if (Test-Path "$pdS\snapshot.log") { (Get-Content "$pdS\snapshot.log" | Select-Object -Skip $logBefore) -join "`n" } else { '' }
-Result 'vw A1: snapshot.log says writers did not answer + made WITHOUT writers' ($slog -match 'VSS writers did not answer' -and $slog -match 'WITHOUT writers')
+Result 'vw A1: snapshot.log says writers did not answer + made WITHOUT writers' ($slog -match 'VSS writers did not answer' -and $slog -match 'set made WITHOUT writers')
 $w = VwWhy
 Result 'vw A1: snapshot-why = ok / ok-nowriters' ($w[0] -eq 'ok' -and $w[1] -eq 'ok-nowriters') ($w -join '|')
 $new = @(VwIds | Where-Object { $base -notcontains $_ })
@@ -85,7 +85,7 @@ $today = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')
 VwTag 'vw1'
 $r = Run $sk @('license', 'init')
 $l = VwLic
-Result 'vw C1: license init starts the 15-day trial and says so (with the end date)' ($r.code -eq 0 -and ($r.out -match 'trial started today' -or $r.out -match "trial already running on this PC since $today") -and $l[0] -eq 'trial' -and $l[1] -eq '15' -and $l.Count -ge 19 -and $l[14] -eq 'trial' -and $l[15] -eq $today -and $l[16] -ne '') ($l -join '|')
+Result 'vw C1: license init starts the 15-day trial and says so (with the end date)' ($r.code -eq 0 -and ($r.out -match 'trial started on' -or $r.out -match "trial already running on this PC since $today") -and $l[0] -eq 'trial' -and $l[1] -eq '15' -and $l.Count -ge 19 -and $l[14] -eq 'trial' -and $l[15] -eq $today -and $l[16] -ne '') ($l -join '|')
 VwHook 'SK_TEST_VSS_FAIL' 'start'
 $r = Run $sk @('create', 'T:', '--store', 'auto', '--desc', 'vw-lic-fail') $null 900
 VwHook 'SK_TEST_VSS_FAIL' $null
@@ -147,7 +147,7 @@ $r = Run "$vw\s5\SnapKitSetup.exe" @('/silent', '/config', "$vw\vw.ini", '/log',
 Remove-Item Env:SK_TEST_VSS_FAIL -ErrorAction SilentlyContinue
 Result 'vw D2: first snapshot fails -> setup exit 5, program installed' ($r.code -eq 5 -and (Test-Path "$ip\snapkit64.exe")) "exit $($r.code)"
 Result 'vw D2: real reason (VSS) in EN + AR, no "store too small"' ($r.out -match 'first snapshot was not taken' -and $r.out -match "shadow copy \(VSS\) failed" -and $r.out -match 'السبب' -and $r.out -notmatch 'most likely the store is too small|store too small\?') ''
-Result 'vw D2: licence line at install: trial started' ($r.out -match 'Licence: 15-day trial started today') ''
+Result 'vw D2: licence line at install: trial started' ($r.out -match 'Licence: 15-day trial started on') ''
 $task = (Run 'schtasks.exe' @('/query', '/tn', 'SnapKit Daily Snapshot')).code -eq 0
 $lnk = (Test-Path "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\SnapKit.lnk") -or (Test-Path "$env:PUBLIC\Desktop\SnapKit.lnk") -or ($r.out -match 'Shortcut "SnapKit" added')
 Result 'vw D2: setup still finished every step: daily snapshot task + shortcut + "Take snapshot now" hint' ($task -and $lnk -and $r.out -match 'Take snapshot now' -and $r.out -match 'SnapKit is installed') "task=$task lnk=$lnk"

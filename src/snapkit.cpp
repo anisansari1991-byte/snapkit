@@ -2282,7 +2282,7 @@ static int cmdStoreRegister(const std::wstring& where) {
 //    not available, 0x800423F0-F7 writer errors, 0x80042313/14 flush/hold timeouts, 0x80042302 at GatherWriterMetadata /
 //    PrepareForBackup) -> the VSS service is started if it is stopped, then up to 3 tries WITH writers (waits 15 s, 30 s);
 //  - still failing -> one snapshot set WITHOUT writers (VSS_CTX_FILE_SHARE_BACKUP: non-persistent, auto-release, no writer
-//    is asked; GatherWriterMetadata / BackupComplete are not called). The snapshot is crash-consistent (like a power cut:
+//    is asked; GatherWriterMetadata / PrepareForBackup / BackupComplete are not called). The snapshot is crash-consistent (like a power cut:
 //    Windows itself and normal files are fine; an open database may replay its own log on restore). EN + AR note, one line
 //    in snapshot.log, and the result file says "ok-nowriters".
 // Test hooks (CI only, admin, not in WinPE): SK_TEST_VSS_WRITERS=<n|all> = GatherWriterMetadata reports 0x80042318 on the
@@ -2481,10 +2481,9 @@ static HRESULT vssBuildSet(const std::vector<std::wstring>& letters, Shadow& out
         if (FAILED(hr = g.bc->AddToSnapshotSet((VSS_PWSZ)root.c_str(), GUID_NULL, &ids[i]))) return hr;
     }
     if (vssTestFail(L"add")) return E_FAIL;
-    step = L"PrepareForBackup";
-    if (FAILED(hr = g.bc->PrepareForBackup(&a.a)) || FAILED(hr = a.wait())) {
-        if (!(noWriters && vssWriterError(hr, step))) return hr;   // without writers a writer complaint here is not a reason to stop
-    }
+    // without writers there is no writer metadata, so PrepareForBackup is not called: on a real runner it returned
+    // VSS_E_BAD_STATE (0x80042301) in the VSS_CTX_FILE_SHARE_BACKUP context (CI run 51299470989); the set goes straight to DoSnapshotSet
+    if (!noWriters) { step = L"PrepareForBackup"; if (FAILED(hr = g.bc->PrepareForBackup(&a.a)) || FAILED(hr = a.wait())) return hr; }
     if (vssTestFail(L"prepare")) return E_FAIL;
     pr(L"Creating VSS snapshot of"); for (auto& l : letters) pr(L" %ls", l.c_str()); pr(L" ...\n");
     step = L"DoSnapshotSet";
@@ -11761,6 +11760,7 @@ struct LicStatus {
     std::wstring reason;              // trial | licensed | ended | clock | key-other-pc | trial-data-damaged | changed | duplicate | blocked
     std::wstring why;                 // one EN line with the dates
     uint64_t lastSeen = 0;
+    bool created = false;             // no trial record existed before this check (a new trial started now)
 };
 static std::wstring licDate(uint64_t unixSec) {
     if (!unixSec) return L"";
@@ -11832,7 +11832,7 @@ static LicStatus licEval(bool writeBack = true) {
     else { if (t.rollbackAt) { t.rollbackAt = 0; dirty = true; } if (st.now > t.lastSeen + 600) { t.lastSeen = st.now; dirty = true; } }
     uint64_t eff = std::max(st.now, t.lastSeen);
     uint64_t end = t.start + (uint64_t)SK_TRIAL_DAYS * 86400ull;
-    st.start = t.start; st.snaps = t.snaps; st.lastSeen = t.lastSeen;
+    st.start = t.start; st.snaps = t.snaps; st.lastSeen = t.lastSeen; st.created = created;
     st.daysLeft = eff >= end ? 0 : (int)((end - eff + 86399) / 86400);
     if (!st.haveKey) {
         if (otherPcKey) st.state = LS_PCCHANGED;
@@ -11987,8 +11987,8 @@ static int cmdLicense(const std::vector<std::wstring>& a) {
         if (licBypass()) { pr(L"Licence: test bypass (CI TEST build).\n"); return 0; }
         LicStatus s = licEval(true);
         if (s.state == LS_TRIAL) {
-            bool fresh = s.start + 600 >= s.now;
-            pr(fresh ? L"Licence: 15-day trial started today (%ls), it ends %ls.\n" : L"Licence: trial already running on this PC since %ls (a reinstall does not restart it), it ends %ls.\n",
+            bool fresh = s.created;
+            pr(fresh ? L"Licence: 15-day trial started on %ls, it ends %ls.\n" : L"Licence: trial already running on this PC since %ls (a reinstall does not restart it), it ends %ls.\n",
                licDate(s.start).c_str(), licDate(s.start + (uint64_t)SK_TRIAL_DAYS * 86400ull).c_str());
             appendLog(L"license.log", nowText() + (fresh ? L"  install: trial started " : L"  install: trial already running since ") + licDate(s.start) + L", ends " + licDate(s.start + (uint64_t)SK_TRIAL_DAYS * 86400ull));
         } else if (s.state == LS_LICENSED) pr(L"Licence: activated on this PC.\n");
