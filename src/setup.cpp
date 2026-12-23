@@ -637,7 +637,7 @@ static wstring errText(DWORD e) {
     return L"error " + std::to_wstring(e) + (t.empty() ? L"" : L": " + t);
 }
 static wstring imgShort(const wstring& p) {   // "...\mount\Windows\System32\winpeshl.ini" -> "Windows\System32\winpeshl.ini"
-    size_t i = lowerW(p).find(L"\\windows\\"); return i == wstring::npos ? p : p.substr(i + 1);
+    size_t i = lowerW(p).rfind(L"\\windows\\"); return i == wstring::npos ? p : p.substr(i + 1);   // the LAST one: the work folder is in C:\Windows\Temp
 }
 static bool imgTakeOver(const wstring& p, wstring& why) {   // owner = Administrators, + Administrators full control
     HANDLE h = CreateFileW(p.c_str(), READ_CONTROL | WRITE_DAC | WRITE_OWNER, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
