@@ -48,15 +48,37 @@ rem sec fix 2: the diskpart script lives next to this script (SnapKitSetup: its 
 rem fixed name in %TEMP% (C:\Windows\Temp when run as SYSTEM) where a normal user could swap it before diskpart reads it
 set DP=%HERE%snapkit_dp_%RANDOM%%RANDOM%.txt
 if exist "%DP%" del /f /q "%DP%"
+rem fix restore-image (real PCs): shrink first, on its own - then the store partition is made PRIMARY, or, when the disk
+rem cannot take another primary partition (MBR disk that already has 4, or C: is a logical drive), LOGICAL. If neither
+rem works, the space goes back to the drive, so the disk is left as it was.
 (
  echo select volume %SRC:~0,1%
  echo shrink desired=%SIZEMB% minimum=%SIZEMB%
- echo create partition primary
- echo format fs=ntfs label=SNAPSTORE quick
- echo assign letter=%LTR%
 ) > "%DP%"
-diskpart /s "%DP%" || (echo diskpart failed - not enough free/movable space? & exit /b 2)
-if not exist %LTR%:\ (echo Store partition was not created. & exit /b 2)
+diskpart /s "%DP%" || (del /f /q "%DP%" 2>nul & echo diskpart could not shrink %SRC% - not enough free/movable space? & exit /b 2)
+for %%K in (primary logical) do (
+ if not exist %LTR%:\ (
+  (
+   echo select volume %SRC:~0,1%
+   echo create partition %%K
+   echo format fs=ntfs label=SNAPSTORE quick
+   echo assign letter=%LTR%
+  ) > "%DP%"
+  echo Creating the store partition ^(%%K^)...
+  diskpart /s "%DP%"
+ )
+)
+if exist %LTR%:\ goto :partok
+(
+ echo select volume %SRC:~0,1%
+ echo extend
+) > "%DP%"
+diskpart /s "%DP%" >nul 2>&1
+del /f /q "%DP%" 2>nul
+echo Store partition was not created: the disk has no room for another partition ^(MBR disks allow only 4 primary
+echo partitions^). %SRC% got its space back. Choose "Another drive" for snapshots instead.
+exit /b 2
+:partok
 
 rem --- 2. copy program + WinPE restore system ----------------------------
 mkdir "%ProgramFiles%\SnapKit" 2>nul

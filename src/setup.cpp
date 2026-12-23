@@ -25,6 +25,7 @@
 #include <winioctl.h>
 #include <sddl.h>
 #include <lm.h>
+#include <aclapi.h>   // fix restore-image: take over files that already exist in the mounted image
 #include <cstdio>
 #include <cstdint>
 #include <string>
@@ -37,6 +38,7 @@
 #include <shlobj.h>    // gui pass 2: Start menu + desktop shortcut
 #include "setup_res.h"
 #include "sk_crypto.h"
+#include "sk_udf.h"     // fix restore-image: read a Windows ISO without Mount-DiskImage (Windows 7)
 #include "sk_build.h"   // sec fix 4 (H4): the banner says "TEST BUILD" in a TEST build; release builds show nothing extra
 // sec fix 19 (audit M8): test hooks from the environment only in TEST builds (a release build ignores them)
 #if SK_BUILD_IS_TEST
@@ -219,7 +221,7 @@ static DWORD run(const wstring& cmdline, wstring* out = nullptr, bool echo = tru
 static DWORD run(const wstring& cmdline, wstring* out, bool echo) {
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     HANDLE rd = nullptr, wr = nullptr;
-    CreatePipe(&rd, &wr, &sa, 0);
+    if (!CreatePipe(&rd, &wr, &sa, 0)) { wprintf(L"  ! could not start: %ls (no pipe, error %lu)\n", cmdline.c_str(), GetLastError()); return 0xFFFFFFFF; }
     SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
     STARTUPINFOW si{}; si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
@@ -385,13 +387,17 @@ static void wipeTree(const wstring& p, int depth) {
         FindClose(f);
     }
 }
+static void reEnableRecovery();
 static void cleanupWork() {
+    reEnableRecovery();   // fix restore-image: Windows Recovery is never left switched off by a failed setup
     if (g_work.empty()) return;
     bool keep = false;
     if (!g_mounted.empty()) {   // a failed build may have left the image mounted: throw the changes away first
         wstring o;
-        if (run(L"\"" + g_sys + L"\\dism.exe\" /Unmount-Wim /MountDir:\"" + g_mounted + L"\" /Discard", &o, false) != 0 && exists(g_mounted + L"\\Windows"))
-            keep = true;        // still mounted: never delete through a live mount
+        if (run(L"\"" + g_sys + L"\\dism.exe\" /Unmount-Wim /MountDir:\"" + g_mounted + L"\" /Discard", &o, false) != 0 && exists(g_mounted + L"\\Windows")) {
+            run(L"\"" + g_sys + L"\\dism.exe\" /Cleanup-Wim", &o, false);   // fix restore-image: let DISM drop a stuck mount
+            if (exists(g_mounted + L"\\Windows")) keep = true;        // still mounted: never delete through a live mount
+        }
         g_mounted.clear();
     }
     if (g_workH != INVALID_HANDLE_VALUE) { CloseHandle(g_workH); g_workH = INVALID_HANDLE_VALUE; }
@@ -400,7 +406,14 @@ static void cleanupWork() {
     g_work.clear(); g_payloads.clear();
 }
 static bool fileSha(const wstring& path, uint8_t out[32]) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    // fix restore-image: backup semantics (a file in the mounted image is readable with SeBackup even when its permissions
+    // say otherwise) and a short retry while an antivirus scanner holds a new file open (real PCs, not CI)
+    HANDLE h = INVALID_HANDLE_VALUE;
+    for (int t = 0; t < 20; ++t) {
+        h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (h != INVALID_HANDLE_VALUE || GetLastError() != ERROR_SHARING_VIOLATION) break;
+        Sleep(250);
+    }
     if (h == INVALID_HANDLE_VALUE) return false;
     BY_HANDLE_FILE_INFORMATION fi{};
     if (!GetFileInformationByHandle(h, &fi) || (fi.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) { CloseHandle(h); return false; }
@@ -453,13 +466,23 @@ static bool copyTrusted(const wstring& src, const wstring& dst, wstring& why) {
 // Windows lets every account pass through folders it cannot open. Such a file always belongs to that user's own account
 // (nobody can make a file owned by someone else), so before the image is saved every item in it must belong to
 // SYSTEM, TrustedInstaller / a service, a built-in group, or an administrator. Read with backup rights, links never followed.
-static void backupPriv(bool on) {   // SeBackup + SeRestore: read and change any item of the mounted image
-    HANDLE t; if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &t)) return;
-    for (const wchar_t* n : { SE_BACKUP_NAME, SE_RESTORE_NAME }) {
+// fix restore-image (real PCs): SeTakeOwnership too, and the result is reported - a privilege Windows did not give is
+// named on the screen instead of failing later without a word. Returns false when one of them could not be switched on.
+static bool backupPriv(bool on, bool report = false) {   // SeBackup + SeRestore + SeTakeOwnership: read and change any item of the mounted image
+    HANDLE t; if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &t)) { if (report) wprintf(L"  ! cannot open this program's access token (error %lu).\n", GetLastError()); return false; }
+    bool all = true;
+    for (const wchar_t* n : { SE_BACKUP_NAME, SE_RESTORE_NAME, SE_TAKE_OWNERSHIP_NAME }) {
         TOKEN_PRIVILEGES tp{}; tp.PrivilegeCount = 1;
-        if (LookupPrivilegeValueW(nullptr, n, &tp.Privileges[0].Luid)) { tp.Privileges[0].Attributes = on ? SE_PRIVILEGE_ENABLED : 0; AdjustTokenPrivileges(t, FALSE, &tp, 0, nullptr, nullptr); }
+        if (LookupPrivilegeValueW(nullptr, n, &tp.Privileges[0].Luid)) {
+            tp.Privileges[0].Attributes = on ? SE_PRIVILEGE_ENABLED : 0;
+            SetLastError(0);
+            if (!AdjustTokenPrivileges(t, FALSE, &tp, 0, nullptr, nullptr) || GetLastError() == ERROR_NOT_ALL_ASSIGNED) {
+                all = false; if (report && on) wprintf(L"  ! Windows did not give setup the right %ls (error %lu).\n", n, GetLastError());
+            }
+        } else all = false;
     }
     CloseHandle(t);
+    return all;
 }
 // Close the image to normal accounts right after the mount: every folder / file of the image whose permissions let an
 // account other than SYSTEM, Administrators or a service (TrustedInstaller) write, create, delete or change permissions
@@ -595,46 +618,211 @@ static void sayEnAr(const wchar_t* en, const wchar_t* ar) {
     else { std::string u = toUtf8W(a); fflush(stdout); fwrite(u.data(), 1, u.size(), stdout); fflush(stdout); }
     std::string u = toUtf8W(a); logRaw(u.data(), u.size());
 }
+// ---- fix restore-image (real PCs, Windows 7 SP1 x64 + Windows 10 32-bit, TEST build ddc9af7: exit 3) ----------------
+// Root cause: Windows Recovery images already contain System32\winpeshl.ini (and on images refreshed by /update, older
+// SnapKit files). Those files belong to TrustedInstaller, give Administrators read-only rights and often carry the
+// read-only / hidden / system attributes, so the plain CreateFile(CREATE_ALWAYS) in writeText failed with "Access is denied"
+// and fillImage returned false without a word. Now every file that goes into the image is written by imgWriteData:
+//   SeBackup + SeRestore + SeTakeOwnership on; an existing file is opened with backup semantics, its attributes cleared and
+//   it is deleted (if even that is refused: Administrators become its owner and get full control, then it is deleted);
+//   the new file is created with backup semantics (if the folder refuses: Administrators take the folder over, once).
+// Every step that fails prints which file and the Windows error text, so a failure on a customer PC can be read from the
+// screen / log. The caller then throws the mounted image away (/Discard, /Cleanup-Wim when that fails).
+static wstring errText(DWORD e) {
+    wchar_t* m = nullptr;
+    DWORD n = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, e, MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US), (LPWSTR)&m, 0, nullptr);
+    if (!n) n = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, e, 0, (LPWSTR)&m, 0, nullptr);
+    wstring t = n && m ? wstring(m) : L""; if (m) LocalFree(m);
+    while (!t.empty() && (t.back() == L'\n' || t.back() == L'\r' || t.back() == L' ' || t.back() == L'.')) t.pop_back();
+    return L"error " + std::to_wstring(e) + (t.empty() ? L"" : L": " + t);
+}
+static wstring imgShort(const wstring& p) {   // "...\mount\Windows\System32\winpeshl.ini" -> "Windows\System32\winpeshl.ini"
+    size_t i = lowerW(p).find(L"\\windows\\"); return i == wstring::npos ? p : p.substr(i + 1);
+}
+static bool imgTakeOver(const wstring& p, wstring& why) {   // owner = Administrators, + Administrators full control
+    HANDLE h = CreateFileW(p.c_str(), READ_CONTROL | WRITE_DAC | WRITE_OWNER, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) { why = L"cannot open " + imgShort(p) + L" to take it over (" + errText(GetLastError()) + L")"; return false; }
+    BYTE adm[SECURITY_MAX_SID_SIZE]; DWORD an = sizeof(adm);
+    if (!CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, adm, &an)) { why = L"cannot build the Administrators SID"; CloseHandle(h); return false; }
+    DWORD e = SetSecurityInfo(h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, (PSID)adm, nullptr, nullptr, nullptr);
+    if (e) { why = L"cannot make Administrators the owner of " + imgShort(p) + L" (" + errText(e) + L")"; CloseHandle(h); return false; }
+    PACL old = nullptr; PSECURITY_DESCRIPTOR sd = nullptr;
+    e = GetSecurityInfo(h, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &old, nullptr, &sd);
+    if (!e) {
+        EXPLICIT_ACCESSW ea{}; ea.grfAccessPermissions = FILE_ALL_ACCESS; ea.grfAccessMode = GRANT_ACCESS; ea.grfInheritance = NO_INHERITANCE;
+        ea.Trustee.TrusteeForm = TRUSTEE_IS_SID; ea.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP; ea.Trustee.ptstrName = (LPWSTR)(PSID)adm;
+        PACL nw = nullptr; e = SetEntriesInAclW(1, &ea, old, &nw);
+        if (!e) { e = SetSecurityInfo(h, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, nw, nullptr); LocalFree(nw); }
+    }
+    if (sd) LocalFree(sd);
+    CloseHandle(h);
+    if (e) { why = L"cannot give Administrators full control of " + imgShort(p) + L" (" + errText(e) + L")"; return false; }
+    return true;
+}
+static bool imgDeleteOnce(const wstring& p, DWORD& err) {   // clear read-only / hidden / system, then delete (backup semantics)
+    HANDLE h = CreateFileW(p.c_str(), DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) { err = GetLastError(); return false; }
+    FILE_BASIC_INFO bi{}; bi.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+    FILE_DISPOSITION_INFO di{}; di.DeleteFile = TRUE;
+    bool ok = SetFileInformationByHandle(h, FileBasicInfo, &bi, sizeof(bi)) && SetFileInformationByHandle(h, FileDispositionInfo, &di, sizeof(di));
+    if (!ok) err = GetLastError();
+    CloseHandle(h);
+    return ok;
+}
+// an item already at this place in the image is removed first; says what was there (owner, attributes) for the log
+static bool imgRemoveExisting(const wstring& p, wstring& why) {
+    DWORD a = GetFileAttributesW(p.c_str());
+    if (a == INVALID_FILE_ATTRIBUTES) {
+        DWORD e = GetLastError();
+        if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return true;
+        why = L"cannot read the attributes of " + imgShort(p) + L" (" + errText(e) + L")"; return false;
+    }
+    if ((a & FILE_ATTRIBUTE_DIRECTORY) && !(a & FILE_ATTRIBUTE_REPARSE_POINT)) { why = L"a folder named " + imgShort(p) + L" is in the way"; return false; }
+    wstring owner = L"owner unknown";
+    {   HANDLE h = CreateFileW(p.c_str(), READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (h != INVALID_HANDLE_VALUE) { PSID o = nullptr; PSECURITY_DESCRIPTOR sd = nullptr;
+            if (GetSecurityInfo(h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &o, nullptr, nullptr, nullptr, &sd) == ERROR_SUCCESS) owner = L"owner " + sidName(o);
+            if (sd) LocalFree(sd);
+            CloseHandle(h); } }
+    wstring at; if (a & FILE_ATTRIBUTE_READONLY) at += L" read-only"; if (a & FILE_ATTRIBUTE_HIDDEN) at += L" hidden"; if (a & FILE_ATTRIBUTE_SYSTEM) at += L" system";
+    wprintf(L"    replacing %ls that is already in the image (%ls%ls%ls)\n", imgShort(p).c_str(), owner.c_str(), at.empty() ? L"" : L",", at.c_str());
+    DWORD e = 0;
+    if (imgDeleteOnce(p, e)) return true;
+    wstring w;
+    if (!imgTakeOver(p, w)) { why = L"cannot remove the old " + imgShort(p) + L" (" + errText(e) + L"); " + w; return false; }
+    if (imgDeleteOnce(p, e)) { wprintf(L"    (took %ls over for Administrators first)\n", imgShort(p).c_str()); return true; }
+    why = L"cannot remove the old " + imgShort(p) + L" even after taking it over (" + errText(e) + L")";
+    return false;
+}
+static bool imgWriteData(const wstring& p, const void* data, size_t n, wstring& why) {
+    if (!imgRemoveExisting(p, why)) return false;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        h = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (h != INVALID_HANDLE_VALUE) break;
+        DWORD e = GetLastError();
+        if (e == ERROR_ACCESS_DENIED && attempt == 0) {
+            wstring w;
+            if (!imgTakeOver(dirOf(p), w)) { why = L"cannot create " + imgShort(p) + L" (" + errText(e) + L"); " + w; return false; }
+            wprintf(L"    (the folder %ls refused new files; Administrators took it over)\n", imgShort(dirOf(p)).c_str());
+            continue;
+        }
+        why = L"cannot create " + imgShort(p) + L" (" + errText(e) + L")"; return false;
+    }
+    const uint8_t* b = (const uint8_t*)data; size_t left = n; bool ok = true; DWORD e = 0;
+    while (ok && left) { DWORD w = 0, c = (DWORD)(left > (1u << 20) ? (1u << 20) : left); ok = WriteFile(h, b, c, &w, nullptr) && w == c; if (!ok) e = GetLastError(); b += c; left -= c; }
+    if (ok && !FlushFileBuffers(h)) { ok = false; e = GetLastError(); }
+    CloseHandle(h);
+    if (!ok) { why = L"cannot write " + imgShort(p) + L" (" + errText(e) + L" - is the disk full?)"; DeleteFileW(p.c_str()); return false; }
+    return true;
+}
+static bool imgExtract(int id, const wstring& path, std::vector<Payload>& list) {
+    HRSRC r = FindResourceW(nullptr, MAKEINTRESOURCEW(id), (LPCWSTR)RT_RCDATA);
+    HGLOBAL g = r ? LoadResource(nullptr, r) : nullptr; DWORD sz = r ? SizeofResource(nullptr, r) : 0;
+    const void* p = g ? LockResource(g) : nullptr;
+    if (!p) { wprintf(L"  ! restore image: the copy of %ls inside SnapKitSetup.exe is missing (resource %d).\n", imgShort(path).c_str(), id); return false; }
+    Payload pl; pl.path = path; skc::sha256(p, sz, pl.sha);
+    wstring why;
+    if (!imgWriteData(path, p, sz, why)) { wprintf(L"  ! restore image: %ls\n", why.c_str()); return false; }
+    uint8_t got[32];
+    if (!fileSha(path, got)) { wprintf(L"  ! restore image: %ls was written but cannot be read back (%ls)\n", imgShort(path).c_str(), errText(GetLastError()).c_str()); return false; }
+    if (!skc::ctEqual(got, pl.sha, 32)) { wprintf(L"  ! restore image: %ls does not match the copy inside SnapKitSetup.exe\n", imgShort(path).c_str()); return false; }
+    list.push_back(pl);
+    return true;
+}
+static bool imgText(const wstring& path, const std::string& text, std::vector<Payload>& list) {
+    wstring why;
+    if (!imgWriteData(path, text.data(), text.size(), why)) { wprintf(L"  ! restore image: %ls\n", why.c_str()); return false; }
+    Payload pl; pl.path = path; skc::sha256(text.data(), text.size(), pl.sha); list.push_back(pl);
+    return true;
+}
+static bool imgMkdir(const wstring& p, wstring& why) {
+    DWORD a = GetFileAttributesW(p.c_str());
+    if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) && !(a & FILE_ATTRIBUTE_REPARSE_POINT)) return true;
+    if (a != INVALID_FILE_ATTRIBUTES && !imgRemoveExisting(p, why)) return false;
+    if (CreateDirectoryW(p.c_str(), nullptr)) return true;
+    DWORD e = GetLastError();
+    if (e == ERROR_ACCESS_DENIED) {
+        wstring w;
+        if (imgTakeOver(dirOf(p), w) && CreateDirectoryW(p.c_str(), nullptr)) return true;
+        e = GetLastError(); if (!w.empty()) { why = L"cannot create the folder " + imgShort(p) + L" (" + w + L")"; return false; }
+    }
+    why = L"cannot create the folder " + imgShort(p) + L" (" + errText(e) + L")"; return false;
+}
+static bool readWhole(const wstring& path, std::string& out, uint64_t cap) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{}; bool ok = GetFileSizeEx(h, &sz) && sz.QuadPart >= 0 && (uint64_t)sz.QuadPart <= cap;
+    if (ok) { out.assign((size_t)sz.QuadPart, 0); DWORD r = 0; size_t o = 0;
+        while (ok && o < out.size()) { DWORD c = (DWORD)((out.size() - o) > (1u << 20) ? (1u << 20) : (out.size() - o)); ok = ReadFile(h, &out[o], c, &r, nullptr) && r == c; o += c; } }
+    CloseHandle(h); return ok;
+}
 // put the SnapKit files into a mounted image (mnt = mount folder): engine, boot screen, menus, fonts for Arabic,
 // this PC's key, winpeshl.ini and the image marker. Each file is hash-checked when written; img gets them all.
 static bool fillImage(const wstring& mnt, bool x64, std::vector<Payload>& img, std::string& markerOut) {
     wstring s32 = mnt + L"\\Windows\\System32";
-    if (GetFileAttributesW(s32.c_str()) == INVALID_FILE_ATTRIBUTES) { wprintf(L"  ! the image has no Windows\\System32 folder.\n"); return false; }
-    bool good = extractChecked(x64 ? IDR_SNAPKIT64 : IDR_SNAPKIT32, s32 + L"\\snapkit.exe", &img)
-             && extractChecked(IDR_RESTOREMENU, s32 + L"\\restore-menu.cmd", &img)
-             && extractChecked(IDR_RESCUE, s32 + L"\\rescue.cmd", &img)
+    if (GetFileAttributesW(s32.c_str()) == INVALID_FILE_ATTRIBUTES) { wprintf(L"  ! the image has no Windows\\System32 folder (%ls).\n", errText(GetLastError()).c_str()); return false; }
+    wprintf(L"  Putting the SnapKit files into the restore image...\n");
+    // fix restore-image: SeBackup / SeRestore / SeTakeOwnership for every write into the image (files there belong to
+    // TrustedInstaller); switched off again at the end
+    backupPriv(true, true);
+    struct PrivOff { ~PrivOff() { backupPriv(false); } } privOff;
+    bool good = imgExtract(x64 ? IDR_SNAPKIT64 : IDR_SNAPKIT32, s32 + L"\\snapkit.exe", img)
+             && imgExtract(IDR_RESTOREMENU, s32 + L"\\restore-menu.cmd", img)
+             && imgExtract(IDR_RESCUE, s32 + L"\\rescue.cmd", img)
              // 0.6: simple picture screen (skboot.exe) started by restore-start.cmd; the text menu stays as the fallback
-             && extractChecked(x64 ? IDR_SKBOOT64 : IDR_SKBOOT32, s32 + L"\\skboot.exe", &img)
-             && extractChecked(IDR_RESTSTART, s32 + L"\\restore-start.cmd", &img);
+             && imgExtract(x64 ? IDR_SKBOOT64 : IDR_SKBOOT32, s32 + L"\\skboot.exe", img)
+             && imgExtract(IDR_RESTSTART, s32 + L"\\restore-start.cmd", img);
     // fonts with Arabic letters from this PC's own Windows, so Arabic never shows as boxes in the restore screen
-    // (WinRE images often carry only Latin fonts); skboot loads them privately from System32\SnapKitFonts
+    // (WinRE images often carry only Latin fonts); skboot loads them privately from System32\SnapKitFonts. Not needed
+    // for a restore: a font that cannot be copied is named and skipped.
     int fonts = 0;
     if (good) {
-        wstring fd = s32 + L"\\SnapKitFonts"; CreateDirectoryW(fd.c_str(), nullptr);
-        const wchar_t* ff[] = { L"segoeui.ttf", L"segoeuib.ttf", L"tahoma.ttf", L"tahomabd.ttf", L"arial.ttf" };
-        for (auto f : ff) if (exists(g_win + L"\\Fonts\\" + f) && CopyFileW((g_win + L"\\Fonts\\" + f).c_str(), (fd + L"\\" + f).c_str(), FALSE)) ++fonts;
+        wstring fd = s32 + L"\\SnapKitFonts", why;
+        if (!imgMkdir(fd, why)) wprintf(L"  note: no Arabic fonts in the restore image: %ls\n", why.c_str());
+        else {
+            const wchar_t* ff[] = { L"segoeui.ttf", L"segoeuib.ttf", L"tahoma.ttf", L"tahomabd.ttf", L"arial.ttf" };
+            for (auto f : ff) {
+                wstring src = g_win + L"\\Fonts\\" + f; std::string data;
+                if (!exists(src)) continue;
+                if (!readWhole(src, data, 64u << 20)) { wprintf(L"  note: font %ls not readable (%ls) - skipped\n", f, errText(GetLastError()).c_str()); continue; }
+                if (imgWriteData(fd + L"\\" + f, data.data(), data.size(), why)) ++fonts; else wprintf(L"  note: font skipped: %ls\n", why.c_str());
+            }
+        }
         wprintf(L"  Restore screen: picture screen + text menu fallback, %d font file(s) for Arabic.\n", fonts);
     }
     // sec fix 3 (H3b): this PC's key, so the restore system uses only the stores registered to this PC (store.sig) and never
     // auth.dat / licence / settings from another drive. Made by the engine itself (from its admin-only machine.key).
-    bool haveKey = false; uint8_t keySha[32];
+    // fix restore-image: the engine writes the key into the private work folder; setup then puts it into the image
+    // (the image's System32 may refuse new files to a program without backup rights).
+    bool haveKey = false; uint8_t keySha[32] = {0};
     if (good) {
-        wstring kf = s32 + L"\\snapkit-pc.key", ko;
-        DeleteFileW(kf.c_str());   // sec fix 9: an old key copy in a refreshed image is never kept
-        DWORD krc = run(L"\"" + s32 + L"\\snapkit.exe\" pc-key export \"" + kf + L"\"", &ko, false);
-        Payload pk; pk.path = kf;
-        if (krc == 0 && fileSha(kf, pk.sha)) { img.push_back(pk); memcpy(keySha, pk.sha, 32); haveKey = true; wprintf(L"  PC key put into the restore image (it only uses snapshot stores registered to this PC).\n"); }
-        else wprintf(L"  ! the PC key could not be made (code %lu) - the restore system will ignore stores on removable drives.\n", krc);
+        wstring kf = s32 + L"\\snapkit-pc.key", why, ko;
+        if (!imgRemoveExisting(kf, why)) { wprintf(L"  ! restore image: %ls\n", why.c_str()); good = false; }   // sec fix 9: an old key copy is never kept
+        wstring tmpKey = (g_work.empty() ? mnt + L"\\.." : g_work) + L"\\pc-image-" + randHex(6) + L".key";
+        DWORD krc = good ? run(L"\"" + s32 + L"\\snapkit.exe\" pc-key export \"" + tmpKey + L"\"", &ko, false) : 1;
+        std::string key;
+        if (good && krc == 0 && readWhole(tmpKey, key, 1 << 16) && !key.empty()) {
+            std::vector<Payload> one;
+            if (imgText(kf, key, one)) { img.push_back(one[0]); memcpy(keySha, one[0].sha, 32); haveKey = true; wprintf(L"  PC key put into the restore image (it only uses snapshot stores registered to this PC).\n"); }
+            else good = false;
+        } else if (good) {
+            wstring k1 = trimW(ko); if (k1.size() > 200) k1 = k1.substr(0, 200);
+            wprintf(L"  ! the PC key could not be made (code %lu%ls%ls) - the restore system will ignore stores on removable drives.\n", krc, k1.empty() ? L"" : L": ", k1.c_str());
+        }
+        if (!key.empty()) SecureZeroMemory(&key[0], key.size());
+        DeleteFileW(tmpKey.c_str());
     }
-    std::string ini = "[LaunchApps]\r\n";
-    if (exists(s32 + L"\\wpeinit.exe")) ini += "%SYSTEMROOT%\\System32\\wpeinit.exe\r\n";
-    ini += "%SYSTEMROOT%\\System32\\cmd.exe, /c %SYSTEMROOT%\\System32\\restore-start.cmd\r\n";
-    good = good && writeText(s32 + L"\\winpeshl.ini", ini);
-    if (good) { Payload pl; pl.path = s32 + L"\\winpeshl.ini"; skc::sha256(ini.data(), ini.size(), pl.sha); img.push_back(pl); }
+    if (good) {
+        std::string ini = "[LaunchApps]\r\n";
+        if (exists(s32 + L"\\wpeinit.exe")) ini += "%SYSTEMROOT%\\System32\\wpeinit.exe\r\n";
+        ini += "%SYSTEMROOT%\\System32\\cmd.exe, /c %SYSTEMROOT%\\System32\\restore-start.cmd\r\n";
+        good = imgText(s32 + L"\\winpeshl.ini", ini, img);
+    }
     // sec fix 9: the image marker (what is inside, for the next /update)
     std::string mk = good ? imageMarker(x64, haveKey ? keySha : nullptr) : "";
-    good = good && !mk.empty() && writeText(s32 + L"\\snapkit-image.txt", mk);
-    if (good) { Payload pl; pl.path = s32 + L"\\snapkit-image.txt"; skc::sha256(mk.data(), mk.size(), pl.sha); img.push_back(pl); markerOut = mk; }
+    if (good && mk.empty()) { wprintf(L"  ! restore image: the version note could not be made (a file inside SnapKitSetup.exe is missing).\n"); good = false; }
+    if (good) { good = imgText(s32 + L"\\snapkit-image.txt", mk, img); if (good) markerOut = mk; }
     if (good) {   // winpeshl.ini decides what runs at boot: read everything back
         good = recheck(img, L"before saving the restore image");
         if (good) wprintf(L"  %zu SnapKit files in the restore image checked (SHA-256).\n", img.size());
@@ -650,6 +838,8 @@ static bool fillImage(const wstring& mnt, bool x64, std::vector<Payload>& img, s
 static wstring g_winreArg;   // /winre <file or drive>  (or env SK_WINRE_SRC)
 static wstring g_pathUsed;   // plain words for the screen / log: which way the image was found
 static wstring g_winreTmp;   // temp mount folder used while extracting from an install image
+static wstring g_sdiHint;    // fix restore-image: a boot.sdi found next to the recovery image / on the Windows disc (copied to the work folder)
+static bool    g_reOffByUs = false;   // fix restore-image: "reagentc /disable" was run by setup -> always re-enabled afterwards
 static bool wimLooksOk(const wstring& p) {
     HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
@@ -659,46 +849,143 @@ static bool wimLooksOk(const wstring& p) {
 }
 static wstring lowerPath(wstring v) { for (auto& c : v) c = towlower(c); return v; }
 static bool endsWithI(const wstring& s, const wchar_t* e) { wstring a = lowerPath(s), b = e; return a.size() >= b.size() && a.compare(a.size() - b.size(), b.size(), b) == 0; }
-// take Winre.wim out of an install image (wim / esd): mount read-only, copy, discard
+// fix restore-image: copy with backup semantics (recovery folders such as C:\Recovery or a System Reserved partition are
+// often readable only by SYSTEM); every failure says which file and why
+static bool copyBackup(const wstring& src, const wstring& dst, wstring& why) {
+    HANDLE h = CreateFileW(src.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (h == INVALID_HANDLE_VALUE) { why = L"cannot open " + src + L" (" + errText(GetLastError()) + L")"; return false; }
+    HANDLE o = CreateFileW(dst.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (o == INVALID_HANDLE_VALUE) { why = L"cannot create " + dst + L" (" + errText(GetLastError()) + L")"; CloseHandle(h); return false; }
+    std::vector<uint8_t> b(1 << 20); DWORD n = 0, w = 0; bool ok = true; DWORD e = 0;
+    for (;;) {
+        if (!ReadFile(h, b.data(), (DWORD)b.size(), &n, nullptr)) { ok = false; e = GetLastError(); why = L"read error in " + src; break; }
+        if (!n) break;
+        if (!WriteFile(o, b.data(), n, &w, nullptr) || w != n) { ok = false; e = GetLastError(); why = L"write error in " + dst + L" - is the disk full?"; break; }
+    }
+    CloseHandle(o); CloseHandle(h);
+    if (!ok) { why += L" (" + errText(e) + L")"; DeleteFileW(dst.c_str()); }
+    return ok;
+}
+static void noteSdiNear(const wstring& dir, const wstring& work) {   // boot.sdi next to a recovery image / on a Windows disc
+    if (!g_sdiHint.empty()) return;
+    for (const wchar_t* sub : { L"\\boot.sdi", L"\\boot\\boot.sdi" }) {
+        wstring f = dir + sub, t = work + L"\\src-boot.sdi", why;
+        if (exists(f) && copyBackup(f, t, why)) { g_sdiHint = t; return; }
+    }
+}
+// take Winre.wim out of an install image (wim): mount read-only, copy, discard. Only the first two editions are tried
+// (Winre.wim is the same in every edition, and each mount takes minutes).
 static bool winreFromInstall(const wstring& wimIn, const wstring& work, wstring& outWim) {
-    wstring wim = wimIn, dism = L"\"" + g_sys + L"\\dism.exe\"", info;
-    wprintf(L"  Looking inside %ls for Winre.wim...\n", wimIn.c_str());
-    run(dism + L" /Get-WimInfo /WimFile:\"" + wim + L"\"", &info, false);
+    wstring dism = L"\"" + g_sys + L"\\dism.exe\"", info;
+    wprintf(L"  Looking inside %ls for Winre.wim (takes a few minutes)...\n", wimIn.c_str());
+    run(dism + L" /Get-WimInfo /WimFile:\"" + wimIn + L"\"", &info, false);
     std::vector<int> idx;
-    for (size_t p = 0; (p = info.find(L"Index : ", p)) != wstring::npos; p += 8) idx.push_back(_wtoi(info.c_str() + p + 8));
+    for (size_t p = 0; (p = info.find(L"Index : ", p)) != wstring::npos && idx.size() < 2; p += 8) idx.push_back(_wtoi(info.c_str() + p + 8));
     if (idx.empty()) idx.push_back(1);
-    bool esd = endsWithI(wimIn, L".esd");
     for (int ix : idx) {
-        wstring src = wim;
-        if (esd) {   // DISM cannot mount an .esd: export that one edition to a plain wim first
-            src = work + L"\\inst.wim"; DeleteFileW(src.c_str());
-            if (run(dism + L" /Export-Image /SourceImageFile:\"" + wim + L"\" /SourceIndex:" + std::to_wstring(ix) + L" /DestinationImageFile:\"" + src + L"\" /Compress:fast", nullptr, false) != 0) continue;
-        }
         wstring mnt = work + L"\\instmnt"; CreateDirectoryW(mnt.c_str(), nullptr); g_winreTmp = mnt;
-        if (run(dism + L" /Mount-Wim /WimFile:\"" + src + L"\" /Index:" + std::to_wstring(esd ? 1 : ix) + L" /MountDir:\"" + mnt + L"\" /ReadOnly", nullptr, false) != 0) { RemoveDirectoryW(mnt.c_str()); g_winreTmp.clear(); continue; }
-        wstring f = mnt + L"\\Windows\\System32\\Recovery\\Winre.wim";
+        DWORD mrc = run(dism + L" /Mount-Wim /WimFile:\"" + wimIn + L"\" /Index:" + std::to_wstring(ix) + L" /MountDir:\"" + mnt + L"\" /ReadOnly", nullptr, false);
+        if (mrc != 0) { wprintf(L"  ! DISM could not open edition %d of %ls (code %lu).\n", ix, wimIn.c_str(), mrc); run(dism + L" /Unmount-Wim /MountDir:\"" + mnt + L"\" /Discard", nullptr, false); RemoveDirectoryW(mnt.c_str()); g_winreTmp.clear(); continue; }
+        wstring f = mnt + L"\\Windows\\System32\\Recovery\\Winre.wim", why;
         bool ok = false;
-        if (exists(f)) { outWim = work + L"\\winre-src.wim"; ok = CopyFileW(f.c_str(), outWim.c_str(), FALSE) != 0; }
+        if (exists(f)) { outWim = work + L"\\winre-src.wim"; ok = copyBackup(f, outWim, why); if (!ok) wprintf(L"  ! %ls\n", why.c_str()); }
+        else wprintf(L"  Edition %d has no Winre.wim.\n", ix);
         run(dism + L" /Unmount-Wim /MountDir:\"" + mnt + L"\" /Discard", nullptr, false);
         RemoveDirectoryW(mnt.c_str()); g_winreTmp.clear();
-        if (esd) DeleteFileW(src.c_str());
         if (ok && wimLooksOk(outWim)) return true;
     }
     return false;
 }
+// a Windows disc / USB / unpacked ISO folder. Dual-architecture discs keep their files in x64\ and x86\: the folder that
+// matches this Windows is tried first. Order: install.wim -> its Winre.wim; else sources\boot.wim (plain WinPE, index 1 -
+// every Windows disc has it, also discs with only install.esd, which Windows 7's DISM cannot read).
 static bool findInDiscRoot(const wstring& root, const wstring& work, wstring& out) {   // root like "E:\" or "E:\sources"
     wstring r = root; if (!r.empty() && r.back() != L'\\') r += L'\\';
-    for (const wchar_t* sub : {L"sources\\install.wim", L"sources\\install.esd", L"install.wim", L"install.esd"})
-        if (exists(r + sub) && winreFromInstall(r + sub, work, out)) return true;
+    std::vector<wstring> bases = { r, r + (g_os64 ? L"x64\\" : L"x86\\") };
+    if (endsWithI(r, L"sources\\")) bases.push_back(r.substr(0, r.size() - 8));
+    for (auto& b : bases)
+        for (const wchar_t* sub : {L"sources\\install.wim", L"install.wim"})
+            if (exists(b + sub) && winreFromInstall(b + sub, work, out)) { noteSdiNear(b.substr(0, b.size() - 1), work); return true; }
+    for (auto& b : bases)
+        for (const wchar_t* sub : {L"sources\\boot.wim", L"boot.wim"}) {
+            wstring f = b + sub, why; if (!wimLooksOk(f)) continue;
+            wprintf(L"  Using the Windows start-up image %ls (Windows PE).\n", f.c_str());
+            out = work + L"\\winre-src.wim";
+            if (copyBackup(f, out, why)) { noteSdiNear(b.substr(0, b.size() - 1), work); return true; }
+            wprintf(L"  ! %ls\n", why.c_str());
+        }
     return false;
 }
-static bool findWinREAnywhere(const wstring& work, wstring& wimOut, bool& reDisabledByUs) {
-    reDisabledByUs = false; g_pathUsed.clear();
+static bool osAtLeast(DWORD major, DWORD minor) {   // real version (RtlGetVersion ignores the compatibility manifest)
+    typedef LONG (WINAPI *Fn)(OSVERSIONINFOW*);
+    OSVERSIONINFOW v{}; v.dwOSVersionInfoSize = sizeof(v);
+    if (auto f = (Fn)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion")) f(&v);
+    return v.dwMajorVersion > major || (v.dwMajorVersion == major && v.dwMinorVersion >= minor);
+}
+// fix restore-image: Windows 7 cannot open an ISO file (no Mount-DiskImage), and on newer Windows opening one can fail
+// (policy, broken shell extension). SnapKit then reads the ISO itself (UDF, src/sk_udf.h) and copies only
+// sources\boot.wim + boot\boot.sdi out of it.
+static bool bootWimFromIsoFile(const wstring& iso, const wstring& work, wstring& out) {
+    HANDLE h = CreateFileW(iso.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) { wprintf(L"  ! cannot open %ls (%ls)\n", iso.c_str(), errText(GetLastError()).c_str()); return false; }
+    LARGE_INTEGER sz{}; GetFileSizeEx(h, &sz);
+    auto rd = [h](uint64_t off, void* b, size_t n) -> bool {
+        LARGE_INTEGER li; li.QuadPart = (LONGLONG)off; if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN)) return false;
+        uint8_t* p = (uint8_t*)b; while (n) { DWORD c = (DWORD)(n > (1u << 20) ? (1u << 20) : n), r = 0; if (!ReadFile(h, p, c, &r, nullptr) || r != c) return false; p += c; n -= c; } return true; };
+    skudf::Reader u; std::string err; bool ok = false;
+    if (!u.open(rd, (uint64_t)sz.QuadPart, err)) wprintf(L"  ! %ls cannot be read as a Windows disc image: %hs\n", iso.c_str(), err.c_str());
+    else {
+        const char* pre[] = { "", g_os64 ? "x64/" : "x86/" };
+        for (const char* pf : pre) {
+            skudf::File f; if (!u.find(std::string(pf) + "sources/boot.wim", f, err)) continue;
+            wprintf(L"  Copying %hssources\\boot.wim out of the disc image (%llu MB)...\n", pf, (unsigned long long)(f.size >> 20));
+            out = work + L"\\winre-src.wim";
+            HANDLE o = CreateFileW(out.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (o == INVALID_HANDLE_VALUE) { wprintf(L"  ! cannot create %ls (%ls)\n", out.c_str(), errText(GetLastError()).c_str()); break; }
+            bool wok = u.copy(f, [o](const uint8_t* p, size_t n) { DWORD w = 0; return WriteFile(o, p, (DWORD)n, &w, nullptr) && w == n; }, err);
+            CloseHandle(o);
+            if (!wok || !wimLooksOk(out)) { wprintf(L"  ! copying boot.wim out of the disc image failed: %hs\n", wok ? "not a Windows image" : err.c_str()); DeleteFileW(out.c_str()); break; }
+            skudf::File sd;
+            if (g_sdiHint.empty() && u.find(std::string(pf) + "boot/boot.sdi", sd, err) && sd.size < (64u << 20)) {
+                wstring t = work + L"\\src-boot.sdi";
+                HANDLE so = CreateFileW(t.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (so != INVALID_HANDLE_VALUE) {
+                    bool sok = u.copy(sd, [so](const uint8_t* p, size_t n) { DWORD w = 0; return WriteFile(so, p, (DWORD)n, &w, nullptr) && w == n; }, err);
+                    CloseHandle(so); if (sok) g_sdiHint = t; else DeleteFileW(t.c_str());
+                }
+            }
+            ok = true; break;
+        }
+        if (!ok && err.size()) wprintf(L"  ! no sources\\boot.wim in the disc image (%hs)\n", err.c_str());
+    }
+    CloseHandle(h);
+    return ok;
+}
+static wstring psQuote(const wstring& v) { wstring r; for (wchar_t c : v) { if (c == L'\'') r += L"''"; else r += c; } return r; }   // PowerShell '...' literal
+// a recovery image on one volume root ("C:\" or "\\?\Volume{...}\"): the usual places, plus Recovery\<any folder>\Winre.wim
+// (Windows 7 keeps it in Recovery\{GUID}\ on C: or on the System Reserved partition)
+static bool winreOnRoot(const wstring& root, wstring& f) {
+    for (const wchar_t* sub : {L"Recovery\\WindowsRE\\Winre.wim", L"Winre.wim", L"Windows\\System32\\Recovery\\Winre.wim", L"$WinREAgent\\Scratch\\Winre.wim", L"Recovery\\Winre.wim"})
+        if (wimLooksOk(root + sub)) { f = root + sub; return true; }
+    WIN32_FIND_DATAW fd; HANDLE fh = FindFirstFileW((root + L"Recovery\\*").c_str(), &fd);
+    if (fh == INVALID_HANDLE_VALUE) return false;
+    bool got = false;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || fd.cFileName[0] == L'.') continue;
+        wstring c = root + L"Recovery\\" + fd.cFileName + L"\\Winre.wim";
+        if (wimLooksOk(c)) { f = c; got = true; }
+    } while (!got && FindNextFileW(fh, &fd));
+    FindClose(fh);
+    return got;
+}
+static bool findWinREAnywhere(const wstring& work, wstring& wimOut) {
+    g_pathUsed.clear(); g_sdiHint.clear();
+    backupPriv(true);   // fix restore-image: recovery folders are often SYSTEM-only
+    struct PrivOff { ~PrivOff() { backupPriv(false); } } privOff;
     wstring local = g_sys + L"\\Recovery\\Winre.wim";
-    bool skipLocal0 = false; { wchar_t e[16]; if (skHookVar(L"SK_WINRE_NOLOCAL", e, 16)) skipLocal0 = true; }   // test switch: pretend this PC has no recovery
-    if (!skipLocal0 && exists(local)) { wimOut = local; g_pathUsed = L"This PC's own Windows Recovery image."; return true; }
+    bool skipLocal = false; { wchar_t e[16]; if (skHookVar(L"SK_WINRE_NOLOCAL", e, 16)) skipLocal = true; }   // test switch: pretend this PC has no recovery
+    if (!skipLocal && wimLooksOk(local)) { wimOut = local; g_pathUsed = L"This PC's own Windows Recovery image."; return true; }
     wstring arg = g_winreArg; { wchar_t e[1024]; if (arg.empty() && skHookVar(L"SK_WINRE_SRC", e, 1024)) arg = e; }
-    bool skipLocal = false; { wchar_t e[16]; if (skHookVar(L"SK_WINRE_NOLOCAL", e, 16)) skipLocal = true; }
     if (!skipLocal) {
         // 2. where reagentc says it is
         wstring info; run(L"\"" + g_sys + L"\\reagentc.exe\" /info", &info, false);
@@ -710,38 +997,55 @@ static bool findWinREAnywhere(const wstring& work, wstring& wimOut, bool& reDisa
             wstring f = loc + L"\\Winre.wim";
             if (wimLooksOk(f)) { wimOut = f; g_pathUsed = L"Windows Recovery image found where Windows registered it."; return true; }
         }
-        // 3. hidden copies on every fixed drive
+        // 3. hidden copies on every fixed drive, then on partitions without a drive letter (recovery / System Reserved)
         for (wchar_t d = L'C'; d <= L'Z'; d++) {
-            wstring root = wstring(1, d) + L":\\";
+            wstring root = wstring(1, d) + L":\\", f;
             if (GetDriveTypeW(root.c_str()) != DRIVE_FIXED) continue;
-            for (const wchar_t* sub : {L"Recovery\\WindowsRE\\Winre.wim", L"Winre.wim", L"Windows\\System32\\Recovery\\Winre.wim", L"$WinREAgent\\Scratch\\Winre.wim", L"Recovery\\Winre.wim"}) {
-                wstring f = root + sub;
-                if (wimLooksOk(f)) { wimOut = f; g_pathUsed = L"Hidden Windows Recovery image found on drive " + wstring(1, d) + L":."; return true; }
-            }
+            if (winreOnRoot(root, f)) { wimOut = f; g_pathUsed = L"Hidden Windows Recovery image found on drive " + wstring(1, d) + L":."; return true; }
         }
-        // 4. disabled by Windows: switch it off to make Windows put the file back, copy, re-enable later
+        {   wchar_t vn[MAX_PATH]; HANDLE fv = FindFirstVolumeW(vn, MAX_PATH); bool got = false;
+            if (fv != INVALID_HANDLE_VALUE) {
+                do {
+                    wchar_t names[512] = {0}; DWORD rl = 0;
+                    if (GetVolumePathNamesForVolumeNameW(vn, names, 512, &rl) && names[0]) continue;   // has a letter: done above
+                    if (GetDriveTypeW(vn) != DRIVE_FIXED) continue;
+                    wstring f; if (winreOnRoot(vn, f)) { wimOut = f; got = true; }
+                } while (!got && FindNextVolumeW(fv, vn, MAX_PATH));
+                FindVolumeClose(fv);
+            }
+            if (got) { g_pathUsed = L"Hidden Windows Recovery image found on a partition without a drive letter."; return true; }
+        }
+        // 4. Windows may keep it where only it can see: switch Windows Recovery off (Windows then puts Winre.wim back into
+        //    System32\Recovery), copy, and switch it on again afterwards in every case
         if (exists(g_sys + L"\\reagentc.exe")) {
-            wprintf(L"  Windows Recovery is enabled; temporarily disabling it to copy its image...\n");
-            wstring out; run(L"\"" + g_sys + L"\\reagentc.exe\" /disable", &out, false);
-            if (exists(local)) { wimOut = local; reDisabledByUs = true; g_pathUsed = L"This PC's own Windows Recovery image."; return true; }
+            wprintf(L"  Asking Windows Recovery for its image (it is switched off for a moment and on again afterwards)...\n");
+            wstring out; DWORD rrc = run(L"\"" + g_sys + L"\\reagentc.exe\" /disable", &out, false);
+            if (rrc == 0) g_reOffByUs = true;
+            if (wimLooksOk(local)) { wimOut = local; g_pathUsed = L"This PC's own Windows Recovery image."; return true; }
         }
     }
     // 5. a Windows ISO / install image / winre.wim / disc / USB
-    wstring tmp = work + L"\\winre-src.wim";
     if (!arg.empty()) {
         wstring a = arg; while (!a.empty() && (a.front() == L'"' || a.front() == L' ')) a.erase(0, 1); while (!a.empty() && (a.back() == L'"' || a.back() == L' ')) a.pop_back();
         if (endsWithI(a, L".iso")) {
-            wprintf(L"  Opening the Windows disc image %ls...\n", a.c_str());
-            wstring o; run(L"powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$i=Mount-DiskImage -ImagePath '" + a + L"' -PassThru; ($i|Get-Volume).DriveLetter\"", &o, false);
-            wchar_t dl = 0; for (wchar_t c : o) if (iswalpha(c)) { dl = towupper(c); break; }
-            bool ok = dl && findInDiscRoot(wstring(1, dl) + L":\\", work, wimOut);
-            run(L"powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Dismount-DiskImage -ImagePath '" + a + L"' | Out-Null\"", nullptr, false);
+            bool ok = false;
+            bool noMount = false; { wchar_t e[16]; if (skHookVar(L"SK_ISO_NOMOUNT", e, 16)) noMount = true; }   // test switch: behave like Windows 7
+            if (osAtLeast(6, 2) && !noMount) {   // Windows 8 and newer can open an ISO themselves
+                wprintf(L"  Opening the Windows disc image %ls...\n", a.c_str());
+                wstring ps = L"\"" + g_sys + L"\\WindowsPowerShell\\v1.0\\powershell.exe\"", o;
+                run(ps + L" -NoProfile -ExecutionPolicy Bypass -Command \"$i=Mount-DiskImage -ImagePath '" + psQuote(a) + L"' -PassThru; ($i|Get-Volume).DriveLetter\"", &o, false);
+                wchar_t dl = 0; for (wchar_t c : o) if (iswalpha(c)) { dl = towupper(c); break; }
+                ok = dl && findInDiscRoot(wstring(1, dl) + L":\\", work, wimOut);
+                run(ps + L" -NoProfile -ExecutionPolicy Bypass -Command \"Dismount-DiskImage -ImagePath '" + psQuote(a) + L"' | Out-Null\"", nullptr, false);
+                if (!dl) wprintf(L"  Windows could not open the disc image - SnapKit reads it itself.\n");
+            }
+            if (!ok) ok = bootWimFromIsoFile(a, work, wimOut);
             if (ok) { g_pathUsed = L"Winre.wim taken from the Windows disc image you chose."; return true; }
         } else if (endsWithI(a, L".wim") || endsWithI(a, L".esd")) {
             if (wimLooksOk(a)) {
-                if (lowerPath(a).find(L"winre") != wstring::npos || lowerPath(a).find(L"boot.wim") != wstring::npos) { wimOut = a; g_pathUsed = L"Recovery image file you chose."; return true; }
+                if (lowerPath(a).find(L"winre") != wstring::npos || lowerPath(a).find(L"boot.wim") != wstring::npos) { wimOut = a; noteSdiNear(dirOf(a), work); g_pathUsed = L"Recovery image file you chose."; return true; }
                 if (winreFromInstall(a, work, wimOut)) { g_pathUsed = L"Winre.wim taken from the install image you chose."; return true; }
-            }
+            } else if (endsWithI(a, L".esd")) wprintf(L"  ! %ls is an .esd file - choose the Windows ISO or its sources\\boot.wim instead.\n", a.c_str());
         } else if (a.size() <= 3 && iswalpha(a[0])) {
             if (findInDiscRoot(a, work, wimOut)) { g_pathUsed = L"Winre.wim taken from the Windows disc / USB you chose."; return true; }
         } else if (findInDiscRoot(a, work, wimOut)) { g_pathUsed = L"Winre.wim taken from the folder you chose."; return true; }
@@ -753,8 +1057,14 @@ static bool findWinREAnywhere(const wstring& work, wstring& wimOut, bool& reDisa
         if (t != DRIVE_CDROM && t != DRIVE_REMOVABLE) continue;
         if (findInDiscRoot(root, work, wimOut)) { g_pathUsed = L"Winre.wim taken from the Windows disc / USB in drive " + wstring(1, d) + L":."; return true; }
     }
-    (void)tmp;
     return false;
+}
+static void reEnableRecovery() {   // give Windows its recovery back whenever setup switched it off
+    if (!g_reOffByUs) return;
+    wstring o; DWORD rc = run(L"\"" + g_sys + L"\\reagentc.exe\" /enable", &o, false);
+    if (rc == 0) wprintf(L"  Windows Recovery re-enabled.\n");
+    else wprintf(L"  ! Windows Recovery could not be switched on again (code %lu). Run as administrator:  reagentc /enable\n", rc);
+    g_reOffByUs = false;
 }
 
 static bool wzBrowseIso(HWND owner, wstring& path) {   // gui pass 2
@@ -769,40 +1079,73 @@ static bool wzAskIso() {
     wstring p; if (!wzBrowseIso(nullptr, p)) return false;
     g_winreArg = p; return true;
 }
+// fix restore-image: one plain EN + AR line for every way the restore image can fail, after the technical reason
+static int imageBits(const wstring& mnt);   // further down (sec fix 9)
+static void imageFailed(const wstring& why) {
+    wprintf(L"  ! could not finish the restore image: %ls\n", why.c_str());
+    sayEnAr(L"    The SnapKit Restore start-up system could not be made on this PC. Nothing was installed and the unfinished image was thrown away.\n"
+            L"    Send the text above (or the log) to support. Developed by Anis Ansari - anis.ansari1991@gmail.com",
+            L"    تعذّر إنشاء نظام بدء الاستعادة SnapKit Restore على هذا الجهاز. لم يتم تثبيت أي شيء وتم حذف الصورة غير المكتملة. أرسل النص أعلاه (أو السجل) إلى الدعم.");
+}
+static DWORD dismUnmount(const wstring& dism, const wstring& mnt, bool commit) {
+    DWORD rc = run(dism + L" /Unmount-Wim /MountDir:\"" + mnt + L"\" " + (commit ? L"/Commit" : L"/Discard"));
+    if (rc != 0 && !commit) {   // a mount that cannot be thrown away is cleaned up by DISM itself, so no image stays mounted
+        wprintf(L"  ! DISM could not close the image (code %lu) - cleaning up with DISM /Cleanup-Wim...\n", rc);
+        run(dism + L" /Cleanup-Wim", nullptr, false);
+        if (!exists(mnt + L"\\Windows")) rc = 0;
+    }
+    return rc;
+}
 static bool buildFromWinRE(const wstring& work, const wstring& exeName, wstring& wimOut, wstring& sdiOut) {
     wprintf(L"\n[2/4] Building the SnapKit Restore system from this PC's Windows Recovery image...\n");
-    wstring src; bool reOff = false;
-    bool found = findWinREAnywhere(work, src, reOff);
-    if (!found && g_wizard && wzAskIso()) found = findWinREAnywhere(work, src, reOff);   // gui pass 2: choose a Windows ISO in a window
+    wstring dism = L"\"" + g_sys + L"\\dism.exe\"";
+    if (!exists(g_sys + L"\\dism.exe")) { imageFailed(L"Windows' own DISM tool (" + g_sys + L"\\dism.exe) is missing on this PC (stripped Windows?)"); return false; }
+    wstring src;
+    bool found = findWinREAnywhere(work, src);
+    if (!found && g_wizard && wzAskIso()) found = findWinREAnywhere(work, src);   // gui pass 2: choose a Windows ISO in a window
     if (!found) {
+        reEnableRecovery();
         wprintf(L"  ! No Windows Recovery image (winre.wim) was found on this PC, and no Windows disc / USB / ISO was given.\n"
                 L"    What you can do (any one):\n"
                 L"      - run again with a Windows ISO:  SnapKitSetup.exe /winre D:\\Windows.iso   (a Windows USB or DVD in the drive works too)\n"
+                L"        The ISO must be the same kind as this Windows: %ls-bit. Any edition and any activation state works.\n"
                 L"      - put an ADK-built boot.wim + boot.sdi next to SnapKitSetup.exe\n"
                 L"      - make a SnapKit Rescue USB from another PC and boot this PC from it.\n"
                 L"    Restoring from inside Windows keeps working without this. Boot-time restore needs one of the above.\n"
                 L"    [AR] \u0644\u0645 \u064a\u062a\u0645 \u0627\u0644\u0639\u062b\u0648\u0631 \u0639\u0644\u0649 \u0635\u0648\u0631\u0629 \u0627\u0644\u0627\u0633\u062a\u0639\u0627\u062f\u0629 \u0641\u064a \u0647\u0630\u0627 \u0627\u0644\u062c\u0647\u0627\u0632. \u0627\u0633\u062a\u062e\u062f\u0645 \u0645\u0644\u0641 ISO \u0644\u0648\u064a\u0646\u062f\u0648\u0632 \u0623\u0648 USB.\n"
-                L"    Developed by Anis Ansari - anis.ansari1991@gmail.com\n");
+                L"    Developed by Anis Ansari - anis.ansari1991@gmail.com\n", g_os64 ? L"64" : L"32");
         return false;
     }
     wprintf(L"  Restore image source: %ls\n", g_pathUsed.c_str());
+    wprintf(L"    (%ls)\n", src.c_str());
+    noteSdiNear(dirOf(src), work);
     wimOut = work + L"\\boot.wim";
-    BOOL ok = CopyFileW(src.c_str(), wimOut.c_str(), FALSE);
-    if (reOff) {   // give Windows its recovery back immediately
-        wstring o; run(L"\"" + g_sys + L"\\reagentc.exe\" /enable", &o, false);
-        wprintf(L"  Windows Recovery re-enabled.\n");
-    }
-    if (!ok) { wprintf(L"  ! copy of winre.wim failed (error %lu)\n", GetLastError()); return false; }
+    wstring why;
+    bool ok;
+    {   backupPriv(true); ok = copyBackup(src, wimOut, why); backupPriv(false); }
+    reEnableRecovery();   // give Windows its recovery back immediately (also after a failed copy)
+    if (!ok) { imageFailed(L"copy of the recovery image failed: " + why); return false; }
     SetFileAttributesW(wimOut.c_str(), FILE_ATTRIBUTE_NORMAL);
+    // boot.sdi first (before the long mount): this Windows' own, else the one next to the recovery image / on the disc
+    {   const wchar_t* sdiCands[] = { L"\\Boot\\DVD\\PCAT\\boot.sdi", L"\\Boot\\DVD\\EFI\\boot.sdi", L"\\Boot\\PCAT\\boot.sdi" };
+        wstring t = work + L"\\boot.sdi";
+        for (auto c : sdiCands) if (exists(g_win + c)) { if (copyBackup(g_win + c, t, why)) { sdiOut = t; break; } wprintf(L"  note: %ls\n", why.c_str()); }
+        if (sdiOut.empty() && !g_sdiHint.empty() && CopyFileW(g_sdiHint.c_str(), t.c_str(), FALSE)) { sdiOut = t; wprintf(L"  boot.sdi taken from the recovery image's folder / the Windows disc.\n"); }
+        if (sdiOut.empty()) { imageFailed(L"boot.sdi (needed to start the restore system) is missing in " + g_win + L"\\Boot and next to the recovery image - choose a Windows ISO / USB of the same Windows version"); return false; }
+    }
 
     // sec fix 2: the mount folder is new, inside the private work folder (never an existing folder someone else made)
     wstring mnt = work + L"\\mount";
-    if (!CreateDirectoryW(mnt.c_str(), nullptr)) { wprintf(L"  ! cannot create the mount folder %ls (error %lu)\n", mnt.c_str(), GetLastError()); return false; }
-    wstring dism = L"\"" + g_sys + L"\\dism.exe\"";
+    if (!CreateDirectoryW(mnt.c_str(), nullptr)) { imageFailed(L"cannot create the mount folder " + mnt + L" (" + errText(GetLastError()) + L")"); return false; }
     wprintf(L"  Mounting image (takes a minute)...\n");
     g_mounted = mnt;   // from here a failure discards the mount before the folder is deleted
-    if (run(dism + L" /Mount-Wim /WimFile:\"" + wimOut + L"\" /Index:1 /MountDir:\"" + mnt + L"\"") != 0) {
-        wprintf(L"  ! DISM mount failed.\n"); return false;
+    DWORD mrc = run(dism + L" /Mount-Wim /WimFile:\"" + wimOut + L"\" /Index:1 /MountDir:\"" + mnt + L"\"");
+    if (mrc != 0) {   // a mount left over from an earlier failed run blocks DISM: clean up once and try again
+        wprintf(L"  DISM could not mount the image (code %lu) - cleaning up old mounts and trying once more...\n", mrc);
+        run(dism + L" /Unmount-Wim /MountDir:\"" + mnt + L"\" /Discard", nullptr, false);
+        run(dism + L" /Cleanup-Wim", nullptr, false);
+        mrc = run(dism + L" /Mount-Wim /WimFile:\"" + wimOut + L"\" /Index:1 /MountDir:\"" + mnt + L"\"");
+        if (mrc != 0) { dismUnmount(dism, mnt, false); g_mounted.clear(); RemoveDirectoryW(mnt.c_str()); imageFailed(L"DISM could not mount the recovery image (code " + std::to_wstring(mrc) + L"; details in C:\\Windows\\Logs\\DISM\\dism.log)"); return false; }
     }
     testHold(L"SK_SETUP_TEST_HOLD");
     {   // sec fix 2: close the image to normal accounts before anything of ours goes into it
@@ -810,9 +1153,19 @@ static bool buildFromWinRE(const wstring& work, const wstring& exeName, wstring&
         backupPriv(true); closeImage(mnt, 0, closed, items); backupPriv(false);
         wprintf(L"  Restore image closed to normal accounts (%zu of %zu items had write rights for them).\n", closed, items);
     }
-    bool x64 = exeName == L"snapkit64.exe";
+    // fix restore-image: the restore system must be the same kind (32 / 64-bit) as this Windows - a 64-bit ISO on 32-bit
+    // Windows (or the other way round) would not start, or SnapKit could not run in it
+    int bits = imageBits(mnt);
+    bool good = true; wstring reason;
+    if (bits > 0 && (bits == 64) != g_os64) {
+        good = false;
+        reason = L"the recovery image is " + std::to_wstring(bits) + L"-bit but this Windows is " + (g_os64 ? L"64" : L"32") + L"-bit - choose a " + (g_os64 ? L"64" : L"32") + L"-bit Windows ISO";
+        sayEnAr(g_os64 ? L"  ! This Windows is 64-bit: choose a 64-bit Windows ISO / USB." : L"  ! This Windows is 32-bit: choose a 32-bit Windows ISO / USB.",
+                g_os64 ? L"  ! هذا الويندوز 64 بت: اختر ملف ISO أو USB لويندوز 64 بت." : L"  ! هذا الويندوز 32 بت: اختر ملف ISO أو USB لويندوز 32 بت.");
+    }
+    bool x64 = bits > 0 ? bits == 64 : exeName == L"snapkit64.exe";
     std::vector<Payload> img;   // files put into the image: checked when written and again right before the image is saved
-    bool good = fillImage(mnt, x64, img, g_imgMarker);   // sec fix 9: the same filling as the /update refresh
+    if (good) { good = fillImage(mnt, x64, img, g_imgMarker); if (!good) reason = L"a SnapKit file could not be put into the image (the line starting with ! above says which and why)"; }   // sec fix 9: the same filling as the /update refresh
     if (good) {   // sec fix 2: nothing in the image may belong to a normal account
         std::map<wstring, bool> cache; std::vector<wstring> bad; size_t items = 0;
         backupPriv(true); scanImage(mnt, 0, cache, bad, items); backupPriv(false);
@@ -820,19 +1173,16 @@ static bool buildFromWinRE(const wstring& work, const wstring& exeName, wstring&
             wprintf(L"  ! The restore image contains items that do not belong to Windows or an administrator - someone else\n"
                     L"    wrote into it while it was being built. The image is thrown away:\n");
             for (auto& b : bad) wprintf(L"      %ls\n", b.c_str());
-            good = false;
+            good = false; reason = L"items in the image belong to a normal account";
         } else wprintf(L"  Restore image checked: %zu items, all owned by Windows or an administrator.\n", items);
     }
     if (good) testHold(L"SK_SETUP_TEST_HOLD2");
-    wprintf(L"  Saving image...\n");
-    DWORD rc = run(dism + L" /Unmount-Wim /MountDir:\"" + mnt + L"\" " + (good ? L"/Commit" : L"/Discard"));
+    wprintf(good ? L"  Saving image...\n" : L"  Throwing the unfinished image away...\n");
+    DWORD rc = dismUnmount(dism, mnt, good);
     if (rc == 0) g_mounted.clear();
     RemoveDirectoryW(mnt.c_str());
-    if (!good || rc != 0) { wprintf(L"  ! could not finish the restore image.\n"); return false; }
-
-    const wchar_t* sdiCands[] = { L"\\Boot\\DVD\\PCAT\\boot.sdi", L"\\Boot\\DVD\\EFI\\boot.sdi", L"\\Boot\\PCAT\\boot.sdi" };
-    for (auto c : sdiCands) if (exists(g_win + c)) { sdiOut = work + L"\\boot.sdi"; CopyFileW((g_win + c).c_str(), sdiOut.c_str(), FALSE); break; }
-    if (sdiOut.empty()) { wprintf(L"  ! boot.sdi not found in %ls\\Boot\n", g_win.c_str()); return false; }
+    if (good && rc != 0) reason = L"DISM could not save the image (code " + std::to_wstring(rc) + L"; details in C:\\Windows\\Logs\\DISM\\dism.log)";
+    if (!good || rc != 0) { imageFailed(reason); return false; }
     wprintf(L"  Restore system ready.\n");
     return true;
 }
@@ -850,8 +1200,18 @@ static void injectPcKey(const wstring& work, const wstring& wim, const wstring& 
         g_mounted.clear(); RemoveDirectoryW(mnt.c_str());
         wprintf(L"  ! PC key not added (the image could not be mounted) - removable drives will be ignored by the restore system.\n"); return;
     }
-    wstring kf = mnt + L"\\Windows\\System32\\snapkit-pc.key", ko;
-    bool ok = exists(mnt + L"\\Windows\\System32") && run(L"\"" + engine + L"\" pc-key export \"" + kf + L"\"", &ko, false) == 0;
+    // fix restore-image: the engine writes the key into the private work folder, setup puts it into the image with
+    // backup rights (an existing old key or a TrustedInstaller-owned System32 no longer makes this fail silently)
+    wstring kf = mnt + L"\\Windows\\System32\\snapkit-pc.key", ko, tk = work + L"\\pc-inject-" + randHex(6) + L".key";
+    std::string key; bool ok = false;
+    if (!exists(mnt + L"\\Windows\\System32")) wprintf(L"  ! the image has no Windows\\System32 folder.\n");
+    else {
+        DWORD krc = run(L"\"" + engine + L"\" pc-key export \"" + tk + L"\"", &ko, false);
+        if (krc != 0 || !readWhole(tk, key, 1 << 16) || key.empty()) wprintf(L"  ! the PC key could not be made (code %lu).\n", krc);
+        else { std::vector<Payload> one; backupPriv(true, true); ok = imgText(kf, key, one); backupPriv(false); }
+    }
+    if (!key.empty()) SecureZeroMemory(&key[0], key.size());
+    DeleteFileW(tk.c_str());
     DWORD rc = run(dism + L" /Unmount-Wim /MountDir:\"" + mnt + L"\" " + (ok ? L"/Commit" : L"/Discard"), nullptr, false);
     if (rc == 0) g_mounted.clear();
     RemoveDirectoryW(mnt.c_str());

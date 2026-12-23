@@ -5,6 +5,9 @@
 #  C. NOLOCAL + /winre <drive> where sources\install.wim (a fake Windows disc, Winre.wim inside) -> Winre.wim taken out, image built
 #  D. NOLOCAL + nothing given -> exit 3, plain EN + AR message with the credit line and the options; no partial image;
 #     Windows Recovery state untouched
+#  E-G (fix restore-image, real Win7 x64 / Win10 32-bit exit 3): E protected TrustedInstaller-owned read-only winpeshl.ini +
+#     old restore-menu.cmd in the image are replaced; F a folder in the way -> exit 3 naming the file + reason, nothing left
+#     mounted; G a Windows ISO read by SnapKit's own UDF reader (SK_ISO_NOMOUNT = like Windows 7, no Mount-DiskImage)
 Log "---- sec fix 11: WinRE fallback chain"
 $w11 = "$vdir\sec11"
 Remove-Item $w11 -Recurse -Force -ErrorAction SilentlyContinue
@@ -64,6 +67,110 @@ try {
     Result 'sec11 D: plain message: options, Arabic line, credit + email' ($r.out -match 'No Windows Recovery image' -and $r.out -match '/winre' -and $r.out -match 'Rescue USB' -and $r.out -match 'Developed by Anis Ansari' -and $r.out -match 'anis\.ansari1991@gmail\.com' -and $r.out -match "\[AR\]") ''
     Result 'sec11 D: says in-Windows restore keeps working' ($r.out -match 'inside Windows keeps working|from inside Windows keeps working') ''
     Result 'sec11 D: Windows Recovery state left as it was' (($before -replace '\s','') -eq ($after -replace '\s','')) ''
+
+    # ---- E. fix restore-image (real Win7 x64 / Win10 32-bit PCs failed with exit 3): the recovery image already holds
+    #         System32\winpeshl.ini (and an old SnapKit file) owned by TrustedInstaller, Administrators read-only,
+    #         attributes read-only + hidden + system -> setup must replace them and build the image
+    $okE = $false
+    if ($haveSrc) {
+        Copy-Item "$w11\winre.wim" "$w11\winre-ti.wim" -Force; (Get-Item "$w11\winre-ti.wim").Attributes = 'Normal'
+        $m = "$w11\timnt"; New-Item -ItemType Directory -Force $m | Out-Null
+        $mr = Run 'dism.exe' @('/Mount-Wim', "/WimFile:$w11\winre-ti.wim", '/Index:1', "/MountDir:$m") $null 900
+        if ($mr.code -eq 0) {
+            $ini = "$m\Windows\System32\winpeshl.ini"
+            if (Test-Path -LiteralPath $ini) {
+                $a0 = (Get-Item -LiteralPath $ini -Force).Attributes; $o0 = (Get-Acl -LiteralPath $ini).Owner
+                Log "  runner's own recovery image already has winpeshl.ini: owner $o0, attributes $a0"
+            } else { Log "  runner's own recovery image has no winpeshl.ini - planting one" }
+            foreach ($f in @($ini, "$m\Windows\System32\restore-menu.cmd")) {
+                if (-not (Test-Path -LiteralPath $f)) { [IO.File]::WriteAllText($f, "[LaunchApp]`r`nAppPath=X:\sources\recovery\recenv.exe`r`n") }
+                & attrib.exe +r +h +s $f | Out-Null
+                & icacls.exe $f /setowner 'NT SERVICE\TrustedInstaller' | Out-Null
+                & icacls.exe $f /inheritance:r /grant:r 'NT SERVICE\TrustedInstaller:F' 'NT AUTHORITY\SYSTEM:RX' 'BUILTIN\Administrators:RX' 'BUILTIN\Users:RX' | Out-Null
+            }
+            $o1 = (Get-Acl -LiteralPath $ini).Owner; $a1 = (Get-Item -LiteralPath $ini -Force).Attributes
+            $denied = $false; try { [IO.File]::WriteAllText($ini, 'x') } catch { $denied = $true }
+            Log "  planted: owner $o1, attributes $a1, plain overwrite refused: $denied"
+            $cm = Run 'dism.exe' @('/Unmount-Wim', "/MountDir:$m", '/Commit') $null 900
+            $okE = $cm.code -eq 0 -and $o1 -match 'TrustedInstaller' -and $denied
+        }
+        Remove-Item $m -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    Result 'restore-image E: test image has a TrustedInstaller-owned, read-only winpeshl.ini that a plain overwrite cannot change' $okE ''
+    if ($okE) {
+        $imgE = "$w11\imgE"
+        $r = Run $setup @('/silent', '/winre', "$w11\winre-ti.wim", '/buildimage', $imgE) $null 1500
+        Result 'restore-image E: setup replaces the protected files and builds the image (exit 0)' ($r.code -eq 0 -and (Test-Path "$imgE\boot.wim") -and $r.out -match 'replacing Windows\\System32\\winpeshl\.ini' -and $r.out -match 'SnapKit files in the restore image checked') "exit=$($r.code)"
+        $okIn = $false; $m2 = "$w11\chk"; New-Item -ItemType Directory -Force $m2 | Out-Null
+        if ((Run 'dism.exe' @('/Mount-Wim', "/WimFile:$imgE\boot.wim", '/Index:1', "/MountDir:$m2", '/ReadOnly') $null 900).code -eq 0) {
+            $t = Get-Content -LiteralPath "$m2\Windows\System32\winpeshl.ini" -Raw -ErrorAction SilentlyContinue
+            $mt = Get-Content -LiteralPath "$m2\Windows\System32\restore-menu.cmd" -Raw -ErrorAction SilentlyContinue
+            $menuOk = $mt -match 'Anis Ansari' -and $mt -notmatch 'recenv'
+            $okIn = $t -match 'restore-start\.cmd' -and $menuOk
+            Log "  winpeshl.ini in the new image: $t  restore-menu.cmd = SnapKit's: $menuOk"
+            Run 'dism.exe' @('/Unmount-Wim', "/MountDir:$m2", '/Discard') $null 600 | Out-Null
+        }
+        Remove-Item $m2 -Recurse -Force -ErrorAction SilentlyContinue
+        Result 'restore-image E: the saved image starts SnapKit (new winpeshl.ini, SnapKit restore-menu.cmd)' $okIn ''
+    }
+
+    # ---- F. every failing step says which file and why (a folder in the way of winpeshl.ini), mount thrown away
+    $okF = $false
+    if ($haveSrc) {
+        Copy-Item "$w11\winre.wim" "$w11\winre-bad.wim" -Force; (Get-Item "$w11\winre-bad.wim").Attributes = 'Normal'
+        $m = "$w11\fmnt"; New-Item -ItemType Directory -Force $m | Out-Null
+        if ((Run 'dism.exe' @('/Mount-Wim', "/WimFile:$w11\winre-bad.wim", '/Index:1', "/MountDir:$m") $null 900).code -eq 0) {
+            $ini = "$m\Windows\System32\winpeshl.ini"
+            if (Test-Path -LiteralPath $ini) { & attrib.exe -r -h -s $ini | Out-Null; & takeown.exe /f $ini /a | Out-Null; & icacls.exe $ini /grant 'BUILTIN\Administrators:F' | Out-Null; Remove-Item -LiteralPath $ini -Force }
+            New-Item -ItemType Directory -Force "$ini" | Out-Null; Set-Content "$ini\keep.txt" 'x'
+            $okF = (Run 'dism.exe' @('/Unmount-Wim', "/MountDir:$m", '/Commit') $null 900).code -eq 0
+        }
+        Remove-Item $m -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if ($okF) {
+        $imgF = "$w11\imgF"
+        $r = Run $setup @('/silent', '/winre', "$w11\winre-bad.wim", '/buildimage', $imgF) $null 1500
+        $left = (Run 'dism.exe' @('/Get-MountedWimInfo')).out
+        Result 'restore-image F: a step that cannot work -> exit 3 with the file and the reason, EN + AR line, credit' ($r.code -eq 3 -and $r.out -match 'winpeshl\.ini is in the way' -and $r.out -match 'could not finish the restore image' -and $r.out -match 'Developed by Anis Ansari' -and -not (Test-Path "$imgF\boot.wim")) "exit=$($r.code)"
+        Result 'restore-image F: the unfinished image was thrown away (nothing left mounted)' ($left -match 'No mounted images found') ''
+    } else { Result 'restore-image F: test image with a folder in the way prepared' $false '' }
+
+    # ---- G. a Windows ISO opened WITHOUT Mount-DiskImage (Windows 7 has none): SnapKit reads the UDF disc image itself
+    $okG = $false; $iso = "$w11\win-test.iso"
+    if ($haveSrc) {
+        try {
+            if (-not ('SkIsoWriter' -as [type])) {
+                Add-Type -TypeDefinition @'
+using System; using System.IO; using System.Runtime.InteropServices; using System.Runtime.InteropServices.ComTypes;
+public static class SkIsoWriter {
+    public static void Save(object stream, string path) {
+        IStream s = (IStream)stream; byte[] buf = new byte[1 << 20]; IntPtr pr = Marshal.AllocHGlobal(4);
+        try { using (FileStream o = File.Create(path)) { while (true) { s.Read(buf, buf.Length, pr); int n = Marshal.ReadInt32(pr); if (n <= 0) break; o.Write(buf, 0, n); } } }
+        finally { Marshal.FreeHGlobal(pr); }
+    }
+}
+'@
+            }
+            $src = "$w11\isosrc"; New-Item -ItemType Directory -Force "$src\sources", "$src\boot" | Out-Null
+            Copy-Item "$w11\winre.wim" "$src\sources\boot.wim" -Force
+            $sdi = @("$env:WINDIR\Boot\DVD\PCAT\boot.sdi", "$env:WINDIR\Boot\DVD\EFI\boot.sdi") | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if ($sdi) { Copy-Item $sdi "$src\boot\boot.sdi" -Force }
+            $fsi = New-Object -ComObject IMAPI2FS.MsftFileSystemImage
+            $fsi.FileSystemsToCreate = 4; $fsi.UDFRevision = 0x102; $fsi.FreeMediaBlocks = 0; $fsi.VolumeName = 'SKTESTWIN'
+            $fsi.Root.AddTree($src, $false)
+            [SkIsoWriter]::Save($fsi.CreateResultImage().ImageStream, $iso)
+            $okG = (Test-Path $iso) -and (Get-Item $iso).Length -gt 1MB
+        } catch { Log "  ISO could not be made with IMAPI2: $_" }
+    }
+    Result 'restore-image G: test Windows ISO (UDF, made by Windows IMAPI2) with sources\boot.wim' $okG "$iso"
+    if ($okG) {
+        $env:SK_ISO_NOMOUNT = '1'
+        try {
+            $imgG = "$w11\imgG"
+            $r = Run $setup @('/silent', '/winre', $iso, '/buildimage', $imgG) $null 1500
+            Result 'restore-image G: ISO read by SnapKit itself (no Mount-DiskImage, like Windows 7) -> image built' ($r.code -eq 0 -and (Test-Path "$imgG\boot.wim") -and $r.out -match 'out of the disc image' -and $r.out -match 'disc image you chose') "exit=$($r.code)"
+        } finally { Remove-Item Env:\SK_ISO_NOMOUNT -ErrorAction SilentlyContinue }
+    }
 } finally {
     Remove-Item Env:\SK_WINRE_NOLOCAL -ErrorAction SilentlyContinue
 }
