@@ -688,6 +688,44 @@ static std::string imageMarker(bool x64, const uint8_t* keySha) {
 }
 // EN line on the console + log; the Arabic line next to it (UTF-8 in the log and in redirected output, real
 // characters on a console). Plain words for a non-technical customer.
+static void sayEnAr(const wchar_t* en, const wchar_t* ar);
+// vss writers fix: the real reason of a failed first snapshot, read from the engine ("snapshot-why --tsv": result, kind,
+// code, drive, time, detail) and said in English + Arabic. "Store too small" only for kind store-full.
+struct WhyMsg { const wchar_t* kind; const wchar_t* en; const wchar_t* ar; };
+static const WhyMsg SETUP_WHY[] = {
+    {L"vss-writers", L"Windows' shadow copy (VSS) did not work: its writers did not answer (tried 3 times), and a snapshot without them failed too. Restart the PC, then press \"Take snapshot now\" in SnapKit.",
+                     L"لم تعمل النسخ الظلية في ويندوز (VSS): لم تستجب برامج النسخ (3 محاولات)، وفشلت اللقطة بدونها أيضاً. أعد تشغيل الجهاز ثم اضغط \"التقاط لقطة الآن\" في SnapKit."},
+    {L"vss-busy",    L"Another program was making a Windows shadow copy at the same time. Press \"Take snapshot now\" in SnapKit in a few minutes.",
+                     L"كان برنامج آخر يأخذ نسخة ظلية في ويندوز في الوقت نفسه. اضغط \"التقاط لقطة الآن\" في SnapKit بعد بضع دقائق."},
+    {L"vss-space",   L"Windows needs more free space on the protected drive for the shadow copy. Free up space there, then press \"Take snapshot now\".",
+                     L"يحتاج ويندوز إلى مساحة فارغة أكبر على القرص المحمي لأخذ النسخة الظلية. وفّر مساحة عليه ثم اضغط \"التقاط لقطة الآن\"."},
+    {L"vss-missing", L"Windows' shadow copy (VSS) is not available on this PC.", L"النسخ الظلية في ويندوز (VSS) غير متاحة على هذا الجهاز."},
+    {L"vss",         L"Windows' shadow copy (VSS) failed. Restart the PC, then press \"Take snapshot now\" in SnapKit.",
+                     L"فشلت النسخ الظلية في ويندوز (VSS). أعد تشغيل الجهاز ثم اضغط \"التقاط لقطة الآن\" في SnapKit."},
+    {L"store-full",  L"The snapshot store is too small for this drive: it ran out of space. Run uninstall.cmd and install again with a bigger store.",
+                     L"مساحة تخزين اللقطات صغيرة جداً لهذا القرص: نفدت المساحة. شغّل uninstall.cmd ثم ثبّت من جديد بمساحة تخزين أكبر."},
+    {L"licence",     L"SnapKit is not activated on this PC. Open SnapKit -> Activate SnapKit to see why.",
+                     L"SnapKit غير مُفعّل على هذا الجهاز. افتح SnapKit ثم شاشة التفعيل لمعرفة السبب."},
+    {L"password",    L"Encrypted snapshots need the restore password.", L"تحتاج اللقطات المشفّرة إلى كلمة مرور الاستعادة."},
+    {L"drive",       L"The drive or the snapshot store could not be used.", L"تعذّر استخدام القرص أو مساحة تخزين اللقطات."},
+    {L"error",       L"The snapshot stopped with an error.", L"توقفت اللقطة بسبب خطأ."},
+};
+static void firstSnapshotReason() {
+    wchar_t pfd[MAX_PATH]; ExpandEnvironmentStringsW(g_os64 ? L"%ProgramW6432%" : L"%ProgramFiles%", pfd, MAX_PATH);
+    wstring dir = pfd; if (dir.find(L'%') != wstring::npos) { ExpandEnvironmentStringsW(L"%ProgramFiles%", pfd, MAX_PATH); dir = pfd; }
+    wstring eng = dir + L"\\SnapKit\\" + (g_os64 ? L"snapkit64.exe" : L"snapkit32.exe"), o;
+    run(L"\"" + eng + L"\" snapshot-why --tsv", &o, false);
+    wstring kind, code, detail;
+    { size_t a = o.find(L'\t'); if (a != wstring::npos) { size_t b = o.find(L'\t', a + 1); kind = o.substr(a + 1, b == wstring::npos ? wstring::npos : b - a - 1);
+        if (b != wstring::npos) { size_t c = o.find(L'\t', b + 1); code = o.substr(b + 1, c == wstring::npos ? wstring::npos : c - b - 1);
+            size_t d = c, n = 0; while (d != wstring::npos && n < 2) { d = o.find(L'\t', d + 1); ++n; }
+            if (d != wstring::npos) { detail = o.substr(d + 1); while (!detail.empty() && (detail.back() == L'\n' || detail.back() == L'\r')) detail.pop_back(); } } } }
+    const WhyMsg* m = &SETUP_WHY[sizeof(SETUP_WHY) / sizeof(SETUP_WHY[0]) - 1];
+    for (auto& w : SETUP_WHY) if (kind == w.kind) m = &w;
+    wprintf(L"\n  ! Installed, but the first snapshot was not taken.\n");
+    sayEnAr((wstring(L"    Reason: ") + m->en).c_str(), (wstring(L"    السبب: ") + m->ar).c_str());
+    if (!detail.empty()) wprintf(L"    Details: %ls (code %ls)\n", detail.c_str(), code.c_str());
+}
 static void sayEnAr(const wchar_t* en, const wchar_t* ar) {
     wprintf(L"%ls\n", en);
     wstring a = wstring(ar) + L"\n";
@@ -2141,8 +2179,12 @@ int wmain(int argc, wchar_t** argv) {
     SetEnvironmentVariableW(L"SK_SDI", sdi.c_str());
     if (!recheck(g_payloads, L"before install.cmd")) { pauseI(); return finish(2); }   // sec fix 2: nothing changed since unpacking
     DWORD rc = run(L"\"" + g_sys + L"\\cmd.exe\" /c \"\"" + work + L"\\install.cmd\" " + drive + L" " + gb + L" \"" + protect + L"\" \"" + ext + L"\" " + mode + L"\"");
-    if (rc == 5) { wprintf(L"\n  ! Installed, but the first snapshot failed (store too small?). Run uninstall.cmd and install again with a bigger store.\n"); pauseI(); return finish(5); }
-    if (rc != 0) { wprintf(L"\n  ! install.cmd stopped with code %lu.\n", rc); pauseI(); return finish(4); }
+    // vss writers fix (2026-12-23, real Win10 32-bit VM): exit 5 = installed, first snapshot not taken. The old message blamed
+    // "store too small" for every failure (the real one was 0x80042318, VSS writers not answering) and setup stopped here, so
+    // the daily task and the shortcuts were never made. Now: the real reason (EN + AR), and setup finishes every step.
+    bool firstFailed = rc == 5;
+    if (firstFailed) firstSnapshotReason();
+    else if (rc != 0) { wprintf(L"\n  ! install.cmd stopped with code %lu.\n", rc); pauseI(); return finish(4); }
 
     // ---- 4. extras --------------------------------------------------------------------
     wprintf(L"\n[4/4] Finishing...\n");
@@ -2165,6 +2207,11 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     cleanupWork();   // sec fix 2: the whole private folder goes (finish() does this too after any failure)
+    if (firstFailed) {
+        sayEnAr(L"\n  SnapKit is installed and works, but has no snapshot yet. Open SnapKit and press \"Take snapshot now\".\n"
+                L"  The daily snapshot still runs at the time you chose. (Setup exit code 5.)",
+                L"  تم تثبيت SnapKit ويعمل، لكن لا توجد لقطة بعد. افتح SnapKit واضغط \"التقاط لقطة الآن\". ستعمل اللقطة اليومية في الوقت الذي اخترته.");
+    }
 
     wprintf(L"\n==============================================\n"
             L" SnapKit is installed.\n"
@@ -2177,5 +2224,5 @@ int wmain(int argc, wchar_t** argv) {
             L"  Contact: anis.ansari1991@gmail.com\n"
             L"==============================================\n", skdir.c_str(), skdir.c_str(), skdir.c_str());
     pauseI();
-    return finish(0);
+    return finish(firstFailed ? 5 : 0);
 }

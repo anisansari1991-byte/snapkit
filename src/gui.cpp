@@ -114,6 +114,9 @@ enum Str {
     S_STORE_ENC, S_STORE_ENC_ASK, S_STORE_ENC_PW, S_NAS_REMOVE, S_NAS_REMOVE_ASK, S_NAS_NOT, S_RESCUE_USB, S_RUSB_PICK, S_RUSB_CONFIRM, S_RUSB_NONE,
     S_VERIFY_ALL, S_VERIFY_LOG, S_SHIELD_RESUME, S_SHIELD_RESUME_ASK, S_SHIELD_NONE, S_TG_OFF, S_TG_OFF_ASK, S_TG_ST_NONE, S_TG_ST_SET, S_W_ON, S_W_OFF,
     S_TIMING_LOG,
+    // vss writers fix round (2026-12-23): real reason of a failed snapshot + offer to take one; licence reason with dates
+    S_SNAP_FAIL_ASK, S_SNAP_NONE_ASK, S_SNAP_NOWRITERS, S_LIC_WHY_TRIAL, S_LIC_WHY_ENDED, S_LIC_WHY_CLOCK, S_LIC_WHY_DAMAGED, S_LIC_WHY_KEYPC,
+    S_LIC_T_CLOCK, S_LIC_T_PC, S_LIC_START_ASK, S_WHY_DETAILS,
     S_COUNT
 };
 struct StrRow { Str id; const wchar_t* en; const wchar_t* ar; };
@@ -570,6 +573,21 @@ static const StrRow STRINGS[] = {
     {S_W_ON, L"on", L"مفعّلة"},
     {S_W_OFF, L"off", L"متوقفة"},
     {S_TIMING_LOG, L"Timing log", L"سجل الوقت"},   // feature timing: how long each snapshot / restore took
+    {S_SNAP_FAIL_ASK, L"The last snapshot was not taken (%ls).\n\nReason: %ls\n\nTake a snapshot now?", L"لم تُؤخذ آخر لقطة (%ls).\n\nالسبب: %ls\n\nهل تريد التقاط لقطة الآن؟"},
+    {S_SNAP_NONE_ASK, L"There is no snapshot on this PC yet. Take a snapshot now?", L"لا توجد أي لقطة على هذا الجهاز بعد. هل تريد التقاط لقطة الآن؟"},
+    {S_SNAP_NOWRITERS, L"Note: the last snapshot was made without the Windows VSS writers (they did not answer). It is crash-consistent: Windows and normal files are fine.",
+                       L"ملاحظة: أُخذت آخر لقطة بدون برامج النسخ في ويندوز (VSS writers) لأنها لم تستجب. اللقطة سليمة كما لو انقطع التيار: ويندوز والملفات العادية سليمة."},
+    {S_LIC_WHY_TRIAL, L"Trial started %ls, ends %ls.", L"بدأت الفترة التجريبية في %ls وتنتهي في %ls."},
+    {S_LIC_WHY_ENDED, L"The 15-day trial started %ls and ended %ls.", L"بدأت الفترة التجريبية (15 يوماً) في %ls وانتهت في %ls."},
+    {S_LIC_WHY_CLOCK, L"SnapKit already saw the date %ls on this PC, and the clock is earlier now. Set the correct date and time - no key is needed for this.",
+                      L"رأى SnapKit التاريخ %ls على هذا الجهاز من قبل، والساعة الآن أقدم منه. اضبط التاريخ والوقت الصحيحين - لا حاجة إلى مفتاح لذلك."},
+    {S_LIC_WHY_DAMAGED, L"The trial data on this PC is damaged or comes from another PC (or older hardware), so the trial cannot continue here. Send the request code below to get a key.",
+                        L"بيانات الفترة التجريبية على هذا الجهاز تالفة أو من جهاز آخر (أو من عتاد سابق)، لذلك لا يمكن متابعة الفترة التجريبية هنا. أرسل رمز الطلب أدناه للحصول على مفتاح."},
+    {S_LIC_WHY_KEYPC, L"An activation key made for another PC is saved on this PC.", L"يوجد على هذا الجهاز مفتاح تفعيل مخصص لجهاز آخر."},
+    {S_LIC_T_CLOCK, L"Stopped - PC clock set back", L"متوقف - تم إرجاع ساعة الجهاز"},
+    {S_LIC_T_PC, L"Not activated for this PC", L"غير مُفعّل لهذا الجهاز"},
+    {S_LIC_START_ASK, L"%ls\n\nOpen the Activate SnapKit screen now?", L"%ls\n\nهل تريد فتح شاشة تفعيل SnapKit الآن؟"},
+    {S_WHY_DETAILS, L"Details", L"التفاصيل"},
 };
 static int g_lang = 0;                       // 0 English, 1 Arabic
 static const wchar_t* T(Str id) {
@@ -691,7 +709,7 @@ static const Str BUTTONS[] = { S_REFRESH, S_CREATE, S_VERIFY, S_RESTORE, S_BROWS
 static const int NBUTTONS = sizeof(BUTTONS) / sizeof(BUTTONS[0]);
 static HWND g_main, g_list, g_log, g_status, g_btn[NBUTTONS];
 // 0.7 licence state shown in the title and the Activate screen ('license status --tsv')
-struct LicInfo { std::wstring state = L"", edition, serial, expiry, request, boardSrc, online, onlineDate; int daysLeft = 0, trialDays = 15, snaps = 0, snapsMax = 0; bool diskChanged = false; };
+struct LicInfo { std::wstring state = L"", edition, serial, expiry, request, boardSrc, online, onlineDate, reason, trialStart, trialEnd, lastSeen, why; int daysLeft = 0, trialDays = 15, snaps = 0, snapsMax = 0; bool diskChanged = false; };
 static LicInfo g_lic;
 static void licRefresh();
 static HFONT g_font, g_mono;
@@ -742,6 +760,52 @@ static void showImageNotice(HWND h) {
     }
     appendLog(t);
     msg(h, t, n.state == L"updated" ? MB_ICONINFORMATION : MB_ICONWARNING);
+}
+// vss writers fix round: at start, say plainly why SnapKit does not run (licence) and offer a snapshot when the last one failed
+static void actLicense();
+static void startJob(const std::wstring& args, const EnvList& env, bool raw);
+static std::wstring licStatusText(const LicInfo& li);
+struct GuiWhy { const wchar_t* kind; const wchar_t* en; const wchar_t* ar; };
+static const GuiWhy GUI_WHY[] = {
+    {L"vss-writers", L"Windows' shadow copy (VSS) did not work: its writers did not answer, and a snapshot without them failed too. Restart the PC, then take the snapshot.",
+                     L"لم تعمل النسخ الظلية في ويندوز (VSS): لم تستجب برامج النسخ، وفشلت اللقطة بدونها أيضاً. أعد تشغيل الجهاز ثم التقط اللقطة."},
+    {L"vss-busy", L"Another program was making a Windows shadow copy at the same time.", L"كان برنامج آخر يأخذ نسخة ظلية في ويندوز في الوقت نفسه."},
+    {L"vss-space", L"Windows needs more free space on the protected drive for the shadow copy.", L"يحتاج ويندوز إلى مساحة فارغة أكبر على القرص المحمي لأخذ النسخة الظلية."},
+    {L"vss-missing", L"Windows' shadow copy (VSS) is not available here.", L"النسخ الظلية في ويندوز (VSS) غير متاحة هنا."},
+    {L"vss", L"Windows' shadow copy (VSS) failed. Restarting the PC usually helps.", L"فشلت النسخ الظلية في ويندوز (VSS). إعادة تشغيل الجهاز تساعد عادةً."},
+    {L"store-full", L"The snapshot store is full. Delete old snapshots or use a bigger store.", L"مساحة تخزين اللقطات ممتلئة. احذف اللقطات القديمة أو استخدم مساحة تخزين أكبر."},
+    {L"licence", L"SnapKit is not activated on this PC.", L"SnapKit غير مُفعّل على هذا الجهاز."},
+    {L"password", L"Encrypted snapshots need the restore password.", L"تحتاج اللقطات المشفّرة إلى كلمة مرور الاستعادة."},
+    {L"drive", L"The drive or the snapshot store could not be used.", L"تعذّر استخدام القرص أو مساحة تخزين اللقطات."},
+    {L"error", L"The snapshot stopped with an error.", L"توقفت اللقطة بسبب خطأ."},
+};
+static std::wstring snapWhyText(const std::wstring& kind) {
+    const GuiWhy* m = &GUI_WHY[sizeof(GUI_WHY) / sizeof(GUI_WHY[0]) - 1];
+    for (auto& w : GUI_WHY) if (kind == w.kind) m = &w;
+    return g_lang ? m->ar : m->en;
+}
+// "snapshot-why --tsv": result  kind  code  drive  time  detail  ->  text for the question (empty = nothing to ask)
+static std::wstring snapAskText(const std::wstring& tsv, bool noRows, bool& noWritersNote) {
+    noWritersNote = false;
+    std::vector<std::wstring> f; { std::wstring cur; for (wchar_t c : tsv) { if (c == L'\t') { f.push_back(cur); cur.clear(); } else if (c != L'\r' && c != L'\n') cur += c; } f.push_back(cur); }
+    if (f.size() >= 2 && f[0] == L"fail") {
+        std::wstring when = f.size() >= 5 ? f[4] + (f[3].empty() ? L"" : L", " + f[3]) : L"";
+        std::wstring why = snapWhyText(f[1]); if (f.size() >= 6 && !f[5].empty()) why += L"\n" + std::wstring(T(S_WHY_DETAILS)) + L": " + f[5] + (f.size() >= 3 ? L" [" + f[2] + L"]" : L"");
+        return F(S_SNAP_FAIL_ASK, when.c_str(), why.c_str());
+    }
+    if (f.size() >= 2 && f[0] == L"ok" && f[1] == L"ok-nowriters") noWritersNote = true;
+    if (noRows && (f.empty() || f[0] == L"none" || f[0].empty())) return T(S_SNAP_NONE_ASK);
+    return L"";
+}
+static void showStartNotices(HWND h) {
+    if (!g_lic.state.empty() && g_lic.state != L"trial" && g_lic.state != L"licensed") {   // says WHY a key is asked for
+        if (msg(h, F(S_LIC_START_ASK, licStatusText(g_lic).c_str()), MB_YESNO | MB_ICONWARNING) == IDYES) actLicense();
+        return;
+    }
+    std::wstring o; runEngine(L"snapshot-why --tsv", o);
+    bool nw = false; std::wstring q = snapAskText(o, g_rows.empty(), nw);
+    if (nw) appendLog(T(S_SNAP_NOWRITERS));
+    if (!q.empty() && msg(h, q, MB_YESNO | MB_ICONQUESTION) == IDYES) startJob(L"create auto --desc " + quoteArg(L"Snapshot now"), {}, false);
 }
 static void setStatus(const std::wstring& s) { if (g_status) SendMessageW(g_status, SB_SETTEXTW, 0, (LPARAM)s.c_str()); }
 static void appendLog(const std::wstring& s) {
@@ -824,6 +888,7 @@ static LicInfo licParse(const std::wstring& tsv) {
         li.edition = f[5]; li.serial = f[6]; li.expiry = f[8]; li.request = f[9]; li.boardSrc = f[10]; li.diskChanged = f[11] == L"1";
         if (f.size() >= 13) li.online = f[12];
         if (f.size() >= 14) li.onlineDate = f[13];
+        if (f.size() >= 19) { li.reason = f[14]; li.trialStart = f[15]; li.trialEnd = f[16]; li.lastSeen = f[17]; li.why = f[18]; }   // 2026-12-23: reason + dates
         break;
     }
     return li;
@@ -832,10 +897,11 @@ static std::wstring licStatusText(const LicInfo& li) {
     std::wstring t;
     if (li.state == L"licensed") { t = F(S_LIC_ST_LICENSED, li.edition.c_str(), li.serial.c_str(), li.expiry == L"never" ? (g_lang ? L"دائم" : L"no end date") : li.expiry.c_str()); if (li.diskChanged) t += std::wstring(L"\n") + T(S_LIC_DISK);
                                    if (li.online == L"ok") t += L"\n" + F(S_LIC_ON_OK, li.onlineDate.c_str()); else if (li.online == L"pending" || li.online == L"invalid") t += std::wstring(L"\n") + T(S_LIC_ON_PENDING); }
-    else if (li.state == L"trial") { t = F(S_LIC_ST_TRIAL, li.daysLeft, li.trialDays); if (li.snapsMax > 0) t += L"\n" + F(S_LIC_ST_SNAPS, li.snaps >= li.snapsMax ? 0 : li.snapsMax - li.snaps, li.snapsMax); }
-    else if (li.state == L"ended") t = T(S_LIC_ST_ENDED);
-    else if (li.state == L"clock") t = T(S_LIC_ST_CLOCK);
-    else if (li.state == L"pcchanged") t = T(S_LIC_ST_PC);
+    else if (li.state == L"trial") { t = F(S_LIC_ST_TRIAL, li.daysLeft, li.trialDays); if (li.snapsMax > 0) t += L"\n" + F(S_LIC_ST_SNAPS, li.snaps >= li.snapsMax ? 0 : li.snapsMax - li.snaps, li.snapsMax);
+                                     if (!li.trialStart.empty()) t += L"\n" + F(S_LIC_WHY_TRIAL, li.trialStart.c_str(), li.trialEnd.c_str()); }
+    else if (li.state == L"ended") { t = T(S_LIC_ST_ENDED); if (!li.trialStart.empty()) t += L"\n" + F(S_LIC_WHY_ENDED, li.trialStart.c_str(), li.trialEnd.c_str()); }
+    else if (li.state == L"clock") { t = T(S_LIC_ST_CLOCK); if (!li.lastSeen.empty()) t += L"\n" + F(S_LIC_WHY_CLOCK, li.lastSeen.c_str()); }
+    else if (li.state == L"pcchanged") t = li.reason == L"trial-data-damaged" ? std::wstring(T(S_LIC_WHY_DAMAGED)) : li.reason == L"key-other-pc" ? std::wstring(T(S_LIC_ST_PC)) + L"\n" + T(S_LIC_WHY_KEYPC) : std::wstring(T(S_LIC_ST_PC));
     else if (li.state == L"changed") t = T(S_LIC_ST_CHANGED);
     else if (li.state == L"duplicate") t = T(S_LIC_ST_DUP);
     else if (li.state == L"blocked") t = T(S_LIC_ST_BLOCKED);
@@ -849,6 +915,8 @@ static std::wstring titleText() {
     if (g_lic.state == L"trial") t += L"  -  " + F(S_LIC_T_TRIAL, g_lic.daysLeft);
     else if (g_lic.state == L"licensed") t += std::wstring(L"  -  ") + T(S_LIC_T_ACT);
     else if (g_lic.state == L"duplicate" || g_lic.state == L"blocked" || g_lic.state == L"changed") t += std::wstring(L"  -  ") + T(S_LIC_T_STOP);
+    else if (g_lic.state == L"clock") t += std::wstring(L"  -  ") + T(S_LIC_T_CLOCK);       // was "Trial ended - activate" for every other state
+    else if (g_lic.state == L"pcchanged") t += std::wstring(L"  -  ") + T(S_LIC_T_PC);
     else if (!g_lic.state.empty()) t += std::wstring(L"  -  ") + T(S_LIC_T_ENDED);
     return t;
 }
@@ -2447,7 +2515,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if ((int)w == 59 && !g_selftest) msg(h, T(S_UNSAFE_MSG), MB_ICONWARNING);                        // sec fix 8
         if (!g_selftest && !licCodeText((int)w).empty() && msg(h, licCodeText((int)w) + L"\n\n" + T(S_LIC_OPEN), MB_YESNO | MB_ICONWARNING) == IDYES) actLicense();
         return 0;
-    case WM_APP_START: refresh(); if (!g_selftest) { showImageNotice(h); std::wstring o; if (runEngine(L"timing-log last-restore", o) == 0) appendLog(o); } return 0;   // feature timing: "Last restore: took ..." (also after a boot restore)   // sec fix 9: restore system updated / not
+    case WM_APP_START: refresh(); if (!g_selftest) { showImageNotice(h); showStartNotices(h); std::wstring o; if (runEngine(L"timing-log last-restore", o) == 0) appendLog(o); } return 0;   // feature timing: "Last restore: took ..." (also after a boot restore)   // sec fix 9: restore system updated / not
     case WM_CLOSE: DestroyWindow(h); return 0;
     case WM_DESTROY: PostQuitMessage(0); return 0;
     }
@@ -2795,6 +2863,31 @@ static int selftest(const std::wstring& logPath) {
               t1.find(CREDIT) != std::wstring::npos);
         check(L"0.7: engine licence exit codes 80-87 have plain words EN + AR", !licCodeText(82).empty() && !licCodeText(85).empty() && !licCodeText(87).empty() && licCodeText(1).empty() &&
               *STRINGS[S_LIC_ST_ENDED].ar && *STRINGS[S_LIC_E85].ar);
+        {   // vss writers fix round (2026-12-23): reasons with dates, specific titles, snapshot question with the real reason
+            int keep = g_lang; bool all = true;
+            for (int lg = 0; lg < 2; ++lg) {
+                g_lang = lg;
+                LicInfo e = licParse(L"ended\t0\t15\t0\t0\t\t0\t0\t\tABCDE\tx\t0\toff\t\tended\t2026-12-01\t2026-12-16\t2026-12-20\ttrial started 2026-12-01 and ended 2026-12-16\n");
+                LicInfo c = licParse(L"clock\t3\t15\t0\t0\t\t0\t0\t\tABCDE\tx\t0\toff\t\tclock\t2026-12-20\t2027-01-04\t2026-12-24\tx\n");
+                LicInfo d = licParse(L"pcchanged\t0\t15\t0\t0\t\t0\t0\t\tABCDE\tx\t0\toff\t\ttrial-data-damaged\t\t\t\tx\n");
+                LicInfo t = licParse(L"trial\t15\t15\t0\t0\t\t0\t0\t\tABCDE\tx\t0\toff\t\ttrial\t2026-12-23\t2027-01-07\t2026-12-23\tx\n");
+                all = all && licStatusText(e).find(L"2026-12-16") != std::wstring::npos && licStatusText(e).find(L"2026-12-01") != std::wstring::npos
+                          && licStatusText(c).find(L"2026-12-24") != std::wstring::npos && licStatusText(d) == T(S_LIC_WHY_DAMAGED)
+                          && licStatusText(t).find(L"2027-01-07") != std::wstring::npos;
+                LicInfo keepLic = g_lic; g_lic = c; std::wstring tc = titleText(); g_lic = d; std::wstring td = titleText(); g_lic = keepLic;
+                all = all && tc.find(T(S_LIC_T_CLOCK)) != std::wstring::npos && td.find(T(S_LIC_T_PC)) != std::wstring::npos && tc.find(T(S_LIC_T_ENDED)) == std::wstring::npos;
+                bool nw = false;
+                std::wstring q = snapAskText(L"fail\tvss-writers\t0x80042318\tC:\t2026-12-23 12:00\tGatherWriterMetadata, HRESULT 0x80042318\r\n", false, nw);
+                std::wstring q2 = snapAskText(L"fail\tstore-full\t0x00000070\tC:\t2026-12-23 12:00\twrite data\n", false, nw);
+                std::wstring q3 = snapAskText(L"ok\tok-nowriters\t0x00000000\t\t2026-12-23 12:00\t\n", false, nw);
+                bool nw3 = nw;
+                std::wstring q4 = snapAskText(L"none\t\t\t\t\t\n", true, nw);
+                all = all && q.find(snapWhyText(L"vss-writers")) != std::wstring::npos && q.find(L"0x80042318") != std::wstring::npos && q.find(snapWhyText(L"store-full")) == std::wstring::npos
+                          && q2.find(snapWhyText(L"store-full")) != std::wstring::npos && q3.empty() && nw3 && q4 == T(S_SNAP_NONE_ASK);
+            }
+            g_lang = keep;
+            check(L"vss writers fix: licence reason with dates (ended / clock / damaged / trial), specific titles, snapshot question names the real reason - EN + AR", all);
+        }
         wchar_t want[32] = {0};
         if (skHookVar(L"SK_SELFTEST_LICENSE", want, 32)) {   // run by t07_license: the screen loads the real engine's state
             DlgState st; LicUi ui; HWND d = buildLicenseDialog(st, ui); loadLicense(ui);

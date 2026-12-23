@@ -157,8 +157,10 @@ reg add "%ARP%" /f /v UninstallString /d "\"%ComSpec%\" /c \"\"%ProgramFiles%\Sn
 reg add "%ARP%" /f /v NoModify /t REG_DWORD /d 1 >nul
 reg add "%ARP%" /f /v NoRepair /t REG_DWORD /d 1 >nul
 
-rem --- 7. licence: the 15-day trial starts now (a reinstall on the same PC never restarts it) ------
-"%ProgramFiles%\SnapKit\%EXE%" license init >nul 2>&1
+rem --- 7. licence: the 15-day trial starts now, BEFORE the first snapshot, so a failed first snapshot never keeps the
+rem      trial from starting (a reinstall on the same PC never restarts it). A setup that stops before this script (exit 3:
+rem      nothing installed) runs no licence command at all, so it never starts or touches the trial.
+"%ProgramFiles%\SnapKit\%EXE%" license init 2>&1
 if not "%SK_LICENSE_KEY%"=="" "%ProgramFiles%\SnapKit\%EXE%" license activate "%SK_LICENSE_KEY%" || echo WARNING: the activation key was not accepted - SnapKit runs as a trial.
 rem 0.7 F2: light daily check (online activation confirm + signed automatic updates), background priority
 "%ProgramFiles%\SnapKit\%EXE%" online task on >nul 2>&1
@@ -172,11 +174,16 @@ if %SKRC% GEQ 80 if %SKRC% LEQ 89 (
   echo SnapKit is installed, but it is not activated on this PC ^(trial ended^). Open SnapKit and press "Activate SnapKit".
   goto :afterfirst
 )
+rem vss writers fix (2026-12-23): the REAL reason of a failed first snapshot (the engine keeps it in last-snapshot.txt);
+rem "store too small" only when writing to the store really ran out of space. The install is NOT undone and the rest of
+rem the steps below still run (weekly verify, health check, console agent; setup then adds the daily snapshot task).
+set FIRSTFAIL=
 if not %SKRC%==0 (
+  set FIRSTFAIL=1
   echo.
-  echo WARNING: SnapKit is installed but the first snapshot FAILED - most likely the store is too small.
-  echo Run uninstall.cmd, then install again with a bigger store.
-  exit /b 5
+  echo WARNING: SnapKit is installed, but the first snapshot was not taken ^(code %SKRC%^).
+  "%ProgramFiles%\SnapKit\%EXE%" snapshot-why
+  echo SnapKit works: open SnapKit and press "Take snapshot now". The daily snapshot still runs.
 )
 :afterfirst
 rem --- 8. weekly verify + daily disk health check (Task Scheduler, SYSTEM, low priority, not on battery) ---
@@ -186,4 +193,5 @@ rem --- 9. office console agent (sec fix 13): OFF until "Allow an office console
 "%ProgramFiles%\SnapKit\%EXE%" agent refresh >nul || echo WARNING: office console agent state not checked.
 echo.
 echo Installed. Boot menu now shows "SnapKit Restore" for 5 seconds at every start.
+if defined FIRSTFAIL exit /b 5
 exit /b 0

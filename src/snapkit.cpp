@@ -292,17 +292,18 @@ static int g_lastErr = 0;          // set to 20 when a snapshot could not be unl
 
 // ---------------------------------------------------------------- small utils
 static void skVssEmergency();   // vss fix: die()/dieHr() abort + delete a live VSS set before the exit
+static void skDieNote(const wchar_t* what, unsigned long err, bool isHr);   // vss writers fix: keep the real reason (last-snapshot.txt)
 static void die(const wchar_t* what, DWORD err = GetLastError()) {
     wchar_t* msg = nullptr;
     FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
                    nullptr, err, 0, (LPWSTR)&msg, 0, nullptr);
     epr(L"ERROR: %ls (code %lu) %ls\n", what, err, msg ? msg : L"");
     if (msg) LocalFree(msg);
-    skVssEmergency(); ExitProcess(2);
+    skDieNote(what, err, false); skVssEmergency(); ExitProcess(2);
 }
 static void dieHr(const wchar_t* what, HRESULT hr) {
     epr(L"ERROR: %ls (HRESULT 0x%08lX)\n", what, (unsigned long)hr);
-    skVssEmergency(); ExitProcess(3);
+    skDieNote(what, (unsigned long)hr, true); skVssEmergency(); ExitProcess(3);
 }
 static void* bigAlloc(size_t n) {
     void* p = VirtualAlloc(nullptr, n, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -2273,15 +2274,32 @@ static int cmdStoreRegister(const std::wstring& where) {
 //   after = after the snapshot exists, inprogress = report 0x80042316 after StartSnapshotSet (exercises the retry),
 //   image = die() in cmdCreate right after the shadow device is opened (exercises skVssEmergency).
 //   :n = only the n-th snapshot set this process builds (1 = first), otherwise every set.
+// vss writers fix (2026-12-23, real Win10 32-bit 1809 VM, TEST build 31d439c): the first snapshot after setup failed with
+// "GatherWriterMetadata (HRESULT 0x80042318)" = VSS_E_WRITER_INFRASTRUCTURE (the VSS writers did not answer; common right
+// after heavy DISM work, on a fresh VM, or when one writer is broken), and setup then blamed "store too small".
+// Now (every snapshot path: setup's first snapshot, window app, daily task, pre-install, clone - all use vssBuildSetRetry):
+//  - a writer-class error (0x80042318 writer infrastructure, 0x80042319 writer not responding, 0x80042409 writer status
+//    not available, 0x800423F0-F7 writer errors, 0x80042313/14 flush/hold timeouts, 0x80042302 at GatherWriterMetadata /
+//    PrepareForBackup) -> the VSS service is started if it is stopped, then up to 3 tries WITH writers (waits 15 s, 30 s);
+//  - still failing -> one snapshot set WITHOUT writers (VSS_CTX_FILE_SHARE_BACKUP: non-persistent, auto-release, no writer
+//    is asked; GatherWriterMetadata / BackupComplete are not called). The snapshot is crash-consistent (like a power cut:
+//    Windows itself and normal files are fine; an open database may replay its own log on restore). EN + AR note, one line
+//    in snapshot.log, and the result file says "ok-nowriters".
+// Test hooks (CI only, admin, not in WinPE): SK_TEST_VSS_WRITERS=<n|all> = GatherWriterMetadata reports 0x80042318 on the
+// first n tries with writers of this process (all = always); SK_TEST_VSS_WAIT_MS=<ms> = shorter waits between tries.
 static void appendLog(const std::wstring& file, const std::wstring& line);
 static std::wstring nowText();
 static const HRESULT SK_VSS_E_SET_IN_PROGRESS = (HRESULT)0x80042316L;
+static std::wstring hexHr(HRESULT hr) { wchar_t b[16]; swprintf(b, 16, L"0x%08lX", (unsigned long)hr); return b; }
 struct Shadow {
     IVssBackupComponents* bc = nullptr;
     std::wstring device;
     VSS_ID setId = GUID_NULL;
     int state = 0;                    // 0 = nothing, 1 = set started (in progress), 2 = snapshots made
+    bool noWriters = false;           // vss writers fix: made without writers (no BackupComplete)
 };
+static bool g_vssLastNoWriters = false;   // the last successful set of this process was made without writers
+static HRESULT g_vssWriterHr = S_OK;      // writers did not answer AND the set without writers failed too: the writers' error
 typedef HRESULT (STDAPICALLTYPE *PFN_CreateVBC)(IVssBackupComponents**);
 typedef void (APIENTRY *PFN_FreeProps)(VSS_SNAPSHOT_PROP*);
 static PFN_FreeProps pFreeProps;
@@ -2342,6 +2360,46 @@ static bool vssTestFail(const wchar_t* step) {
     return true;
 }
 
+static int g_vssWriterTries = 0;                          // tries WITH writers made by this process (test hook counter)
+static bool vssTestWriters() {                            // SK_TEST_VSS_WRITERS=<n|all>
+    static int init = 0; static int n = 0;
+    if (!init) {
+        init = 1; wchar_t b[32] = {0};
+        if (skHookVar(L"SK_TEST_VSS_WRITERS", b, 32) && b[0] && secIsAdmin() && !secInPE()) n = _wcsicmp(b, L"all") == 0 ? 1000000 : _wtoi(b);
+    }
+    if (n <= 0 || g_vssWriterTries > n) return false;
+    epr(L"(test) SK_TEST_VSS_WRITERS: simulated 0x80042318 at GatherWriterMetadata (try %d)\n", g_vssWriterTries);
+    return true;
+}
+static DWORD vssWaitMs(DWORD normal) {
+    wchar_t b[32] = {0};
+    if (skHookVar(L"SK_TEST_VSS_WAIT_MS", b, 32) && b[0] && secIsAdmin() && !secInPE()) return (DWORD)_wtoi(b);
+    return normal;
+}
+// errors that mean "the VSS writers did not answer" (a snapshot without writers can still be made)
+static bool vssWriterError(HRESULT hr, const wchar_t* step) {
+    unsigned long u = (unsigned long)hr;
+    if (u == 0x80042318UL || u == 0x80042319UL || u == 0x80042409UL || u == 0x80042313UL || u == 0x80042314UL) return true;
+    if (u >= 0x800423F0UL && u <= 0x800423F7UL) return true;
+    if (u == 0x80042302UL && step && (wcscmp(step, L"GatherWriterMetadata") == 0 || wcscmp(step, L"PrepareForBackup") == 0)) return true;
+    return false;
+}
+// the Volume Shadow Copy service: start it when it is stopped (some cleaned-up / fresh PCs set it to manual and it hangs)
+static void vssServiceEnsure() {
+    SC_HANDLE m = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT); if (!m) return;
+    SC_HANDLE sv = OpenServiceW(m, L"VSS", SERVICE_QUERY_STATUS | SERVICE_START);
+    if (sv) {
+        SERVICE_STATUS st{};
+        if (QueryServiceStatus(sv, &st) && st.dwCurrentState == SERVICE_STOPPED) {
+            pr(L"VSS: the Volume Shadow Copy service was stopped - starting it.\n");
+            StartServiceW(sv, 0, nullptr);
+            for (int i = 0; i < 30 && QueryServiceStatus(sv, &st) && st.dwCurrentState != SERVICE_RUNNING; ++i) Sleep(1000);
+        }
+        CloseServiceHandle(sv);
+    }
+    CloseServiceHandle(m);
+}
+
 struct AsyncRef {                                         // releases an IVssAsync on every path
     IVssAsync* a = nullptr;
     ~AsyncRef() { if (a) a->Release(); }
@@ -2388,7 +2446,7 @@ static bool vssCom() {
 }
 // one VSS snapshot set for one or more drive letters; devices[i] = shadow device of letters[i].
 // Returns S_OK, or the failing HRESULT with step = the VSS call that failed. Nothing is left behind on failure.
-static HRESULT vssBuildSet(const std::vector<std::wstring>& letters, Shadow& out, std::vector<std::wstring>& devices, const wchar_t*& step) {
+static HRESULT vssBuildSet(const std::vector<std::wstring>& letters, Shadow& out, std::vector<std::wstring>& devices, const wchar_t*& step, bool noWriters = false) {
     step = L"CreateVssBackupComponents";
     wchar_t vsys[MAX_PATH]; GetSystemDirectoryW(vsys, MAX_PATH);
     HMODULE hv = LoadLibraryW((std::wstring(vsys) + L"\\vssapi.dll").c_str());   // sec fix 18 (M7): System32 only, never a vssapi.dll next to the exe
@@ -2402,8 +2460,16 @@ static HRESULT vssBuildSet(const std::vector<std::wstring>& letters, Shadow& out
     step = L"CreateVssBackupComponents";
     if (FAILED(hr = pCreate(&g.bc))) { g.bc = nullptr; return hr; }
     step = L"InitializeForBackup";      if (FAILED(hr = g.bc->InitializeForBackup())) return hr;
-    step = L"SetBackupState";           if (FAILED(hr = g.bc->SetBackupState(false, false, VSS_BT_COPY, false))) return hr;
-    step = L"GatherWriterMetadata";     if (FAILED(hr = g.bc->GatherWriterMetadata(&a.a)) || FAILED(hr = a.wait())) return hr;
+    if (noWriters) {                    // vss writers fix: no writer is asked (non-persistent, auto-release)
+        step = L"SetContext";           if (FAILED(hr = g.bc->SetContext(VSS_CTX_FILE_SHARE_BACKUP))) return hr;
+        g.bc->SetBackupState(false, false, VSS_BT_COPY, false);   // only about writers: its result does not matter here
+    } else {
+        step = L"SetBackupState";       if (FAILED(hr = g.bc->SetBackupState(false, false, VSS_BT_COPY, false))) return hr;
+        ++g_vssWriterTries;
+        step = L"GatherWriterMetadata";
+        if (vssTestWriters()) return (HRESULT)0x80042318L;
+        if (FAILED(hr = g.bc->GatherWriterMetadata(&a.a)) || FAILED(hr = a.wait())) return hr;
+    }
     VSS_ID setId = GUID_NULL; std::vector<VSS_ID> ids(letters.size(), GUID_NULL);
     step = L"StartSnapshotSet";         if (FAILED(hr = g.bc->StartSnapshotSet(&setId))) return hr;
     g.started(setId);                   // from here every exit aborts the set
@@ -2415,7 +2481,10 @@ static HRESULT vssBuildSet(const std::vector<std::wstring>& letters, Shadow& out
         if (FAILED(hr = g.bc->AddToSnapshotSet((VSS_PWSZ)root.c_str(), GUID_NULL, &ids[i]))) return hr;
     }
     if (vssTestFail(L"add")) return E_FAIL;
-    step = L"PrepareForBackup";         if (FAILED(hr = g.bc->PrepareForBackup(&a.a)) || FAILED(hr = a.wait())) return hr;
+    step = L"PrepareForBackup";
+    if (FAILED(hr = g.bc->PrepareForBackup(&a.a)) || FAILED(hr = a.wait())) {
+        if (!(noWriters && vssWriterError(hr, step))) return hr;   // without writers a writer complaint here is not a reason to stop
+    }
     if (vssTestFail(L"prepare")) return E_FAIL;
     pr(L"Creating VSS snapshot of"); for (auto& l : letters) pr(L" %ls", l.c_str()); pr(L" ...\n");
     step = L"DoSnapshotSet";
@@ -2433,24 +2502,161 @@ static HRESULT vssBuildSet(const std::vector<std::wstring>& letters, Shadow& out
     }
     if (vssTestFail(L"after")) return E_FAIL;
     g.commit(out);
+    out.noWriters = noWriters;
     return S_OK;
 }
 // with one retry when another snapshot set is still in progress (0x80042316)
-static HRESULT vssBuildSetRetry(const std::vector<std::wstring>& letters, Shadow& out, std::vector<std::wstring>& devices, const wchar_t*& step) {
-    HRESULT hr = vssBuildSet(letters, out, devices, step);
+static HRESULT vssBuildSetBusy(const std::vector<std::wstring>& letters, Shadow& out, std::vector<std::wstring>& devices, const wchar_t*& step, bool noWriters) {
+    HRESULT hr = vssBuildSet(letters, out, devices, step, noWriters);
     if (hr == SK_VSS_E_SET_IN_PROGRESS) {
         pr(L"VSS: another snapshot is still being made on this PC (0x80042316). Waiting 10 seconds, then trying once more...\n");
         appendLog(L"snapshot.log", nowText() + L"  VSS busy (0x80042316) at " + step + L", retried once after 10 s");
-        Sleep(10000);
-        hr = vssBuildSet(letters, out, devices, step);
+        Sleep(vssWaitMs(10000));
+        hr = vssBuildSet(letters, out, devices, step, noWriters);
     }
     return hr;
 }
+// vss writers fix: writers not answering -> start VSS, up to 3 tries with writers, then one set without writers
+static HRESULT vssBuildSetRetry(const std::vector<std::wstring>& letters, Shadow& out, std::vector<std::wstring>& devices, const wchar_t*& step) {
+    g_vssLastNoWriters = false; g_vssWriterHr = S_OK;
+    HRESULT hr = vssBuildSetBusy(letters, out, devices, step, false);
+    static const DWORD waits[] = { 15000, 30000 };
+    for (int t = 0; t < 2 && FAILED(hr) && vssWriterError(hr, step); ++t) {
+        DWORD w = vssWaitMs(waits[t]);
+        pr(L"VSS: the Windows VSS writers did not answer (%ls, HRESULT 0x%08lX). Waiting %lu seconds, then trying again (try %d of 3)...\n",
+           step, (unsigned long)hr, (unsigned long)(w / 1000), t + 2);
+        appendLog(L"snapshot.log", nowText() + L"  VSS writers did not answer (" + step + L", " + hexHr(hr) + L"), try " + std::to_wstring(t + 2) + L" of 3");
+        vssServiceEnsure();
+        Sleep(w);
+        hr = vssBuildSetBusy(letters, out, devices, step, false);
+    }
+    if (FAILED(hr) && vssWriterError(hr, step)) {
+        std::wstring firstStep = step; HRESULT whr = hr;
+        pr(L"VSS: the writers still do not answer (%ls, HRESULT 0x%08lX) - taking the snapshot WITHOUT the VSS writers.\n", firstStep.c_str(), (unsigned long)whr);
+        hr = vssBuildSetBusy(letters, out, devices, step, true);
+        if (SUCCEEDED(hr)) {
+            g_vssLastNoWriters = true;
+            pr(L"NOTE: snapshot made without the Windows VSS writers (they did not answer: %ls 0x%08lX). It is crash-consistent - like a\n"
+               L"      power cut: Windows and normal files are fine; an open database may check itself after a restore.\n", firstStep.c_str(), (unsigned long)whr);
+            pr(L"%ls\n", L"ملاحظة: أُخذت اللقطة بدون برامج النسخ في ويندوز (VSS writers) لأنها لم تستجب. اللقطة سليمة كما لو انقطع التيار: ويندوز والملفات العادية سليمة؛ وقد تفحص قاعدة بيانات مفتوحة نفسها بعد الاستعادة.");
+            appendLog(L"snapshot.log", nowText() + L"  VSS writers did not answer after 3 tries (" + firstStep + L", " + hexHr(whr) + L") - snapshot set made WITHOUT writers (crash-consistent)");
+        } else {
+            appendLog(L"snapshot.log", nowText() + L"  snapshot without writers failed too (" + step + L", " + hexHr(hr) + L")");
+            g_vssWriterHr = whr;
+        }
+    }
+    return hr;
+}
+// ---- vss writers fix: the result of the last "create" run, with the REAL reason of a failure ----------------------------
+// Before: install.cmd / SnapKitSetup said "most likely the store is too small" for ANY failed first snapshot. Now every
+// create run writes %ProgramData%\SnapKit\last-snapshot.txt (result, kind, code, drive, time, detail); "snapkit
+// snapshot-why [--tsv]" prints it (EN; plus the Arabic line in a console window or with --ar). "store too small" is said
+// only when writing to the store really failed for lack of space (ERROR_DISK_FULL / ERROR_HANDLE_DISK_FULL).
+// kinds: ok | ok-nowriters | vss-writers | vss-busy | vss-space | vss-missing | vss | store-full | licence | drive | password | error
+struct SnapWhy { std::wstring kind, detail, drive; unsigned long code = 0; };
+static SnapWhy g_snapWhy;
+static bool g_inCreate = false, g_anyNoWriters = false;
+static std::wstring g_snapStoreDir;
+static void snapWhySet(const wchar_t* kind, unsigned long code, const std::wstring& detail, const std::wstring& drive = L"") {
+    if (!g_snapWhy.kind.empty()) return;                  // the first failure of the run counts ("create C: D:")
+    g_snapWhy.kind = kind; g_snapWhy.code = code; g_snapWhy.detail = detail; g_snapWhy.drive = drive;
+}
+static uint64_t snapFreeMB(const std::wstring& path) {
+    ULARGE_INTEGER fr{}; if (path.empty() || !GetDiskFreeSpaceExW((path.back() == L'\\' ? path : path + L"\\").c_str(), &fr, nullptr, nullptr)) return 0;
+    return fr.QuadPart >> 20;
+}
+static void snapWhyVss(HRESULT hr, const wchar_t* step, const std::wstring& letter) {
+    unsigned long u = (unsigned long)hr; std::wstring d = std::wstring(step) + L", HRESULT " + hexHr(hr);
+    if (g_vssWriterHr != S_OK) snapWhySet(L"vss-writers", (unsigned long)g_vssWriterHr, L"writers: " + hexHr(g_vssWriterHr) + L" (3 tries); without writers: " + d, letter);
+    else if (hr == REGDB_E_CLASSNOTREG || wcscmp(step, L"CreateVssBackupComponents") == 0) snapWhySet(L"vss-missing", u, d, letter);
+    else if (hr == SK_VSS_E_SET_IN_PROGRESS) snapWhySet(L"vss-busy", u, d, letter);
+    else if (u == 0x8004231FUL || u == 0x80042317UL || u == 0x8004231DUL)   // insufficient storage / max shadow copies / diff area
+        snapWhySet(L"vss-space", u, d + L", free on " + letter + L" " + std::to_wstring(snapFreeMB(letter) / 1024) + L" GB", letter);
+    else if (vssWriterError(hr, step)) snapWhySet(L"vss-writers", u, d, letter);
+    else snapWhySet(L"vss", u, d, letter);
+}
+static void snapWhySave(bool ok) {
+    if (ok) { g_snapWhy = SnapWhy(); g_snapWhy.kind = g_anyNoWriters ? L"ok-nowriters" : L"ok"; }
+    else if (g_snapWhy.kind.empty()) g_snapWhy.kind = L"error";
+    std::wstring t = L"SKWHY1\r\nresult=" + std::wstring(ok ? L"ok" : L"fail") + L"\r\nkind=" + g_snapWhy.kind + L"\r\ncode=" + hexHr((HRESULT)g_snapWhy.code) +
+                     L"\r\ndrive=" + g_snapWhy.drive + L"\r\ntime=" + nowText() + L"\r\ndetail=" + g_snapWhy.detail + L"\r\n";
+    for (auto& c : t) if (c == L'\t') c = L' ';
+    std::string u = toUtf8(t);
+    std::wstring pd = pdDir(); if (pd.empty()) return;
+    CreateDirectoryW(pd.c_str(), nullptr);
+    writeBytes(pd + L"\\last-snapshot.txt", u.data(), u.size());
+    if (!ok) appendLog(L"snapshot.log", nowText() + L"  snapshot FAILED: " + g_snapWhy.kind + L" - " + g_snapWhy.detail);
+}
+// die() / dieHr() during a create run: keep the reason before the process ends
+static void skDieNote(const wchar_t* what, unsigned long err, bool isHr) {
+    if (!g_inCreate) return;
+    std::wstring w = what ? what : L"";
+    if (!isHr && (err == ERROR_DISK_FULL || err == ERROR_HANDLE_DISK_FULL))
+        snapWhySet(L"store-full", err, w + L" - " + std::to_wstring(snapFreeMB(g_snapStoreDir)) + L" MB free on the store " + g_snapStoreDir);
+    else {
+        wchar_t* m = nullptr;
+        if (!isHr) FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, err, 0, (LPWSTR)&m, 0, nullptr);
+        std::wstring mt = m ? m : L""; if (m) LocalFree(m);
+        while (!mt.empty() && (mt.back() == L'\n' || mt.back() == L'\r' || mt.back() == L' ')) mt.pop_back();
+        snapWhySet(L"error", err, w + (isHr ? L" (HRESULT " + hexHr((HRESULT)err) + L")" : L" (code " + std::to_wstring(err) + L") " + mt));
+    }
+    snapWhySave(false);
+}
+struct WhyText { const wchar_t* kind; const wchar_t* en; const wchar_t* ar; };
+static const WhyText WHY_TEXT[] = {
+    {L"ok", L"The last snapshot was made.", L"تم أخذ آخر لقطة بنجاح."},
+    {L"ok-nowriters", L"The last snapshot was made without the Windows VSS writers (they did not answer). It is crash-consistent: Windows and normal files are fine.",
+                      L"أُخذت آخر لقطة بدون برامج النسخ في ويندوز (VSS writers) لأنها لم تستجب. اللقطة سليمة كما لو انقطع التيار: ويندوز والملفات العادية سليمة."},
+    {L"vss-writers", L"Windows' shadow copy (VSS) did not work: its writers did not answer, and a snapshot without them failed too. Restart the PC, then press \"Take snapshot now\".",
+                     L"لم تعمل النسخ الظلية في ويندوز (VSS): لم تستجب برامج النسخ، وفشلت اللقطة بدونها أيضاً. أعد تشغيل الجهاز ثم اضغط \"التقاط لقطة الآن\"."},
+    {L"vss-busy", L"Another program was making a Windows shadow copy at the same time. Press \"Take snapshot now\" again in a few minutes.",
+                  L"كان برنامج آخر يأخذ نسخة ظلية في ويندوز في الوقت نفسه. اضغط \"التقاط لقطة الآن\" مرة أخرى بعد بضع دقائق."},
+    {L"vss-space", L"Windows needs more free space on the protected drive for the shadow copy. Free up some space on it, then press \"Take snapshot now\".",
+                   L"يحتاج ويندوز إلى مساحة فارغة أكبر على القرص المحمي لأخذ النسخة الظلية. وفّر بعض المساحة عليه ثم اضغط \"التقاط لقطة الآن\"."},
+    {L"vss-missing", L"Windows' shadow copy (VSS) is not available here (run as administrator; on 64-bit Windows the 64-bit engine is used).",
+                     L"النسخ الظلية في ويندوز (VSS) غير متاحة هنا (شغّل البرنامج كمسؤول؛ ويندوز 64 بت يستخدم المحرك 64 بت)."},
+    {L"vss", L"Windows' shadow copy (VSS) failed. Restart the PC, then press \"Take snapshot now\". If it fails again, send C:\\ProgramData\\SnapKit\\snapshot.log.",
+             L"فشلت النسخ الظلية في ويندوز (VSS). أعد تشغيل الجهاز ثم اضغط \"التقاط لقطة الآن\". إذا فشلت مرة أخرى فأرسل الملف C:\\ProgramData\\SnapKit\\snapshot.log."},
+    {L"store-full", L"The snapshot store is full. Delete old snapshots, or reinstall SnapKit with a bigger store.",
+                    L"مساحة تخزين اللقطات ممتلئة. احذف اللقطات القديمة أو أعد تثبيت SnapKit بمساحة تخزين أكبر."},
+    {L"licence", L"SnapKit is not activated on this PC (see Activate SnapKit for the reason).", L"SnapKit غير مُفعّل على هذا الجهاز (انظر شاشة تفعيل SnapKit لمعرفة السبب)."},
+    {L"drive", L"The drive or the snapshot store could not be used (see the details).", L"تعذّر استخدام القرص أو مساحة تخزين اللقطات (انظر التفاصيل)."},
+    {L"password", L"Encrypted snapshots need the restore password.", L"تحتاج اللقطات المشفّرة إلى كلمة مرور الاستعادة."},
+    {L"error", L"The snapshot stopped with an error (see the details).", L"توقفت اللقطة بسبب خطأ (انظر التفاصيل)."},
+};
+static const WhyText& whyText(const std::wstring& kind) {
+    for (auto& w : WHY_TEXT) if (kind == w.kind) return w;
+    return WHY_TEXT[sizeof(WHY_TEXT) / sizeof(WHY_TEXT[0]) - 1];
+}
+// snapkit snapshot-why [--tsv] [--ar]   (free command: also after the trial)
+static int cmdSnapshotWhy(const std::vector<std::wstring>& a) {
+    bool ar = false; for (auto& x : a) if (_wcsicmp(x.c_str(), L"--ar") == 0) ar = true;
+    { DWORD m = 0; if (GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), &m)) ar = true; }
+    std::vector<uint8_t> b; std::wstring pd = pdDir();
+    std::map<std::wstring, std::wstring> kv;
+    if (!pd.empty() && readBytes(pd + L"\\last-snapshot.txt", b, 1 << 16)) {
+        std::wstring t = fromUtf8(std::string(b.begin(), b.end())); size_t p = 0;
+        while (p < t.size()) { size_t e = t.find(L'\n', p); if (e == std::wstring::npos) e = t.size(); std::wstring l = t.substr(p, e - p); if (!l.empty() && l.back() == L'\r') l.pop_back();
+            size_t q = l.find(L'='); if (q != std::wstring::npos) kv[l.substr(0, q)] = l.substr(q + 1); p = e + 1; }
+    }
+    if (kv[L"result"].empty()) {
+        if (g_opt.tsv) pr(L"none\t\t\t\t\t\n"); else pr(L"No snapshot was attempted yet on this PC.\n");
+        return 0;
+    }
+    if (g_opt.tsv) { pr(L"%ls\t%ls\t%ls\t%ls\t%ls\t%ls\n", kv[L"result"].c_str(), kv[L"kind"].c_str(), kv[L"code"].c_str(), kv[L"drive"].c_str(), kv[L"time"].c_str(), kv[L"detail"].c_str()); return 0; }
+    const WhyText& w = whyText(kv[L"kind"]);
+    pr(L"%ls snapshot (%ls%ls%ls): %ls\n", kv[L"result"] == L"ok" ? L"Last" : L"Failed", kv[L"time"].c_str(), kv[L"drive"].empty() ? L"" : L", ", kv[L"drive"].c_str(), w.en);
+    if (!kv[L"detail"].empty()) pr(L"  Details: %ls\n", kv[L"detail"].c_str());
+    if (ar) pr(L"%ls\n", w.ar);
+    return 0;
+}
+
 // snapshot of one drive. false = failed (message printed, nothing left behind)
 static bool vssCreate(const std::wstring& letter, Shadow& s) {
     std::vector<std::wstring> devs; const wchar_t* step = L"";
     HRESULT hr = vssBuildSetRetry({letter}, s, devs, step);
     if (FAILED(hr)) {
+        snapWhyVss(hr, step, letter);   // vss writers fix: the real reason for setup / the window app
         if (hr == REGDB_E_CLASSNOTREG && wcscmp(step, L"CreateVssBackupComponents") == 0 && !s.bc) epr(L"ERROR: VSS is not available on this system.\n");
         else if (wcscmp(step, L"CreateVssBackupComponents") == 0) epr(L"ERROR: CreateVssBackupComponents (run as Administrator, use the build matching Windows bitness) (HRESULT 0x%08lX)\n", (unsigned long)hr);
         else epr(L"ERROR: %ls (HRESULT 0x%08lX)%ls\n", step, (unsigned long)hr, hr == SK_VSS_E_SET_IN_PROGRESS ? L" - another program is making a VSS snapshot; try again later" : L"");
@@ -2464,7 +2670,8 @@ static void vssFinish(Shadow& s) {
     if (!s.bc) return;
     vssLiveTake(s.bc);
     AsyncRef a;
-    if (SUCCEEDED(s.bc->BackupComplete(&a.a))) { HRESULT hr = a.wait(); if (FAILED(hr)) epr(L"warning: VSS BackupComplete (HRESULT 0x%08lX)\n", (unsigned long)hr); }
+    // vss writers fix: a set made without writers has nothing to complete; a writer complaint here never fails the snapshot
+    if (!s.noWriters && SUCCEEDED(s.bc->BackupComplete(&a.a))) { HRESULT hr = a.wait(); if (FAILED(hr)) epr(L"note: VSS BackupComplete (HRESULT 0x%08lX) - the snapshot itself is fine\n", (unsigned long)hr); }
     s.bc->Release();
     s.bc = nullptr; s.state = 0;
 }
@@ -3538,20 +3745,21 @@ static int cmdCreate(const std::wstring& vol, const std::wstring& storeOpt, int 
     licGuard(L"snapshot");   // 0.7: second licence check inside the snapshot code itself
     const uint64_t tmStart = tmNowFt(); const ULONGLONG tmTick0 = GetTickCount64();   // feature timing: whole snapshot incl. VSS
     const bool novss = g_opt.novss;
-    if (isWow64() && !novss) { epr(L"ERROR: 64-bit Windows detected. Use snapkit64.exe (VSS needs matching bitness).\n"); return 5; }
+    if (isWow64() && !novss) { epr(L"ERROR: 64-bit Windows detected. Use snapkit64.exe (VSS needs matching bitness).\n"); snapWhySet(L"vss-missing", 5, L"32-bit engine on 64-bit Windows"); return 5; }
     std::wstring letter = normLetter(vol);
-    if (!fileExists(letter + L"\\")) { epr(L"ERROR: drive %ls not found.\n", letter.c_str()); return 4; }
+    if (!fileExists(letter + L"\\")) { epr(L"ERROR: drive %ls not found.\n", letter.c_str()); snapWhySet(L"drive", 4, L"drive " + letter + L" not found", letter); return 4; }
     std::wstring dir = resolveStoreDir(storeOpt, letter);
+    g_snapStoreDir = dir;   // vss writers fix: free space of the store in a "store full" reason
     {
         std::wstring fs = fsOf(dir);
         if (_wcsnicmp(fs.c_str(), L"FAT", 3) == 0) {
             epr(L"ERROR: the store %ls is %ls, which cannot hold files over 4 GB. Format that drive as NTFS (or exFAT).\n", dir.c_str(), fs.c_str());
-            return 4;
+            snapWhySet(L"drive", 4, L"the store " + dir + L" is " + fs + L" (files over 4 GB not possible)", letter); return 4;
         }
         std::wstring sv = volumeOf(dir), tv = volumeOf(letter + L"\\");
         if (!sv.empty() && _wcsicmp(sv.c_str(), tv.c_str()) == 0) {
             epr(L"ERROR: the store is on %ls itself. Keep snapshots on another drive.\n", letter.c_str());
-            return 4;
+            snapWhySet(L"drive", 4, L"the store is on " + letter + L" itself", letter); return 4;
         }
     }
     if (SKF_BG && g_opt.background) { setBackgroundPriority(); pr(L"Priority: background (low CPU + I/O), pauses on battery power.\n"); }
@@ -3591,12 +3799,12 @@ static int cmdCreate(const std::wstring& vol, const std::wstring& storeOpt, int 
     SkAuth auth; uint8_t mk[32] = {0};
     if (enc) {
         if (!loadAuth(auth) || !(auth.flags & AF_PASSWORD)) {
-            epr(L"ERROR: encrypted snapshots need a restore password. Run 'snapkit password set' first.\n"); return 20;
+            epr(L"ERROR: encrypted snapshots need a restore password. Run 'snapkit password set' first.\n"); snapWhySet(L"password", 20, L"no restore password set", letter); return 20;
         }
         if (!mkByRecovery(auth, mk)) {        // no recovery key on this PC: the password unlocks the master key
             std::wstring pw; uint8_t kek[32];
             if (!getPassword(pw, L"SnapKit restore password: ") || !checkPw(auth, pw, kek) || !skc::unwrapKey(kek, auth.mkByPw, "SKMK-PW", mk)) {
-                epr(L"ERROR: cannot unlock the encryption key (recovery key missing and no correct --password).\n"); return 20;
+                epr(L"ERROR: cannot unlock the encryption key (recovery key missing and no correct --password).\n"); snapWhySet(L"password", 20, L"encryption key could not be unlocked", letter); return 20;
             }
         }
     }
@@ -3613,11 +3821,12 @@ static int cmdCreate(const std::wstring& vol, const std::wstring& storeOpt, int 
         preBits = volumeBitmap(hv, (uint64_t)preNd.TotalClusters.QuadPart);
         if (!DeviceIoControl(hv, FSCTL_LOCK_VOLUME, nullptr, 0, nullptr, 0, &bl, nullptr)) {
             epr(L"ERROR: cannot lock %ls - files are open on it. Close them or create the snapshot without --novss.\n", letter.c_str());
-            CloseHandle(hv); return 4;
+            CloseHandle(hv); snapWhySet(L"drive", 4, L"cannot lock " + letter + L" (files are open)", letter); return 4;
         }
         pr(L"Volume %ls locked (no VSS).\n", letter.c_str());
     } else {
-        if (!vssCreate(letter, s)) { SecureZeroMemory(mk, 32); return 3; }   // vss fix: nothing left behind; "create C: D:" goes on with D:
+        if (!vssCreate(letter, s)) { SecureZeroMemory(mk, 32); return 3; }
+        if (s.noWriters) g_anyNoWriters = true;   // vss writers fix: made without writers (note in the result file)   // vss fix: nothing left behind; "create C: D:" goes on with D:
         if (!g_opt.signal.empty()) { HANDLE e = OpenEventW(EVENT_MODIFY_STATE, FALSE, g_opt.signal.c_str()); if (e) { SetEvent(e); CloseHandle(e); } }   // 0.5c watcher
         hv = CreateFileW(s.device.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
         if (hv == INVALID_HANDLE_VALUE) die(L"open snapshot device");   // die() aborts + deletes the live set first (skVssEmergency)
@@ -11548,14 +11757,28 @@ static std::vector<std::string> licCandidates() {
 struct LicStatus {
     int state = LS_TRIAL; int daysLeft = 0; uint32_t snaps = 0; uint64_t start = 0, now = 0; bool haveKey = false; LicKeyInfo ki; bool weak = false;
     std::wstring note;
+    // vss writers fix round (2026-12-23): the plain reason behind a state, for the status / Activate screen / license.log
+    std::wstring reason;              // trial | licensed | ended | clock | key-other-pc | trial-data-damaged | changed | duplicate | blocked
+    std::wstring why;                 // one EN line with the dates
+    uint64_t lastSeen = 0;
 };
+static std::wstring licDate(uint64_t unixSec) {
+    if (!unixSec) return L"";
+    time_t t = (time_t)unixSec; struct tm g = *gmtime(&t);
+    wchar_t b[16]; swprintf(b, 16, L"%04d-%02d-%02d", g.tm_year + 1900, g.tm_mon + 1, g.tm_mday); return b;
+}
 static uint32_t licMaxSnaps() { std::wstring e = licTestEnv(L"SK_LIC_TEST_MAXSNAPS"); return e.empty() ? (uint32_t)SK_TRIAL_MAX_SNAPS : (uint32_t)_wtoi(e.c_str()); }
 static uint64_t licMaxMB() { std::wstring e = licTestEnv(L"SK_LIC_TEST_MAXMB"); return e.empty() ? (uint64_t)SK_TRIAL_MAX_SNAP_MB : (uint64_t)_wtoi64(e.c_str()); }
 
 static LicStatus licEval(bool writeBack = true) {
     LicStatus st; st.now = licNow();
     const LicMachine& m = licMachine(); st.weak = m.weak;
-    if (licSelfCheck() == 1 || (licSelfCheck() == 2 && !licTestBuild())) { st.state = LS_CHANGED; return st; }
+    if (licSelfCheck() == 1 || (licSelfCheck() == 2 && !licTestBuild())) {
+        st.state = LS_CHANGED; st.reason = L"changed";
+        wchar_t self[MAX_PATH] = {0}; GetModuleFileNameW(nullptr, self, MAX_PATH);
+        st.why = std::wstring(L"the self-check of the program file failed: ") + self;
+        return st;
+    }
     bool otherPcKey = false;
     for (auto& c : licCandidates()) {
         LicKeyInfo ki; std::wstring why;
@@ -11609,7 +11832,7 @@ static LicStatus licEval(bool writeBack = true) {
     else { if (t.rollbackAt) { t.rollbackAt = 0; dirty = true; } if (st.now > t.lastSeen + 600) { t.lastSeen = st.now; dirty = true; } }
     uint64_t eff = std::max(st.now, t.lastSeen);
     uint64_t end = t.start + (uint64_t)SK_TRIAL_DAYS * 86400ull;
-    st.start = t.start; st.snaps = t.snaps;
+    st.start = t.start; st.snaps = t.snaps; st.lastSeen = t.lastSeen;
     st.daysLeft = eff >= end ? 0 : (int)((end - eff + 86399) / 86400);
     if (!st.haveKey) {
         if (otherPcKey) st.state = LS_PCCHANGED;
@@ -11619,6 +11842,20 @@ static LicStatus licEval(bool writeBack = true) {
         else if (created && licInPE()) { st.state = LS_TRIAL; dirty = false; }
         else st.state = LS_TRIAL;
         if (licInPE() && !created) { /* WinPE: read only */ }
+    }
+    // plain reason + dates (shown by 'license status', the window app's Activate screen and license.log)
+    switch (st.state) {
+    case LS_LICENSED: st.reason = L"licensed"; break;
+    case LS_TRIAL:    st.reason = L"trial"; st.why = L"trial started " + licDate(t.start) + L", ends " + licDate(end); break;
+    case LS_ENDED:    st.reason = L"ended"; st.why = L"trial started " + licDate(t.start) + L" and ended " + licDate(end); break;
+    case LS_CLOCK:    st.reason = L"clock"; st.why = L"the PC clock says " + licDate(st.now) + L", but SnapKit already saw " + licDate(t.rollbackAt ? t.rollbackAt : t.lastSeen) + L" on this PC"; break;
+    case LS_PCCHANGED:
+        if (otherPcKey) { st.reason = L"key-other-pc"; st.why = L"the activation key saved on this PC was made for another PC (motherboard)"; }
+        else { st.reason = L"trial-data-damaged"; st.why = L"the trial data on this PC cannot be read with this PC's motherboard id (damaged, or from another PC / older hardware)"; }
+        break;
+    case LS_DUPLICATE: st.reason = L"duplicate"; break;
+    case LS_BLOCKED:   st.reason = L"blocked"; break;
+    default: break;
     }
     if (writeBack && dirty && !licInPE()) {
         std::vector<uint8_t> sealed;
@@ -11657,6 +11894,19 @@ static void licAddSnaps(int n) {                                 // trial snapsh
     licRegSet(L"T", sealed);
 }
 
+// one license.log line per state change (and at most one per day for the same state), so a support log shows WHY
+static void licLogState(const LicStatus& s, const wchar_t* where) {
+    if (licInPE() || licBypass()) return;
+    std::wstring pd = pdDir(); if (pd.empty()) return;
+    std::wstring line = std::wstring(LIC_STATE_WORD[s.state]) + L" (" + s.reason + L")" + (s.why.empty() ? L"" : L": " + s.why);
+    std::wstring key = licDate(licNow()) + L" " + line, f = pd + L"\\license-last" + licTag() + L".txt";
+    std::vector<uint8_t> b; std::string k8 = toUtf8(key);
+    if (readBytes(f, b, 4096) && std::string(b.begin(), b.end()) == k8) return;
+    CreateDirectoryW(pd.c_str(), nullptr);
+    writeBytes(f, k8.data(), k8.size());
+    appendLog(L"license.log", nowText() + L"  " + where + L": " + line);
+}
+
 // ---- messages (GUI shows its own EN + AR text for these exit codes)
 static int licStopCode(const LicStatus& s) {
     switch (s.state) { case LS_ENDED: return LIC_RC_ENDED; case LS_CLOCK: return LIC_RC_CLOCK; case LS_PCCHANGED: return LIC_RC_WRONGPC; case LS_CHANGED: return LIC_RC_CHANGED; case LS_DUPLICATE: return 88; case LS_BLOCKED: return 89; default: return 0; }
@@ -11679,7 +11929,7 @@ static bool licFree(const std::wstring& cmd, const std::vector<std::wstring>& a)
     std::wstring s0 = a.empty() ? L"" : lower(a[0]);
     static const wchar_t* freeCmds[] = { L"license", L"licenses", L"about", L"--version", L"help", L"selftest", L"list", L"info", L"stores", L"volumes", L"disks",
         L"diskof", L"checkdisk", L"copy-boot", L"store-init", L"store-plan", L"store-map", L"config", L"exclude", L"retention", L"schedule", L"password",
-        L"reset-request", L"reset-apply", L"secure", L"cert-clean", L"menu-ask", L"boot-unlock", L"pc-key", L"store-register", L"nas-add", L"nas-list", L"nas-remove", L"audit", L"verify-log", L"timing-log", L"space", L"update", L"online" };   // update / online check themselves
+        L"reset-request", L"reset-apply", L"secure", L"cert-clean", L"menu-ask", L"boot-unlock", L"pc-key", L"store-register", L"nas-add", L"nas-list", L"nas-remove", L"audit", L"verify-log", L"timing-log", L"space", L"update", L"online", L"snapshot-why" };   // update / online check themselves
     for (auto* c : freeCmds) if (cmd == c) return true;
     static const wchar_t* offSubs[] = { L"status", L"off", L"remove", L"clear", L"disconnect", L"unpair", L"list" };
     if (cmd == L"agent" || cmd == L"shield" || cmd == L"watch" || cmd == L"rescue" || cmd == L"boot-key" || cmd == L"telegram" || cmd == L"cloud" || cmd == L"console")
@@ -11692,7 +11942,7 @@ static int licGate(const std::wstring& cmd, const std::vector<std::wstring>& a, 
     if (licBypass() || licFree(cmd, a)) return 0;
     LicStatus s = licEval(true);
     if (s.state == LS_LICENSED) return 0;
-    if (s.state != LS_TRIAL) { licStopMessage(s); return licStopCode(s); }
+    if (s.state != LS_TRIAL) { licStopMessage(s); if (!s.why.empty()) epr(L"Reason: %ls.\n", s.why.c_str()); licLogState(s, cmd.c_str()); return licStopCode(s); }
     if (newSnaps > 0) {
         uint32_t cap = licMaxSnaps();
         if (cap && s.snaps + (uint32_t)newSnaps > cap) {
@@ -11733,7 +11983,18 @@ static int cmdLicense(const std::vector<std::wstring>& a) {
         if (!g_opt.tsv) pr(L"Send this code to your SnapKit distributor (or Anis Ansari, anis.ansari1991@gmail.com). The key you get back works only on this PC.\n");
         return 0;
     }
-    if (sub == L"init") { if (!licBypass()) licEval(true); return 0; }   // install.cmd: the trial starts at install
+    if (sub == L"init") {                                       // install.cmd: the trial starts at install (before the first snapshot)
+        if (licBypass()) { pr(L"Licence: test bypass (CI TEST build).\n"); return 0; }
+        LicStatus s = licEval(true);
+        if (s.state == LS_TRIAL) {
+            bool fresh = s.start + 600 >= s.now;
+            pr(fresh ? L"Licence: 15-day trial started today (%ls), it ends %ls.\n" : L"Licence: trial already running on this PC since %ls (a reinstall does not restart it), it ends %ls.\n",
+               licDate(s.start).c_str(), licDate(s.start + (uint64_t)SK_TRIAL_DAYS * 86400ull).c_str());
+            appendLog(L"license.log", nowText() + (fresh ? L"  install: trial started " : L"  install: trial already running since ") + licDate(s.start) + L", ends " + licDate(s.start + (uint64_t)SK_TRIAL_DAYS * 86400ull));
+        } else if (s.state == LS_LICENSED) pr(L"Licence: activated on this PC.\n");
+        else { pr(L"Licence: NOT running on this PC - %ls (%ls).\n", LIC_STATE_WORD[s.state], s.why.c_str()); licLogState(s, L"install"); }
+        return 0;
+    }
     if (sub == L"machine") {                                     // which ids the binding uses (no raw serials shown)
         pr(L"Motherboard: %ls  (%ls)\nWindows disk: %ls  (%ls)\nRequest code: %ls\n", licBoardHex(m).c_str(), m.boardSrc.c_str(),
            fromUtf8(skc::hexEnc(m.disk, 4)).c_str(), m.diskSrc.c_str(), licRequestCode().c_str());
@@ -11789,10 +12050,14 @@ static int cmdLicense(const std::vector<std::wstring>& a) {
     uint32_t cap = licMaxSnaps();
     if (g_opt.tsv) {
         // state  daysLeft  trialDays  snapsUsed  snapsMax  edition  serial  distributor  expiry  requestCode  boardSource  diskChanged  online  onlineConfirmed
+        //   + (2026-12-23) reason  trialStart  trialEnd  lastSeen  why(EN)
         std::wstring ost = L"off", oconf; if (!licBypass()) onlStatusFields(s.haveKey ? s.ki.key.serial : 0, ost, oconf);
-        pr(L"%ls\t%d\t%d\t%u\t%u\t%hs\t%u\t%u\t%ls\t%ls\t%ls\t%d\t%ls\t%ls\n", LIC_STATE_WORD[s.state], s.daysLeft, SK_TRIAL_DAYS, s.snaps, cap,
+        pr(L"%ls\t%d\t%d\t%u\t%u\t%hs\t%u\t%u\t%ls\t%ls\t%ls\t%d\t%ls\t%ls\t%ls\t%ls\t%ls\t%ls\t%ls\n", LIC_STATE_WORD[s.state], s.daysLeft, SK_TRIAL_DAYS, s.snaps, cap,
            s.haveKey ? skl::editionName(s.ki.key.edition) : "", s.haveKey ? s.ki.key.serial : 0, s.haveKey ? s.ki.pack.dist : 0,
-           s.haveKey ? licDayText(s.ki.key.expiry).c_str() : L"", licRequestCode().c_str(), m.boardSrc.c_str(), s.haveKey && s.ki.diskChanged ? 1 : 0, ost.c_str(), oconf.c_str());
+           s.haveKey ? licDayText(s.ki.key.expiry).c_str() : L"", licRequestCode().c_str(), m.boardSrc.c_str(), s.haveKey && s.ki.diskChanged ? 1 : 0, ost.c_str(), oconf.c_str(),
+           licBypass() ? L"bypass" : s.reason.c_str(), licDate(s.start).c_str(), s.start ? licDate(s.start + (uint64_t)SK_TRIAL_DAYS * 86400ull).c_str() : L"",
+           licDate(s.lastSeen).c_str(), s.why.c_str());
+        if (!licBypass() && s.state != LS_TRIAL && s.state != LS_LICENSED) licLogState(s, L"status");
         return 0;
     }
     pr(L"SnapKit %ls - %ls\n", SK_VER_SHOW, SK_CREDIT);
@@ -11810,6 +12075,8 @@ static int cmdLicense(const std::vector<std::wstring>& a) {
     case LS_BLOCKED: pr(L"Status: STOPPED - this key (serial %u) is blocked by SnapKit (snapshots are kept).\n", s.ki.key.serial); break;
     }
     if (!s.note.empty()) pr(L"%ls\n", s.note.c_str());
+    if (!s.why.empty() && !licBypass()) pr(L"Reason: %ls.\n", s.why.c_str());
+    if (!licBypass() && s.state != LS_TRIAL && s.state != LS_LICENSED) licLogState(s, L"status");
     if (s.haveKey && !licBypass()) {
         std::wstring ost, oconf; onlStatusFields(s.ki.key.serial, ost, oconf);
         pr(L"Online: %ls\n", ost == L"ok" ? (L"confirmed by the SnapKit server" + (oconf.empty() ? L"" : L" (" + oconf + L")")).c_str() : ost == L"off" ? L"offline activation (no server in this build)" :
@@ -12542,6 +12809,7 @@ static int dispatch(const std::wstring& cmd, std::vector<std::wstring>& poss, co
     auto arg = [&](size_t i) { return i < poss.size() ? poss[i] : std::wstring(); };
     // 0.7: licence / trial gate (after the trial: only licence, information, settings and turning things off still run)
     if (cmd != L"create") { int lrc = licGate(cmd, poss); if (lrc) return lrc; }
+    if (cmd == L"snapshot-why") return cmdSnapshotWhy(poss);    // vss writers fix: why the last snapshot failed (EN + AR)
     if (cmd == L"secure") return cmdSecure();
     if (cmd == L"cert-clean") return cmdCertClean();             // sec fix 7 (H5): old SnapKit certificate out of Windows trust
     if (cmd == L"menu-ask") return cmdMenuAsk(poss);              // sec fix 3: text menu input (WinPE)
@@ -12551,9 +12819,14 @@ static int dispatch(const std::wstring& cmd, std::vector<std::wstring>& poss, co
     if (cmd == L"create")  {
         if (poss.empty()) { usage(); return 1; }
         if (poss.size() == 1 && _wcsicmp(poss[0].c_str(), L"auto") == 0) poss = autoDrives();   // drives chosen in setup (daily task)
-        { int lrc = licGate(cmd, poss, (int)poss.size(), &poss); if (lrc) return lrc; }
+        g_snapWhy = SnapWhy(); g_anyNoWriters = false;   // vss writers fix: last-snapshot.txt keeps the real reason of a failure
+        { int lrc = licGate(cmd, poss, (int)poss.size(), &poss); if (lrc) { snapWhySet(L"licence", (unsigned long)lrc, L"licence state code " + std::to_wstring(lrc)); snapWhySave(false); return lrc; } }
         int worst = 0, fails = 0;
+        g_inCreate = true;
         for (auto& v : poss) { int rc = cmdCreate(v, store, keep, desc); if (rc) { ++fails; worst = rc; } }
+        g_inCreate = false;
+        if (worst && g_snapWhy.kind.empty()) snapWhySet(L"error", (unsigned long)worst, L"exit code " + std::to_wstring(worst));
+        snapWhySave(worst == 0);
         licAddSnaps(g_licSnapsMade);
         if (poss.size() > 1) pr(L"\n%zu drive(s): %zu ok, %d failed.\n", poss.size(), poss.size() - fails, fails);
         if (SKF_CLOUD && worst == 0 && (g_opt.scheduled || lower(g_opt.tag) == L"scheduled")) cloudAfterSnapshot(poss);
