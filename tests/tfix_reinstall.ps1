@@ -50,11 +50,13 @@ Result 'ri A1: first install exit 0, store = a new primary partition (shrunk fro
 $l = Run $ipe @('list', '--store', 'auto')
 $snapA = SnapNum $l.out 'First snapshot after install'
 Result 'ri A1: first snapshot taken into the hidden store' ($snapA -ne $null) "n=$snapA"
-# the 4th primary partition (like the Recovery partition of the VM): the store took the whole free end of the disk, so it
-# is made 1500 MB smaller first (temporary letter), then the "recovery" partition goes into that space
-# (Resize-Partition by number: diskpart "select volume" does not see a letter on a hidden partition)
-$sp = (RiStoreParts $dA)[0]
-try { Resize-Partition -DiskNumber $dA -PartitionNumber $sp.PartitionNumber -Size ($sp.Size - 1500MB) -ErrorAction Stop; Log "  store partition made 1500 MB smaller" } catch { Log "  Resize-Partition: $_" }
+# the 4th primary partition (like the Recovery partition of the VM): the store took the whole free end of the disk and
+# Windows cannot shrink a hidden partition (Resize-Partition: "Not Supported", run 51321023880), so the virtual disk is
+# made 1500 MB bigger (detach, expand, attach) and the "recovery" partition goes into the new space at its end
+DiskPart @("select vdisk file=`"$vdir\ria.vhdx`"", "detach vdisk", "expand vdisk maximum=10500", "attach vdisk") | Out-Null
+Start-Sleep 3
+$dA = RiDisk "$vdir\ria.vhdx"
+if (-not (Test-Path "${G}:\")) { $pg = RiParts $dA | Where-Object { $_.Size -gt 4GB -and $_.MbrType -eq 7 } | Select-Object -First 1; if ($pg) { $pg | Set-Partition -NewDriveLetter $G -ErrorAction SilentlyContinue; Start-Sleep 1 } }
 DiskPart @("select disk $dA", "create partition primary", "format fs=ntfs label=AREC quick") | Out-Null
 Start-Sleep 2
 RiShow $dA 'with the 4th partition'

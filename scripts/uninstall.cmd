@@ -57,8 +57,9 @@ if exist "%ProgramData%\SnapKit" (
     )
   )
 )
-rem the last line removes this script too: everything on ONE line, so cmd never reads the deleted file again
-cd /d "%SystemRoot%\System32" & rmdir /s /q "%ProgramFiles%\SnapKit" & echo SnapKit removed. & exit /b 0
+rem the last line removes this script too: "(goto)" ends the script first and the rest of the SAME line still runs, so cmd
+rem never reads the deleted file again (run 51321023880: "The system cannot find the path specified", exit 1)
+(goto) 2>nul & cd /d "%SystemRoot%\System32" & ver >nul & rmdir /s /q "%ProgramFiles%\SnapKit" & echo SnapKit removed.
 :delrc
 rem the SnapKit partition is still there (the delete failed): keep this PC's keys too, the snapshots still need them
 "%EXE%" store-part find --tsv >nul 2>&1
