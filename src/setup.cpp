@@ -1387,6 +1387,24 @@ static wstring fixedVolumeLabelled(const wchar_t* label) {   // fallback: the SN
     FindVolumeClose(f);
     return found;
 }
+// reinstall fix (2026-12-23): the hidden SNAPSTORE partition an earlier install left (uninstall keeps it, so no snapshot is
+// lost). Setup then does not shrink the drive: install.cmd gives that partition a letter and uses it again.
+static bool oldStorePartition(wstring& vol, uint64_t& sizeGB, int& snaps) {
+    wchar_t vn[MAX_PATH]; HANDLE f = FindFirstVolumeW(vn, MAX_PATH);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    bool found = false;
+    do {
+        wchar_t lab[MAX_PATH + 1] = {0};
+        if (GetDriveTypeW(vn) == DRIVE_FIXED && GetVolumeInformationW(vn, lab, MAX_PATH + 1, nullptr, nullptr, nullptr, nullptr, 0) && _wcsicmp(lab, L"SNAPSTORE") == 0) {
+            vol = vn; ULARGE_INTEGER fr{}, tot{}; sizeGB = GetDiskFreeSpaceExW(vn, &fr, &tot, nullptr) ? (tot.QuadPart >> 30) : 0;
+            snaps = 0; WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW((vol + L"snapkit\\*.ski").c_str(), &fd);
+            if (h != INVALID_HANDLE_VALUE) { do ++snaps; while (FindNextFileW(h, &fd)); FindClose(h); }
+            found = true; break;
+        }
+    } while (FindNextVolumeW(f, vn, MAX_PATH));
+    FindVolumeClose(f);
+    return found;
+}
 // the boot entry id from <dir>\bootentry.txt ("" = none)
 static wstring bootEntryId(const wstring& dir) {
     std::string b; if (!readSmall(dir + L"\\bootentry.txt", b, 4096)) return L"";
@@ -2031,6 +2049,8 @@ int wmain(int argc, wchar_t** argv) {
     }
     drive = protect.substr(0, 1);               // the hidden partition is taken from the first drive
     uint64_t freeGB = 0; usedGBof(drive[0], &freeGB);
+    wstring oldVol; uint64_t oldGB = 0; int oldSnaps = 0;
+    bool reuse = oldStorePartition(oldVol, oldGB, oldSnaps);
 
     // 0.5b: protected drives on two (or more) physical disks -> cross-store is the default
     int disk0 = diskOf(drive[0]);
@@ -2088,12 +2108,13 @@ int wmain(int argc, wchar_t** argv) {
             break;
         }
         gb = L"2";                                    // only the restore system goes on the hidden partition
-        if (5 > freeGB) { wprintf(L"  ! %ls: needs at least 5 GB free.\n", drive.c_str()); pauseI(); return finish(1); }
+        if (!reuse && 5 > freeGB) { wprintf(L"  ! %ls: needs at least 5 GB free.\n", drive.c_str()); pauseI(); return finish(1); }
     } else {
         uint64_t sugGB = usedGB + 2;                  // room for 1-2 snapshots
         if (sugGB + 5 > freeGB) sugGB = minGB;
         wchar_t sug[32]; swprintf(sug, 32, L"%llu", (unsigned long long)sugGB);
-        for (;;) {
+        if (reuse) { gb = g_cfg.count(L"storegb") ? g_cfg[L"storegb"] : wstring(sug); if (gb.empty()) gb = sug; }   // nothing is shrunk: no size question
+        else for (;;) {
             gb = ask(L"GB for the hidden SnapKit store", sug, L"storegb");
             uint64_t g = (uint64_t)_wtoi64(gb.c_str());
             if (g < minGB)          { wprintf(L"  ! too small: the protected drives use %llu GB, so the store needs at least %llu GB.\n", (unsigned long long)usedGB, (unsigned long long)minGB); if (g_silent) return cfgFail(); continue; }
@@ -2114,7 +2135,28 @@ int wmain(int argc, wchar_t** argv) {
         if (g_silent) return cfgFail();
     }
     if (_wcsicmp(daily.c_str(), L"N") != 0) wprintf(L"  Daily snapshot at %ls (skipped automatically on days when nothing changed).\n", daily.c_str());
-    wprintf(L"\nProtect: %ls   Snapshots on: %ls%ls\n"
+    if (reuse) {
+        wchar_t en[600], ar[600];
+        swprintf(en, 600, L"\nFound the SnapKit snapshot store from an earlier install - using it again (%d snapshots kept).\n"
+                          L"%ls: is NOT made smaller and no new partition is made (the old store is %llu GB).", oldSnaps, drive.c_str(), (unsigned long long)oldGB);
+        swprintf(ar, 600, L"تم العثور على مخزن لقطات SnapKit من تثبيت سابق - سيُستخدم مرة أخرى (تم الاحتفاظ بـ %d لقطة).\n"
+                          L"لن يتم تصغير %ls: ولن يُنشأ قسم جديد (حجم المخزن القديم %llu GB).", oldSnaps, drive.c_str(), (unsigned long long)oldGB);
+        sayEnAr(en, ar);
+        uint64_t want = ext.empty() ? (uint64_t)_wtoi64(gb.c_str()) : 0;
+        if (want > oldGB + 1) {
+            swprintf(en, 600, L"  The old store is %llu GB, smaller than the %llu GB you chose - it is used as it is. For a bigger store: uninstall\n"
+                              L"  with \"Also delete all snapshots\", then install again.", (unsigned long long)oldGB, (unsigned long long)want);
+            swprintf(ar, 600, L"  المخزن القديم حجمه %llu GB، أصغر من %llu GB التي اخترتها - سيُستخدم كما هو. لمخزن أكبر: أزل التثبيت مع\n"
+                              L"  \"احذف أيضاً كل اللقطات\" ثم ثبّت من جديد.", (unsigned long long)oldGB, (unsigned long long)want);
+            sayEnAr(en, ar);
+        }
+        SetEnvironmentVariableW(L"SK_REUSE_SAID", L"1");
+    }
+    if (reuse) wprintf(L"\nProtect: %ls   Snapshots on: %ls%ls\n"
+            L"The hidden SnapKit partition from the earlier install is used again (%ls: is not changed); \"SnapKit Restore\"\n"
+            L"is added to the boot menu. Make a backup and suspend BitLocker first.\n",
+            protect.c_str(), ext.empty() ? L"hidden partition" : (ext + L":").c_str(), mode == L"cross" ? (L" + " + otherDrives.substr(0, 2) + L" (cross-store)").c_str() : L"", drive.c_str());
+    else wprintf(L"\nProtect: %ls   Snapshots on: %ls%ls\n"
             L"This will shrink %ls: by %ls GB, create a hidden partition and add\n"
             L"\"SnapKit Restore\" to the boot menu. Make a backup and suspend BitLocker first.\n",
             protect.c_str(), ext.empty() ? L"hidden partition" : (ext + L":").c_str(), mode == L"cross" ? (L" + " + otherDrives.substr(0, 2) + L" (cross-store)").c_str() : L"", drive.c_str(), gb.c_str());
@@ -2184,6 +2226,14 @@ int wmain(int argc, wchar_t** argv) {
     // the daily task and the shortcuts were never made. Now: the real reason (EN + AR), and setup finishes every step.
     bool firstFailed = rc == 5;
     if (firstFailed) firstSnapshotReason();
+    else if (rc == 7) {   // reinstall fix: MBR disk with 4 primary partitions and no SnapKit store - nothing was changed
+        sayEnAr(L"\n  ! There is no room on this disk for the hidden SnapKit partition: it already has 4 main partitions, the most this\n"
+                L"    kind of disk can have. Nothing was changed on your PC. Run SnapKit Setup again and choose \"Another drive\"\n"
+                L"    (a second internal disk or a USB hard disk) for the snapshots.",
+                L"  ! لا توجد مساحة على هذا القرص لقسم SnapKit المخفي: فيه 4 أقسام رئيسية بالفعل، وهو الحد الأقصى لهذا النوع من الأقراص.\n"
+                L"    لم يتغير شيء على جهازك. شغّل إعداد SnapKit مرة أخرى واختر \"قرص آخر\" (قرص داخلي ثانٍ أو قرص USB خارجي) لحفظ اللقطات.");
+        pauseI(); return finish(4);
+    }
     else if (rc != 0) { wprintf(L"\n  ! install.cmd stopped with code %lu.\n", rc); pauseI(); return finish(4); }
 
     // ---- 4. extras --------------------------------------------------------------------

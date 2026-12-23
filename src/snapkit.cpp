@@ -5287,6 +5287,252 @@ static int runProcess(const std::wstring& cmdline, std::string* output = nullptr
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
     return (int)code;
 }
+// ---------------------------------------------------------------- reinstall fix (2026-12-23): the hidden store partition of an earlier install
+// Real Win10 32-bit MBR VM: uninstall keeps the hidden SNAPSTORE partition (snapshots are never deleted without asking), so
+// System Reserved + C: + Recovery + the old store = 4 primary partitions and a reinstall shrank C: and then could not create
+// a new partition. Now:
+//   snapkit store-part find [X:] [--tsv]  -> the SNAPSTORE partition on a fixed disk (the one on X:'s disk first):
+//        "found<TAB>volume<TAB>disk<TAB>sizeMB<TAB>freeMB<TAB>snapshots"   (exit 0; exit 3 = none)  - install.cmd REUSES it
+//   snapkit store-part plan X:            -> how a NEW store partition is made on X:'s disk: primary | extended (MBR with 3
+//        primary partitions and no extended one: extended + logical) | logical (extended exists, no free slot) | full (exit 7)
+//   snapkit store-part kept               -> EN + AR note after an uninstall that kept the store (how to remove it)
+//   snapkit store-part ask-uninstall      -> uninstall window (EN + AR): keep (default) or delete every snapshot; a second
+//        window confirms the delete. exit 0 keep, 10 delete. No window without a console (scripts, tests): keep.
+//   snapkit store-part delete --yes       -> deletes the SNAPSTORE partition (+ an extended partition left empty) and gives
+//        the space back to the drive in front of it (C:); otherwise it stays free space and the user is told
+static bool spVolPart(const std::wstring& guid, int& disk, PARTITION_INFORMATION_EX& pi) {
+    std::wstring raw = rawVolumePath(guid);
+    HANDLE h = CreateFileW(raw.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    STORAGE_DEVICE_NUMBER n{}; DWORD br = 0;
+    bool ok = DeviceIoControl(h, IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr, 0, &n, sizeof(n), &br, nullptr) && n.DeviceType == FILE_DEVICE_DISK;
+    if (ok) { disk = (int)n.DeviceNumber; ok = DeviceIoControl(h, IOCTL_DISK_GET_PARTITION_INFO_EX, nullptr, 0, &pi, sizeof(pi), &br, nullptr) != 0; }
+    CloseHandle(h);
+    return ok;
+}
+static std::vector<uint8_t> spLayout(int disk) {
+    wchar_t p[64]; swprintf(p, 64, L"\\\\.\\PhysicalDrive%d", disk);
+    HANDLE h = CreateFileW(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) h = CreateFileW(p, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    std::vector<uint8_t> b;
+    if (h == INVALID_HANDLE_VALUE) return b;
+    b.resize(64 * 1024); DWORD br = 0;
+    if (!DeviceIoControl(h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, nullptr, 0, b.data(), (DWORD)b.size(), &br, nullptr)) b.clear();
+    CloseHandle(h);
+    return b;
+}
+static bool spIsContainer(BYTE t) { return t == PARTITION_EXTENDED || t == PARTITION_XINT13_EXTENDED; }
+struct SpStore { std::wstring guid, letter; int disk = -1; uint64_t off = 0, len = 0, size = 0, freeB = 0; int snaps = 0; bool mbr = false, logical = false; };
+// every SNAPSTORE partition on a fixed disk; the one on the disk of `near` (a drive letter) first
+static std::vector<SpStore> spFindStores(const std::wstring& nearL) {
+    std::vector<SpStore> out; int nearDisk = nearL.empty() ? -1 : diskNumberOf(nearL);
+    for (auto& v : enumVolumes()) {
+        if (_wcsicmp(v.label.c_str(), STORE_LABEL) != 0 || GetDriveTypeW(v.guidPath.c_str()) != DRIVE_FIXED) continue;
+        SpStore s; PARTITION_INFORMATION_EX pi{};
+        if (!spVolPart(v.guidPath, s.disk, pi)) continue;
+        DiskInfo d; if (queryDisk(s.disk, d) && (d.removable || d.bus == 7)) continue;          // never a USB disk
+        s.guid = v.guidPath; s.letter = v.letter; s.off = (uint64_t)pi.StartingOffset.QuadPart; s.len = (uint64_t)pi.PartitionLength.QuadPart;
+        s.size = v.size; s.freeB = v.freeBytes; s.mbr = pi.PartitionStyle == PARTITION_STYLE_MBR;
+        s.snaps = (int)listImages(v.guidPath + STORE_DIR).size();
+        if (s.mbr) {                                         // logical drive = not one of the 4 entries of the MBR itself
+            auto lay = spLayout(s.disk);
+            if (!lay.empty()) {
+                auto* L = (DRIVE_LAYOUT_INFORMATION_EX*)lay.data(); bool inMbr = false;
+                for (DWORD i = 0; i < L->PartitionCount && i < 4; ++i)
+                    if ((uint64_t)L->PartitionEntry[i].StartingOffset.QuadPart == s.off && L->PartitionEntry[i].Mbr.PartitionType != 0 && !spIsContainer(L->PartitionEntry[i].Mbr.PartitionType)) inMbr = true;
+                s.logical = !inMbr;
+            }
+        }
+        if (s.disk == nearDisk) out.insert(out.begin(), s); else out.push_back(s);
+    }
+    return out;
+}
+static std::wstring spSys(const wchar_t* exe) {
+    wchar_t sys[MAX_PATH] = {0}; GetSystemDirectoryW(sys, MAX_PATH);
+    BOOL wow = FALSE; IsWow64Process(GetCurrentProcess(), &wow);
+    std::wstring s = sys;
+    if (wow) { wchar_t w[MAX_PATH] = {0}; GetWindowsDirectoryW(w, MAX_PATH); s = std::wstring(w) + L"\\Sysnative"; }
+    return s + L"\\" + exe;
+}
+// diskpart with a script in the admin-only %ProgramData%\SnapKit (random name), output kept for the caller
+static int spDiskpart(const std::vector<std::wstring>& lines, std::string& out) {
+    std::wstring pd = pdDir(); CreateDirectoryW(pd.c_str(), nullptr);
+    std::wstring f = pd + L"\\dp-" + secRandHex(8) + L".txt";
+    std::string s; for (auto& l : lines) { s += toUtf8(l); s += "\r\n"; }
+    if (!writeBytes(f, s.data(), s.size())) return -1;
+    int rc = runProcess(L"\"" + spSys(L"diskpart.exe") + L"\" /s \"" + f + L"\"", &out);
+    DeleteFileW(f.c_str());
+    return rc;
+}
+static wchar_t spFreeLetter() {
+    for (wchar_t c : std::wstring(L"STUVWRQPONM")) { wchar_t r[4] = { c, L':', L'\\', 0 }; if (GetDriveTypeW(r) == DRIVE_NO_ROOT_DIR) return c; }
+    return 0;
+}
+static uint64_t spVolSize(const std::wstring& root) { ULARGE_INTEGER fr{}, tot{}; return GetDiskFreeSpaceExW(root.c_str(), &fr, &tot, nullptr) ? tot.QuadPart : 0; }
+static void spSay(const wchar_t* en, const wchar_t* ar) { pr(L"%ls\n%ls\n", en, ar); }
+
+static int cmdStorePartDelete(bool yes) {
+    if (skPeMode() || !secIsAdmin()) { epr(L"ERROR: run as Administrator on the installed Windows.\n"); return 5; }
+    if (!yes) { epr(L"ERROR: this deletes every snapshot on the hidden SnapKit partition. Add --yes.\n"); return 1; }
+    auto st = spFindStores(L"");
+    if (st.empty()) { spSay(L"No hidden SnapKit snapshot partition was found - nothing to delete.", L"لم يُعثر على قسم لقطات SnapKit المخفي - لا شيء للحذف."); return 3; }
+    SpStore s = st[0];
+    wchar_t win[MAX_PATH] = {0}; GetWindowsDirectoryW(win, MAX_PATH);
+    if (!s.letter.empty() && towupper(s.letter[0]) == towupper(win[0])) { epr(L"ERROR: the SNAPSTORE volume is the Windows drive - not deleted.\n"); return 4; }
+    // the partition in front of it (or in front of the extended partition it sits in) takes the space back
+    uint64_t ref = s.off;
+    auto lay = spLayout(s.disk);
+    if (lay.empty()) { epr(L"ERROR: cannot read the partition table of disk %d.\n", s.disk); return 4; }
+    {   auto* L = (DRIVE_LAYOUT_INFORMATION_EX*)lay.data();
+        if (s.logical) for (DWORD i = 0; i < L->PartitionCount && i < 4; ++i) {
+            auto& e = L->PartitionEntry[i];
+            if (spIsContainer(e.Mbr.PartitionType) && (uint64_t)e.StartingOffset.QuadPart <= s.off && s.off < (uint64_t)e.StartingOffset.QuadPart + (uint64_t)e.PartitionLength.QuadPart) ref = (uint64_t)e.StartingOffset.QuadPart;
+        }
+    }
+    std::wstring prevLetter; uint64_t prevEnd = 0;
+    for (auto& v : enumVolumes()) {
+        if (v.letter.empty() || v.guidPath == s.guid) continue;
+        int dk = -1; PARTITION_INFORMATION_EX pi{};
+        if (!spVolPart(v.guidPath, dk, pi) || dk != s.disk) continue;
+        uint64_t end = (uint64_t)pi.StartingOffset.QuadPart + (uint64_t)pi.PartitionLength.QuadPart;
+        if (end <= ref && end > prevEnd) { prevEnd = end; prevLetter = v.letter; }
+    }
+    // anything (another partition) between that drive and the store?
+    {   auto* L = (DRIVE_LAYOUT_INFORMATION_EX*)lay.data();
+        for (DWORD i = 0; i < L->PartitionCount; ++i) {
+            auto& e = L->PartitionEntry[i];
+            if (e.PartitionLength.QuadPart <= 0 || (s.mbr && (e.Mbr.PartitionType == 0 || spIsContainer(e.Mbr.PartitionType)))) continue;
+            uint64_t o = (uint64_t)e.StartingOffset.QuadPart;
+            if (o >= prevEnd && o < ref) { prevLetter.clear(); break; }
+        }
+    }
+    std::wstring tmp; bool added = false;
+    if (s.letter.empty()) {
+        wchar_t c = spFreeLetter(); if (!c) { epr(L"ERROR: no free drive letter.\n"); return 4; }
+        tmp = std::wstring(1, c) + L":";
+        if (!SetVolumeMountPointW((tmp + L"\\").c_str(), s.guid.c_str())) { epr(L"ERROR: cannot open the SnapKit partition (error %lu).\n", GetLastError()); return 4; }
+        added = true;
+    } else tmp = s.letter.substr(0, 2);
+    uint64_t before = prevLetter.empty() ? 0 : spVolSize(prevLetter + L"\\");
+    pr(L"Deleting the hidden SnapKit partition (disk %d, %ls, %d snapshot(s))...\n", s.disk, gb(s.len).c_str(), s.snaps);
+    std::string out;
+    spDiskpart({L"select volume " + tmp.substr(0, 1), L"delete partition override"}, out);
+    bool gone = !fileExists(s.guid);
+    if (!gone) {
+        if (added) DeleteVolumeMountPointW((tmp + L"\\").c_str());
+        epr(L"ERROR: the partition could not be deleted:\n%ls\n", fromUtf8(out).c_str());
+        spSay(L"The SnapKit partition was NOT deleted - your snapshots are still there.", L"لم يُحذف قسم SnapKit - لقطاتك ما زالت موجودة.");
+        return 4;
+    }
+    // an extended partition that is empty now goes too (else the drive in front cannot grow into the space)
+    if (s.logical) {
+        auto l2 = spLayout(s.disk); bool anyLogical = false;
+        if (!l2.empty()) { auto* L = (DRIVE_LAYOUT_INFORMATION_EX*)l2.data(); for (DWORD i = 4; i < L->PartitionCount; ++i) if (L->PartitionEntry[i].Mbr.PartitionType != 0 && !spIsContainer(L->PartitionEntry[i].Mbr.PartitionType) && L->PartitionEntry[i].PartitionLength.QuadPart > 0) anyLogical = true; }
+        if (!anyLogical) {
+            std::string po;
+            std::wstring ps = L"$p = @(Get-Partition -DiskNumber " + std::to_wstring(s.disk) + L" -ErrorAction Stop); if (-not ($p | Where-Object { $_.Type -eq 'Logical' })) { $p | Where-Object { $_.Type -eq 'Extended' } | Remove-Partition -Confirm:$false -ErrorAction Stop }";
+            int prc = runProcess(L"\"" + spSys(L"WindowsPowerShell\\v1.0\\powershell.exe") + L"\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"" + ps + L"\"", &po);
+            pr(L"Empty extended partition %ls.\n", prc == 0 ? L"removed" : L"could not be removed");
+        }
+    }
+    if (!prevLetter.empty()) {
+        out.clear();
+        spDiskpart({L"select volume " + prevLetter.substr(0, 1), L"extend noerr"}, out);
+        uint64_t after = spVolSize(prevLetter + L"\\");
+        if (after > before) {
+            std::wstring en = L"Done: the SnapKit partition and all its snapshots were deleted. " + prevLetter + L" got the space back (" + gb(before) + L" -> " + gb(after) + L").";
+            std::wstring ar = L"تم: حُذف قسم SnapKit وكل لقطاته. استعاد القرص " + prevLetter + L" المساحة (" + gb(before) + L" -> " + gb(after) + L").";
+            spSay(en.c_str(), ar.c_str());
+            return 0;
+        }
+    }
+    std::wstring en = L"Done: the SnapKit partition and all its snapshots were deleted. The space (" + gb(s.len) + L") is now free space on disk " + std::to_wstring(s.disk) +
+                      L"; it could not be added to a drive automatically. Open Disk Management (diskmgmt.msc) to use it.";
+    std::wstring ar = L"تم: حُذف قسم SnapKit وكل لقطاته. المساحة (" + gb(s.len) + L") أصبحت غير مستخدمة على القرص " + std::to_wstring(s.disk) +
+                      L" ولم يمكن إضافتها إلى قرص تلقائياً. افتح إدارة الأقراص (diskmgmt.msc) لاستخدامها.";
+    spSay(en.c_str(), ar.c_str());
+    return 0;
+}
+static int cmdStorePart(const std::vector<std::wstring>& a, bool yes) {
+    std::wstring sub = a.empty() ? L"find" : lower(a[0]);
+    std::wstring arg1 = a.size() > 1 ? a[1] : L"";
+    if (sub == L"find") {
+        auto st = spFindStores(arg1.empty() ? L"" : normLetter(arg1));
+        if (st.empty()) { if (g_opt.tsv) pr(L"none\n"); else pr(L"No hidden SnapKit store partition on this PC.\n"); return 3; }
+        auto& s = st[0];
+        if (g_opt.tsv) { pr(L"found\t%ls\t%d\t%llu\t%llu\t%d\t%ls\n", s.guid.c_str(), s.disk, (unsigned long long)(s.size >> 20), (unsigned long long)(s.freeB >> 20), s.snaps, s.logical ? L"logical" : L"primary"); return 0; }
+        pr(L"SnapKit store partition: %ls  disk %d  %ls (%ls free)  %d snapshot(s)%ls\n", s.guid.c_str(), s.disk, gb(s.size).c_str(), gb(s.freeB).c_str(), s.snaps, s.logical ? L"  logical drive" : L"");
+        return 0;
+    }
+    if (sub == L"plan") {
+        if (arg1.empty()) { epr(L"usage: snapkit store-part plan <X:>\n"); return 1; }
+        int disk = diskNumberOf(normLetter(arg1));
+        auto lay = disk < 0 ? std::vector<uint8_t>() : spLayout(disk);
+        if (lay.empty()) { pr(L"primary\n"); return 0; }                 // unknown: the old way (primary, then logical)
+        auto* L = (DRIVE_LAYOUT_INFORMATION_EX*)lay.data();
+        if (L->PartitionStyle != PARTITION_STYLE_MBR) { pr(L"primary\n"); return 0; }
+        int used = 0; bool ext = false;
+        for (DWORD i = 0; i < L->PartitionCount && i < 4; ++i) { BYTE t = L->PartitionEntry[i].Mbr.PartitionType; if (t) { ++used; if (spIsContainer(t)) ext = true; } }
+        const wchar_t* r = used < 3 ? L"primary" : (ext ? (used < 4 ? L"primary" : L"logical") : (used == 3 ? L"extended" : L"full"));
+        pr(L"%ls\n", r);
+        return wcscmp(r, L"full") == 0 ? 7 : 0;
+    }
+    if (sub == L"kept") {
+        auto st = spFindStores(L"");
+        if (st.empty()) return 0;
+        std::wstring en = L"Your snapshots were KEPT: the hidden SnapKit partition (" + gb(st[0].size) + L", " + std::to_wstring(st[0].snaps) +
+            L" snapshot(s)) is still on disk " + std::to_wstring(st[0].disk) + L". Install SnapKit again and it uses them again. To delete them and give the space back to C:, "
+            L"run the uninstall again and choose \"Also delete all snapshots\" (or run: uninstall.cmd /delete-snapshots).";
+        std::wstring ar = L"تم الاحتفاظ بلقطاتك: قسم SnapKit المخفي (" + gb(st[0].size) + L"، " + std::to_wstring(st[0].snaps) +
+            L" لقطة) ما زال على القرص " + std::to_wstring(st[0].disk) + L". عند تثبيت SnapKit من جديد يستخدمها مرة أخرى. لحذفها وإرجاع المساحة إلى C:، "
+            L"شغّل إزالة التثبيت مرة أخرى واختر \"احذف أيضاً كل اللقطات\" (أو شغّل: uninstall.cmd /delete-snapshots).";
+        spSay(en.c_str(), ar.c_str());
+        return 0;
+    }
+    if (sub == L"ask-uninstall") {
+        auto st = spFindStores(L"");
+        if (st.empty()) return 0;
+        std::wstring hook = skHookEnv(L"SK_TEST_UNINSTALL_ASK");       // TEST builds: keep | delete | delete-no (answer of the 2nd window)
+        DWORD m = 0; bool console = GetFileType(GetStdHandle(STD_INPUT_HANDLE)) == FILE_TYPE_CHAR && GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &m);
+        if (hook.empty() && !console) return 0;                       // no one to ask (script / scheduled): keep
+        std::wstring n = std::to_wstring(st[0].snaps), g = gb(st[0].size);
+        std::wstring q1 = L"SnapKit will be removed from this PC.\n\nYour snapshots are KEPT on the hidden SnapKit partition (" + g + L", " + n +
+            L" snapshot(s)), so you can use them again if you install SnapKit later.\n\nAlso delete all snapshots and give the space back to C:?\n"
+            L"  Yes = delete all snapshots\n  No = keep them (recommended)\n\n"
+            L"ستتم إزالة SnapKit من هذا الجهاز.\n\nسيتم الاحتفاظ بلقطاتك على قسم SnapKit المخفي (" + g + L"، " + n +
+            L" لقطة)، لتستخدمها مرة أخرى إذا ثبّتّ SnapKit لاحقاً.\n\nهل تريد أيضاً حذف كل اللقطات وإرجاع المساحة إلى C:؟\n"
+            L"  نعم = احذف كل اللقطات\n  لا = احتفظ بها (موصى به)";
+        std::wstring q2 = L"Delete ALL " + n + L" snapshot(s) for good?\nThey cannot be restored afterwards.\n\nهل تريد حذف كل اللقطات (" + n + L") نهائياً؟\nلا يمكن استعادتها بعد ذلك.";
+        pr(L"%ls\n", q1.c_str());
+        int a1, a2 = IDNO;
+        if (!hook.empty()) a1 = hook == L"keep" ? IDNO : IDYES;
+        else a1 = MessageBoxW(nullptr, q1.c_str(), L"SnapKit - uninstall / إزالة التثبيت", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST);
+        if (a1 == IDYES) {
+            pr(L"%ls\n", q2.c_str());
+            if (!hook.empty()) a2 = hook == L"delete" ? IDYES : IDNO;
+            else a2 = MessageBoxW(nullptr, q2.c_str(), L"SnapKit - delete snapshots / حذف اللقطات", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST);
+        }
+        pr(L"Choice: %ls\n", a2 == IDYES ? L"delete all snapshots" : L"keep the snapshots");
+        return a2 == IDYES ? 10 : 0;
+    }
+    if (sub == L"reuse-note") {                                    // install.cmd: EN + AR line when the old store is used again
+        auto st = spFindStores(L"");
+        if (st.empty()) return 3;
+        std::wstring n = std::to_wstring(st[0].snaps);
+        spSay((L"Found the SnapKit snapshot store from an earlier install - using it again (" + n + L" snapshots kept). C: is not made smaller.").c_str(),
+              (L"تم العثور على مخزن لقطات SnapKit من تثبيت سابق - سيُستخدم مرة أخرى (تم الاحتفاظ بـ " + n + L" لقطة). لن يتم تصغير C:.").c_str());
+        uint64_t want = arg1.empty() ? 0 : (uint64_t)_wtoi64(arg1.c_str());
+        if (want && (st[0].size >> 30) + 1 < want) {
+            std::wstring have = gb(st[0].size), w = std::to_wstring(want);
+            spSay((L"  The old store is " + have + L", smaller than the " + w + L" GB you chose - it is used as it is. For a bigger store: uninstall with \"Also delete all snapshots\", then install again.").c_str(),
+                  (L"  المخزن القديم حجمه " + have + L"، أصغر من " + w + L" GB التي اخترتها - سيُستخدم كما هو. لمخزن أكبر: أزل التثبيت مع \"احذف أيضاً كل اللقطات\" ثم ثبّت من جديد.").c_str());
+        }
+        return 0;
+    }
+    if (sub == L"delete") return cmdStorePartDelete(yes);
+    epr(L"usage: snapkit store-part find [X:] [--tsv] | plan <X:> | reuse-note [GB] | kept | ask-uninstall | delete --yes\n");
+    return 1;
+}
 // GUI "restore the Windows drive": boot once into the SnapKit Restore entry (bcdedit /bootsequence)
 static int cmdRestoreAtBoot() {
     wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
@@ -11929,7 +12175,7 @@ static bool licFree(const std::wstring& cmd, const std::vector<std::wstring>& a)
     std::wstring s0 = a.empty() ? L"" : lower(a[0]);
     static const wchar_t* freeCmds[] = { L"license", L"licenses", L"about", L"--version", L"help", L"selftest", L"list", L"info", L"stores", L"volumes", L"disks",
         L"diskof", L"checkdisk", L"copy-boot", L"store-init", L"store-plan", L"store-map", L"config", L"exclude", L"retention", L"schedule", L"password",
-        L"reset-request", L"reset-apply", L"secure", L"cert-clean", L"menu-ask", L"boot-unlock", L"pc-key", L"store-register", L"nas-add", L"nas-list", L"nas-remove", L"audit", L"verify-log", L"timing-log", L"space", L"update", L"online", L"snapshot-why" };   // update / online check themselves
+        L"reset-request", L"reset-apply", L"secure", L"cert-clean", L"menu-ask", L"boot-unlock", L"pc-key", L"store-register", L"nas-add", L"nas-list", L"nas-remove", L"audit", L"verify-log", L"timing-log", L"space", L"update", L"online", L"snapshot-why", L"store-part" };   // update / online check themselves
     for (auto* c : freeCmds) if (cmd == c) return true;
     static const wchar_t* offSubs[] = { L"status", L"off", L"remove", L"clear", L"disconnect", L"unpair", L"list" };
     if (cmd == L"agent" || cmd == L"shield" || cmd == L"watch" || cmd == L"rescue" || cmd == L"boot-key" || cmd == L"telegram" || cmd == L"cloud" || cmd == L"console")
@@ -12689,6 +12935,7 @@ L"  snapkit update check [--tsv] | install --yes [--wait] | auto on|off     (sig
 L"  snapkit secure        (protect / repair SnapKit's folders and every store: SYSTEM + Administrators only)\n"
 L"  snapkit cert-clean [--dryrun]   (remove the old SnapKit certificate from Windows' trusted stores; setup/update/uninstall do it)\n"
 L"  snapkit store-register <X:|folder>   (let this PC's restore system use that store)   snapkit pc-key status\n"
+L"  snapkit store-part find [X:] [--tsv] | plan <X:> | kept | ask-uninstall | delete --yes   (hidden store partition of an earlier install)\n"
 L"  snapkit boot-unlock request | apply <code> | gate   (technician unlock of the restore system's command prompt)\n"
 L"  snapkit store-encrypt on|off       snapkit stores | volumes | disks | info <#> | restore-at-boot | selftest | licenses | about\n\n"
 L"Without --store, snapshots are listed from every store on the PC (hidden SNAPSTORE, marked drives, NAS stores).\n"
@@ -12809,7 +13056,8 @@ static int dispatch(const std::wstring& cmd, std::vector<std::wstring>& poss, co
     auto arg = [&](size_t i) { return i < poss.size() ? poss[i] : std::wstring(); };
     // 0.7: licence / trial gate (after the trial: only licence, information, settings and turning things off still run)
     if (cmd != L"create") { int lrc = licGate(cmd, poss); if (lrc) return lrc; }
-    if (cmd == L"snapshot-why") return cmdSnapshotWhy(poss);    // vss writers fix: why the last snapshot failed (EN + AR)
+    if (cmd == L"snapshot-why") return cmdSnapshotWhy(poss);
+    if (cmd == L"store-part") return cmdStorePart(poss, yes);       // reinstall fix: reuse / remove the hidden store partition    // vss writers fix: why the last snapshot failed (EN + AR)
     if (cmd == L"secure") return cmdSecure();
     if (cmd == L"cert-clean") return cmdCertClean();             // sec fix 7 (H5): old SnapKit certificate out of Windows trust
     if (cmd == L"menu-ask") return cmdMenuAsk(poss);              // sec fix 3: text menu input (WinPE)

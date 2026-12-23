@@ -41,21 +41,53 @@ if defined PROCESSOR_ARCHITEW6432 set EXE=snapkit64.exe
 rem --- firmware (UEFI or legacy BIOS) -------------------------------------
 set FW=BIOS
 bcdedit /enum {current} | find /i "winload.efi" >nul && set FW=UEFI
-echo Firmware: %FW%   Store letter (temporary): %LTR%:   Shrinking %SRC% by %~2 GB
 
-rem --- 1. shrink + create SNAPSTORE partition ----------------------------
+rem --- 1. the SNAPSTORE partition: REUSE the one an earlier install left, else shrink + create ----------------
 rem sec fix 2: the diskpart script lives next to this script (SnapKitSetup: its private admin-only folder), never at a
 rem fixed name in %TEMP% (C:\Windows\Temp when run as SYSTEM) where a normal user could swap it before diskpart reads it
 set DP=%HERE%snapkit_dp_%RANDOM%%RANDOM%.txt
 if exist "%DP%" del /f /q "%DP%"
-rem fix restore-image (real PCs): shrink first, on its own - then the store partition is made PRIMARY, or, when the disk
-rem cannot take another primary partition (MBR disk that already has 4, or C: is a logical drive), LOGICAL. If neither
-rem works, the space goes back to the drive, so the disk is left as it was.
+rem reinstall fix (2026-12-23, real Win10 32-bit MBR VM): uninstall keeps the hidden store partition (snapshots are never
+rem deleted without asking). A reinstall used to shrink C: again and then fail on MBR disks that were full with 4 primary
+rem partitions (System Reserved + C: + Recovery + the old store). Now the old store is found (label SNAPSTORE, fixed disk,
+rem the one on %SRC%'s disk first), given a letter for this install and used again: C: is not shrunk, no new partition.
+set REUSEGUID=
+for /f "tokens=1-7" %%a in ('call "%HERE%%EXE%" store-part find %SRC% --tsv 2^>nul') do if "%%a"=="found" set REUSEGUID=%%b
+if not defined REUSEGUID goto :newstore
+if not defined SK_REUSE_SAID "%HERE%%EXE%" store-part reuse-note %~2
+echo Firmware: %FW%   Store letter (temporary): %LTR%:   Reusing the SnapKit store partition %REUSEGUID%
+mountvol %LTR%: %REUSEGUID% || (echo Could not open the SnapKit store partition from the earlier install. & exit /b 2)
+rem an older SnapKit still installed here: its boot entry goes, the new one is made in step 3 (never two entries)
+set OLDGUID=
+if exist "%ProgramFiles%\SnapKit\bootentry.txt" set /p OLDGUID=<"%ProgramFiles%\SnapKit\bootentry.txt"
+if defined OLDGUID bcdedit /delete %OLDGUID% >nul 2>&1
+goto :partok
+:newstore
+echo Firmware: %FW%   Store letter (temporary): %LTR%:   Shrinking %SRC% by %~2 GB
+rem how the new partition is made on this disk (engine reads the partition table): primary | extended (MBR with 3 primary
+rem partitions and no extended one: an extended partition in the freed space, the store as a logical drive in it, so the
+rem disk keeps room for more drives) | logical (an extended partition exists and all 4 entries are used) | full (MBR with
+rem 4 primary partitions: stop BEFORE shrinking, nothing is changed)
+set PLAN=primary
+for /f "tokens=1" %%a in ('call "%HERE%%EXE%" store-part plan %SRC% 2^>nul') do set PLAN=%%a
+if /i "%PLAN%"=="full" goto :noroom
 (
  echo select volume %SRC:~0,1%
  echo shrink desired=%SIZEMB% minimum=%SIZEMB%
 ) > "%DP%"
 diskpart /s "%DP%" || (del /f /q "%DP%" 2>nul & echo diskpart could not shrink %SRC% - not enough free/movable space? & exit /b 2)
+if /i "%PLAN%"=="extended" (
+  (
+   echo select volume %SRC:~0,1%
+   echo create partition extended
+   echo create partition logical
+   echo format fs=ntfs label=SNAPSTORE quick
+   echo assign letter=%LTR%
+  ) > "%DP%"
+  echo Creating the store partition ^(extended partition + logical drive^)...
+  diskpart /s "%DP%"
+  if not exist %LTR%:\ "%HERE%%EXE%" store-part drop-empty-extended %SRC% >nul 2>&1
+)
 for %%K in (primary logical) do (
  if not exist %LTR%:\ (
   (
@@ -75,9 +107,17 @@ if exist %LTR%:\ goto :partok
 ) > "%DP%"
 diskpart /s "%DP%" >nul 2>&1
 del /f /q "%DP%" 2>nul
-echo Store partition was not created: the disk has no room for another partition ^(MBR disks allow only 4 primary
-echo partitions^). %SRC% got its space back. Choose "Another drive" for snapshots instead.
+echo.
+echo The hidden SnapKit partition could not be created on this disk ^(see the diskpart lines above^). %SRC% got its
+echo space back. Choose "Another drive" for snapshots instead ^(a second internal disk or a USB hard disk^).
 exit /b 2
+:noroom
+del /f /q "%DP%" 2>nul
+echo.
+echo No room for the hidden SnapKit partition on this disk: it already has 4 main ^(primary^) partitions, the most
+echo this kind of disk ^(MBR^) can have. Nothing was changed - %SRC% keeps all its space.
+echo Choose "Another drive" for snapshots instead ^(a second internal disk or a USB hard disk^).
+exit /b 7
 :partok
 
 rem --- 2. copy program + WinPE restore system ----------------------------
