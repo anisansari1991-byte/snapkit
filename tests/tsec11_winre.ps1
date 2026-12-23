@@ -19,7 +19,7 @@ $env:SK_WINRE_NOLOCAL = $null; Remove-Item Env:\SK_WINRE_NOLOCAL -ErrorAction Si
 $srcWinre = "$env:WINDIR\System32\Recovery\Winre.wim"
 $reOff = $false
 if (-not (Test-Path $srcWinre)) { Run 'reagentc.exe' @('/disable') | Out-Null; $reOff = $true }
-if (Test-Path $srcWinre) { Copy-Item $srcWinre "$w11\winre.wim" -Force; (Get-Item "$w11\winre.wim").Attributes = 'Normal' }
+if (Test-Path $srcWinre) { Copy-Item $srcWinre "$w11\winre.wim" -Force; (Get-Item -Force "$w11\winre.wim").Attributes = 'Normal' }
 if ($reOff) { Run 'reagentc.exe' @('/enable') | Out-Null }
 $haveSrc = Test-Path "$w11\winre.wim"
 Result 'sec11: runner has a Windows Recovery image to use as test source' $haveSrc ""
@@ -68,12 +68,13 @@ try {
     Result 'sec11 D: says in-Windows restore keeps working' ($r.out -match 'inside Windows keeps working|from inside Windows keeps working') ''
     Result 'sec11 D: Windows Recovery state left as it was' (($before -replace '\s','') -eq ($after -replace '\s','')) ''
 
+    $ranEG = $false
     # ---- E. fix restore-image (real Win7 x64 / Win10 32-bit PCs failed with exit 3): the recovery image already holds
     #         System32\winpeshl.ini (and an old SnapKit file) owned by TrustedInstaller, Administrators read-only,
     #         attributes read-only + hidden + system -> setup must replace them and build the image
     $okE = $false
     if ($haveSrc) {
-        Copy-Item "$w11\winre.wim" "$w11\winre-ti.wim" -Force; (Get-Item "$w11\winre-ti.wim").Attributes = 'Normal'
+        Copy-Item "$w11\winre.wim" "$w11\winre-ti.wim" -Force; (Get-Item -Force "$w11\winre-ti.wim").Attributes = 'Normal'
         $m = "$w11\timnt"; New-Item -ItemType Directory -Force $m | Out-Null
         $mr = Run 'dism.exe' @('/Mount-Wim', "/WimFile:$w11\winre-ti.wim", '/Index:1', "/MountDir:$m") $null 900
         if ($mr.code -eq 0) {
@@ -117,7 +118,7 @@ try {
     # ---- F. every failing step says which file and why (a folder in the way of winpeshl.ini), mount thrown away
     $okF = $false
     if ($haveSrc) {
-        Copy-Item "$w11\winre.wim" "$w11\winre-bad.wim" -Force; (Get-Item "$w11\winre-bad.wim").Attributes = 'Normal'
+        Copy-Item "$w11\winre.wim" "$w11\winre-bad.wim" -Force; (Get-Item -Force "$w11\winre-bad.wim").Attributes = 'Normal'
         $m = "$w11\fmnt"; New-Item -ItemType Directory -Force $m | Out-Null
         if ((Run 'dism.exe' @('/Mount-Wim', "/WimFile:$w11\winre-bad.wim", '/Index:1', "/MountDir:$m") $null 900).code -eq 0) {
             $ini = "$m\Windows\System32\winpeshl.ini"
@@ -156,7 +157,7 @@ public static class SkIsoWriter {
             $sdi = @("$env:WINDIR\Boot\DVD\PCAT\boot.sdi", "$env:WINDIR\Boot\DVD\EFI\boot.sdi") | Where-Object { Test-Path $_ } | Select-Object -First 1
             if ($sdi) { Copy-Item $sdi "$src\boot\boot.sdi" -Force }
             $fsi = New-Object -ComObject IMAPI2FS.MsftFileSystemImage
-            $fsi.FileSystemsToCreate = 4; $fsi.UDFRevision = 0x102; $fsi.FreeMediaBlocks = 0; $fsi.VolumeName = 'SKTESTWIN'
+            $fsi.ChooseImageDefaultsForMediaType(13); $fsi.FileSystemsToCreate = 4; $fsi.UDFRevision = 0x102; $fsi.VolumeName = 'SKTESTWIN'
             $fsi.Root.AddTree($src, $false)
             [SkIsoWriter]::Save($fsi.CreateResultImage().ImageStream, $iso)
             $okG = (Test-Path $iso) -and (Get-Item $iso).Length -gt 1MB
@@ -171,7 +172,10 @@ public static class SkIsoWriter {
             Result 'restore-image G: ISO read by SnapKit itself (no Mount-DiskImage, like Windows 7) -> image built' ($r.code -eq 0 -and (Test-Path "$imgG\boot.wim") -and $r.out -match 'out of the disc image' -and $r.out -match 'disc image you chose') "exit=$($r.code)"
         } finally { Remove-Item Env:\SK_ISO_NOMOUNT -ErrorAction SilentlyContinue }
     }
+    $ranEG = $true
 } finally {
     Remove-Item Env:\SK_WINRE_NOLOCAL -ErrorAction SilentlyContinue
 }
+# a script error inside the try block above jumps to finally and would skip checks without a FAIL: count it
+Result 'restore-image E-G: every part of the test ran to the end' $ranEG ''
 Remove-Item $w11 -Recurse -Force -ErrorAction SilentlyContinue
