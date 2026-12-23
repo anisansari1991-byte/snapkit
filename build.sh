@@ -108,8 +108,9 @@ x86_64-w64-mingw32-g++ $CXXFLAGS tools/sklicense/sklicense.cpp src/sk_crypto.cpp
 OUTABS=$(cd "$OUT" && pwd -P)
 sed "s#\"\.\./out/#\"$OUTABS/#g" src/setup.rc > src/setup_build.rc
 (cd src && i686-w64-mingw32-windres setup_build.rc -O coff -o ../setup_res.o); rm -f src/setup_build.rc
-# sec fix 2: setup checks every unpacked file (SHA-256 from sk_crypto) and the owner of boot.wim next to it (netapi32)
-i686-w64-mingw32-g++ $CXXFLAGS src/setup.cpp src/sk_crypto.cpp setup_res.o -o "$OUT/SnapKitSetup.exe" -ladvapi32 -lbcrypt -lcrypt32 -lnetapi32 -lcomdlg32 -lgdi32 -lole32 -luuid -lshell32
+# sec fix 2: setup checks every unpacked file (SHA-256 from sk_crypto) and the owner of boot.wim next to it (netapi32);
+# fix restore-image 2: secur32 = signed-in accounts (LsaEnumerateLogonSessions) for the image owner check
+i686-w64-mingw32-g++ $CXXFLAGS src/setup.cpp src/sk_crypto.cpp setup_res.o -o "$OUT/SnapKitSetup.exe" -ladvapi32 -lbcrypt -lcrypt32 -lnetapi32 -lsecur32 -lcomdlg32 -lgdi32 -lole32 -luuid -lshell32
 rm -f setup_res.o
 # sec fix 4: a release exe must not carry a TEST key or the TEST marker; a test engine must carry the marker
 if [ "$KIND" = release ]; then

@@ -26,6 +26,7 @@
 #include <sddl.h>
 #include <lm.h>
 #include <aclapi.h>   // fix restore-image: take over files that already exist in the mounted image
+#include <ntsecapi.h> // fix restore-image 2: this PC's own account domain / joined domain / signed-in accounts (foreign owners)
 #include <cstdio>
 #include <cstdint>
 #include <string>
@@ -495,9 +496,71 @@ static bool adminishSid(PSID s) {
     static const BYTE nt[6] = {0, 0, 0, 0, 0, 5};
     return memcmp(a->Value, nt, 6) == 0 && *GetSidSubAuthorityCount(s) >= 1 && *GetSidSubAuthority(s, 0) == 80;   // NT SERVICE\* (TrustedInstaller)
 }
-static size_t closeItem(const wstring& p) {
-    HANDLE h = CreateFileW(p.c_str(), READ_CONTROL | WRITE_DAC, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+// ---- fix restore-image 2 (real PC, Windows 10 32-bit, TEST build 80a1bd3: exit 3 "items in the image belong to a normal
+// account"): Microsoft's own Winre.wim / boot.wim carry files whose owner is an account of Microsoft's image-build domain
+// (seen: Users\Default\NTUSER.DAT{...}.TMContainer*.regtrans-ms and Windows\System32\config\SAM/SYSTEM/SOFTWARE/...
+// {...}.TMContainer*.regtrans-ms, owner S-1-5-21-397955417-626881126-188441444-4882392). DISM keeps that owner when it
+// mounts the image. Nobody on this PC can hold that account (it is not this PC's, not its domain's, nobody is signed in
+// with it), so it cannot be "someone else writing into the image". Right after the mount - in the same step that closes the
+// image to normal accounts - such items (and items without an owner) are given to Administrators. Every other owner is
+// left as it is, so the final check stays strict: a file of a local account, of this PC's domain, of any account
+// signed in now, or of any account this PC can name, still throws the image away.
+struct ForeignCheck {
+    std::vector<std::vector<BYTE>> domains;   // this PC's own account domain + the domain it is joined to
+    std::vector<std::vector<BYTE>> signedIn;  // every account with a logon session on this PC right now
+    std::map<wstring, bool> cache;
+    size_t given = 0;
+    ForeignCheck() {
+        LSA_OBJECT_ATTRIBUTES oa{}; LSA_HANDLE ph = nullptr;
+        if (LsaOpenPolicy(nullptr, &oa, POLICY_VIEW_LOCAL_INFORMATION, &ph) == 0) {
+            POLICY_ACCOUNT_DOMAIN_INFO* ad = nullptr;
+            if (LsaQueryInformationPolicy(ph, PolicyAccountDomainInformation, (PVOID*)&ad) == 0 && ad) { keep(domains, ad->DomainSid); LsaFreeMemory(ad); }
+            POLICY_PRIMARY_DOMAIN_INFO* pd = nullptr;
+            if (LsaQueryInformationPolicy(ph, PolicyPrimaryDomainInformation, (PVOID*)&pd) == 0 && pd) { keep(domains, pd->Sid); LsaFreeMemory(pd); }
+            LsaClose(ph);
+        }
+        ULONG n = 0; PLUID ls = nullptr;
+        if (LsaEnumerateLogonSessions(&n, &ls) == 0 && ls) {
+            for (ULONG i = 0; i < n; ++i) { PSECURITY_LOGON_SESSION_DATA d = nullptr; if (LsaGetLogonSessionData(&ls[i], &d) == 0 && d) { keep(signedIn, d->Sid); LsaFreeReturnBuffer(d); } }
+            LsaFreeReturnBuffer(ls);
+        }
+    }
+    static void keep(std::vector<std::vector<BYTE>>& v, PSID s) { if (s && IsValidSid(s)) v.emplace_back((BYTE*)s, (BYTE*)s + GetLengthSid(s)); }
+    // true only for S-1-5-21-a-b-c-rid accounts that cannot be a person or program on this PC
+    bool foreign(PSID o) {
+        if (!o || !IsValidSid(o)) return false;
+        PSID_IDENTIFIER_AUTHORITY a = GetSidIdentifierAuthority(o);
+        static const BYTE nt[6] = {0, 0, 0, 0, 0, 5};
+        if (memcmp(a->Value, nt, 6) != 0 || *GetSidSubAuthorityCount(o) != 5 || *GetSidSubAuthority(o, 0) != 21) return false;   // only domain-style accounts (Azure AD S-1-12-1-... etc. stay strict)
+        LPWSTR ss = nullptr; if (!ConvertSidToStringSidW(o, &ss)) return false;
+        wstring k = ss; LocalFree(ss);
+        auto it = cache.find(k); if (it != cache.end()) return it->second;
+        bool f = true;
+        for (auto& d : domains) {   // same domain part (first 4 sub-authorities) as this PC / its domain
+            PSID ds = (PSID)d.data();
+            if (*GetSidSubAuthorityCount(ds) == 4) { bool same = true; for (int i = 0; i < 4; ++i) if (*GetSidSubAuthority(ds, i) != *GetSidSubAuthority(o, i)) same = false; if (same) f = false; }
+        }
+        for (auto& s : signedIn) if (EqualSid((PSID)s.data(), o)) f = false;
+        if (f) { wchar_t n[256], dm[256]; DWORD nn = 256, dn = 256; SID_NAME_USE u; if (LookupAccountSidW(nullptr, o, n, &nn, dm, &dn, &u)) f = false; }   // this PC can name it: treat as real
+        return cache[k] = f;
+    }
+};
+static bool giveToAdmins(HANDLE h) {
+    BYTE b[SECURITY_MAX_SID_SIZE]; DWORD n = sizeof(b);
+    if (!CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, b, &n)) return false;
+    SECURITY_DESCRIPTOR sd; InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
+    return SetSecurityDescriptorOwner(&sd, (PSID)b, FALSE) && SetKernelObjectSecurity(h, OWNER_SECURITY_INFORMATION, &sd);
+}
+static size_t closeItem(const wstring& p, ForeignCheck& fc) {
+    HANDLE h = CreateFileW(p.c_str(), READ_CONTROL | WRITE_DAC | WRITE_OWNER, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) h = CreateFileW(p.c_str(), READ_CONTROL | WRITE_DAC, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (h == INVALID_HANDLE_VALUE) return 0;
+    {   // fix restore-image 2: owner of Microsoft's build domain (or no owner at all) -> Administrators
+        std::vector<BYTE> os(256); DWORD on = 0;
+        bool og = GetKernelObjectSecurity(h, OWNER_SECURITY_INFORMATION, os.data(), (DWORD)os.size(), &on) != 0;
+        if (!og && GetLastError() == ERROR_INSUFFICIENT_BUFFER && on) { os.assign(on, 0); og = GetKernelObjectSecurity(h, OWNER_SECURITY_INFORMATION, os.data(), (DWORD)os.size(), &on) != 0; }
+        if (og) { PSID o = sdOwner(os); if ((!o || fc.foreign(o)) && giveToAdmins(h)) ++fc.given; }
+    }
     std::vector<BYTE> sd(1024); DWORD need = 0; size_t changed = 0;
     bool got = GetKernelObjectSecurity(h, DACL_SECURITY_INFORMATION, sd.data(), (DWORD)sd.size(), &need) != 0;
     if (!got && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need) { sd.assign(need, 0); got = GetKernelObjectSecurity(h, DACL_SECURITY_INFORMATION, sd.data(), (DWORD)sd.size(), &need) != 0; }
@@ -526,16 +589,16 @@ static size_t closeItem(const wstring& p) {
     CloseHandle(h);
     return changed ? 1 : 0;
 }
-static void closeImage(const wstring& dir, int depth, size_t& closed, size_t& items) {
+static void closeImage(const wstring& dir, int depth, size_t& closed, size_t& items, ForeignCheck& fc) {
     if (depth > 80) return;
-    if (depth == 0) closed += closeItem(dir);
+    if (depth == 0) closed += closeItem(dir, fc);
     WIN32_FIND_DATAW fd; HANDLE f = FindFirstFileW((dir + L"\\*").c_str(), &fd);
     if (f == INVALID_HANDLE_VALUE) return;
     do {
         if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
         wstring c = dir + L"\\" + fd.cFileName; ++items;
-        closed += closeItem(c);   // a folder is closed before anything inside it is looked at
-        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) closeImage(c, depth + 1, closed, items);
+        closed += closeItem(c, fc);   // a folder is closed before anything inside it is looked at
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) closeImage(c, depth + 1, closed, items, fc);
     } while (FindNextFileW(f, &fd));
     FindClose(f);
 }
@@ -565,10 +628,25 @@ static void scanImage(const wstring& dir, int depth, std::map<wstring, bool>& ca
             CloseHandle(h);
             if (got) { PSID o = sdOwner(sd); ok = imageOwnerOk(o, cache); if (!ok) who = sidName(o); }
         }
-        if (!ok) bad.push_back(c + L"  (" + who + L")");
+        if (!ok) bad.push_back((c.compare(0, 4, L"\\\\?\\") == 0 ? c.substr(4) : c) + L"  (" + who + L")");
         else if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) scanImage(c, depth + 1, cache, bad, items);
     } while (FindNextFileW(f, &fd) && bad.size() < 20);
     FindClose(f);
+}
+// fix restore-image 2: walk the image with the \\?\ form (WinSxS names inside C:\Windows\Temp\SnapKitSetup-<32>\mount pass
+// 260 characters; the plain form made those items unreadable = "owner unreadable" in the check)
+static wstring longPath(const wstring& p) { return p.compare(0, 4, L"\\\\?\\") == 0 || p.size() < 3 || p[1] != L':' ? p : L"\\\\?\\" + p; }
+static void sayEnAr(const wchar_t* en, const wchar_t* ar);
+static void closeMountedImage(const wstring& mnt) {
+    size_t closed = 0, items = 0; ForeignCheck fc;
+    backupPriv(true); closeImage(longPath(mnt), 0, closed, items, fc); backupPriv(false);
+    wprintf(L"  Restore image closed to normal accounts (%zu of %zu items had write rights for them).\n", closed, items);
+    if (fc.given) {
+        wchar_t en[400], ar[400];
+        swprintf(en, 400, L"  %zu items of the image belonged to an account from outside this PC (Microsoft's image-build account) - now owned by Administrators.", fc.given);
+        swprintf(ar, 400, L"  %zu عنصرًا في الصورة كانت مملوكة لحساب من خارج هذا الجهاز (حساب بناء الصور لدى مايكروسوفت) - أصبحت الآن مملوكة للمسؤولين.", fc.given);
+        sayEnAr(en, ar);
+    }
 }
 // test hooks (only CI sets them): wait until this file exists, so a test can act inside the mounted image.
 // SK_SETUP_TEST_HOLD = right after the mount (before the image is closed), SK_SETUP_TEST_HOLD2 = after every check,
@@ -1148,11 +1226,7 @@ static bool buildFromWinRE(const wstring& work, const wstring& exeName, wstring&
         if (mrc != 0) { dismUnmount(dism, mnt, false); g_mounted.clear(); RemoveDirectoryW(mnt.c_str()); imageFailed(L"DISM could not mount the recovery image (code " + std::to_wstring(mrc) + L"; details in C:\\Windows\\Logs\\DISM\\dism.log)"); return false; }
     }
     testHold(L"SK_SETUP_TEST_HOLD");
-    {   // sec fix 2: close the image to normal accounts before anything of ours goes into it
-        size_t closed = 0, items = 0;
-        backupPriv(true); closeImage(mnt, 0, closed, items); backupPriv(false);
-        wprintf(L"  Restore image closed to normal accounts (%zu of %zu items had write rights for them).\n", closed, items);
-    }
+    closeMountedImage(mnt);   // sec fix 2 + fix restore-image 2: close the image to normal accounts before anything of ours goes into it
     // fix restore-image: the restore system must be the same kind (32 / 64-bit) as this Windows - a 64-bit ISO on 32-bit
     // Windows (or the other way round) would not start, or SnapKit could not run in it
     int bits = imageBits(mnt);
@@ -1168,7 +1242,7 @@ static bool buildFromWinRE(const wstring& work, const wstring& exeName, wstring&
     if (good) { good = fillImage(mnt, x64, img, g_imgMarker); if (!good) reason = L"a SnapKit file could not be put into the image (the line starting with ! above says which and why)"; }   // sec fix 9: the same filling as the /update refresh
     if (good) {   // sec fix 2: nothing in the image may belong to a normal account
         std::map<wstring, bool> cache; std::vector<wstring> bad; size_t items = 0;
-        backupPriv(true); scanImage(mnt, 0, cache, bad, items); backupPriv(false);
+        backupPriv(true); scanImage(longPath(mnt), 0, cache, bad, items); backupPriv(false);
         if (!bad.empty()) {
             wprintf(L"  ! The restore image contains items that do not belong to Windows or an administrator - someone else\n"
                     L"    wrote into it while it was being built. The image is thrown away:\n");
@@ -1358,17 +1432,14 @@ static ImgResult refreshImage(const wstring& dir) {
         run(dism + L" /Unmount-Wim /MountDir:\"" + mnt + L"\" /Discard", nullptr, false); g_mounted.clear(); RemoveDirectoryW(mnt.c_str());
         g_imgWhy = L"the restore system could not be opened (DISM mount)"; return IMG_FAILED;
     }
-    {   size_t closed = 0, items = 0;
-        backupPriv(true); closeImage(mnt, 0, closed, items); backupPriv(false);
-        wprintf(L"  Restore image closed to normal accounts (%zu of %zu items had write rights for them).\n", closed, items);
-    }
+    closeMountedImage(mnt);
     int bits = imageBits(mnt); bool x64 = bits == 64 || (bits < 0 && g_os64);
     if (bits > 0 && (bits == 64) != g_os64) wprintf(L"  note: the restore system is %d-bit, Windows is %ls-bit - the %d-bit SnapKit goes into it.\n", bits, g_os64 ? L"64" : L"32", bits);
     std::vector<Payload> img; std::string mk;
     bool good = fillImage(mnt, x64, img, mk);
     if (good) {
         std::map<wstring, bool> cache; std::vector<wstring> bad; size_t items = 0;
-        backupPriv(true); scanImage(mnt, 0, cache, bad, items); backupPriv(false);
+        backupPriv(true); scanImage(longPath(mnt), 0, cache, bad, items); backupPriv(false);
         if (!bad.empty()) { wprintf(L"  ! The restore image contains items that do not belong to Windows or an administrator:\n"); for (auto& b : bad) wprintf(L"      %ls\n", b.c_str()); good = false; }
         else wprintf(L"  Restore image checked: %zu items, all owned by Windows or an administrator.\n", items);
     }

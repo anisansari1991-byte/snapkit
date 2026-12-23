@@ -163,6 +163,41 @@ function WaitWork($before, $bg, $hold) {
     return $w
 }
 
+# fix restore-image 2: give an item of the mounted image to any owner (SeRestore, like DISM does for Microsoft's own files)
+if (-not ('SkOwn' -as [type])) { Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+public static class SkOwn {
+  [DllImport("advapi32.dll", SetLastError=true)] static extern bool OpenProcessToken(IntPtr h, uint acc, out IntPtr t);
+  [DllImport("advapi32.dll", SetLastError=true, CharSet=CharSet.Unicode)] static extern bool LookupPrivilegeValue(string s, string n, out long luid);
+  [StructLayout(LayoutKind.Sequential, Pack=4)] struct TP { public uint Count; public long Luid; public uint Attr; }
+  [DllImport("advapi32.dll", SetLastError=true)] static extern bool AdjustTokenPrivileges(IntPtr t, bool dis, ref TP n, uint len, IntPtr p, IntPtr r);
+  [DllImport("advapi32.dll", SetLastError=true, CharSet=CharSet.Unicode)] static extern bool ConvertStringSidToSid(string s, out IntPtr sid);
+  [DllImport("advapi32.dll", CharSet=CharSet.Unicode)] static extern uint SetNamedSecurityInfo(string name, int type, uint si, IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl);
+  [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+  [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr p);
+  public static uint SetOwner(string path, string sid) {
+    IntPtr t; if (OpenProcessToken(GetCurrentProcess(), 0x28, out t)) {
+      foreach (var n in new[] { "SeRestorePrivilege", "SeTakeOwnershipPrivilege" }) { TP tp = new TP(); tp.Count = 1; LookupPrivilegeValue(null, n, out tp.Luid); tp.Attr = 2; AdjustTokenPrivileges(t, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero); }
+    }
+    IntPtr s; if (!ConvertStringSidToSid(sid, out s)) return 0xFFFFFFFF;
+    uint r = SetNamedSecurityInfo(path, 1, 1, s, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+    LocalFree(s); return r;
+  }
+}
+'@ }
+# the owner seen on a real Windows 10 32-bit Winre.wim (Microsoft's image-build domain; not an account of any customer PC)
+$msSid = 'S-1-5-21-397955417-626881126-188441444-4882392'
+$uSid = (New-Object Security.Principal.NTAccount("$env:COMPUTERNAME\$u")).Translate([Security.Principal.SecurityIdentifier]).Value
+function OwnerOf($p) { try { $i = if ([IO.Directory]::Exists($p)) { [IO.DirectoryInfo]::new($p) } else { [IO.FileInfo]::new($p) }; [IO.FileSystemAclExtensions]::GetAccessControl($i).GetOwner([Security.Principal.SecurityIdentifier]).Value } catch { "?" } }
+function PlantOwned($p, $sid, [switch]$dir) {
+    $lp = if ($p.Length -ge 240) { "\\?\$p" } else { $p }
+    if ($dir) { [IO.Directory]::CreateDirectory($lp) | Out-Null } else { [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($lp)) | Out-Null; [IO.File]::WriteAllText($lp, 'planted by the sec2 test') }
+    $rc = [SkOwn]::SetOwner($lp, $sid); $o = OwnerOf $lp
+    Log "  planted $(if ($dir) {'folder'} else {'file'}) ($($p.Length) chars) owner $o (rc $rc): $p"
+    return ($rc -eq 0 -and $o -eq $sid)
+}
+$regtx = 'SKTEST{fc547011-b89c-11e8-aa7e-248a07e5b1c0}.TMContainer00000000000000000001.regtrans-ms'
+
 # ---- A. the standard user prepares everything an attacker would
 $sq0 = 'C:\SnapKitSetup.tmp'; $sq1 = "${G}:\SnapKitSetup.tmp"; $fake = "$ud\fakeinst"
 foreach ($d in $sq0, $sq1) { if (Test-Path $d) { cmd.exe /c "rmdir /s /q `"$d`"" | Out-Null } }
@@ -189,14 +224,16 @@ if ($w) {
     $ji = RunAsStd2 'imgplant' "$w"
     if ($ji) { $plantedImg = @('img_temp','img_system32','img_programdata','img_users_public' | Where-Object { $ji.$_ -eq 'ALLOWED' }).Count -gt 0 }
     Log "  standard user could write into the mounted image (Windows lets everyone pass through folders): $plantedImg"
+    # fix restore-image 2: before the image is closed, one item owned by Microsoft's build account (as in a real Winre.wim)
+    # and one owned by the local standard user (as if that user wrote it): only the second may stop the build
+    $pB1 = PlantOwned "$w\mount\Windows\System32\config\$regtx" $msSid
+    $pB2 = PlantOwned "$w\mount\Windows\Temp\sk-planted-user.txt" $uSid
+    Result 'sec2 (fix restore-image 2): test set-up - an item owned by Microsoft''s build account and one owned by the local standard user put into the mounted image' ($pB1 -and $pB2) "ms=$pB1 user=$pB2"
 }
 Set-Content "$ud\hold-A.txt" 'go'
 $rA = WaitSetup $bg 1200
-if ($plantedImg) {
-    Result 'sec2: file planted in the mounted restore image by the standard user is detected, image thrown away' ($rA.code -eq 3 -and $rA.out -match 'image is thrown away' -and $rA.out -match [regex]::Escape($u) -and -not (Test-Path "$img\boot.wim")) ("exit=$($rA.code) {0:N0}s" -f ((Get-Date)-$t0).TotalSeconds)
-} else {
-    Result 'sec2: /buildimage ok, every item of the image checked (the standard user could not write into it)' ($rA.code -eq 0 -and $rA.out -match 'all owned by Windows or an administrator' -and (Test-Path "$img\boot.wim")) ("exit=$($rA.code)")
-}
+Result 'sec2: file in the mounted restore image owned by the local standard user is detected, image thrown away' ($rA.code -eq 3 -and $rA.out -match 'image is thrown away' -and $rA.out -match 'sk-planted-user\.txt' -and $rA.out -match [regex]::Escape($u) -and -not (Test-Path "$img\boot.wim")) ("exit=$($rA.code) planted-by-user=$plantedImg {0:N0}s" -f ((Get-Date)-$t0).TotalSeconds)
+Result 'sec2 (fix restore-image 2): the item owned by Microsoft''s build account is NOT listed as foreign (given to Administrators right after the mount)' ($rA.out -match 'account from outside this PC' -and $rA.out -notmatch 'SKTEST\{' -and $rA.out -notmatch [regex]::Escape($msSid)) ([regex]::Match($rA.out, '\d+ items of the image belonged[^\n]*').Value)
 Result 'sec2: /buildimage work folder deleted afterwards, image unmounted' ($w -and -not (Test-Path $w) -and -not ((Run 'dism.exe' @('/Get-MountedWimInfo')).out -match [regex]::Escape("$w"))) "$w"
 
 # ---- C. full silent install from the user-writable folder, with every plant in place
@@ -218,6 +255,17 @@ if ($w2) {
         Result 'sec2: standard user cannot rename or replace the work folder' ((Denied2 $jp.work_rename) -and (Test-Path $w2))
         Log "  info: standard user can list C:\Windows\Temp: $($jp.wintemp_list); dism.log shows the folder name: $($jp.dismlog_has_name)"
     } else { Result 'sec2: standard user probe ran' $false }
+    # fix restore-image 2: what a genuine Microsoft WinRE / boot.wim carries (Win7 .. Win11): transaction logs of the
+    # registry hives (regtrans-ms / blf) and a profile folder owned by Microsoft's build account, plus a path longer than
+    # 260 characters - the build must go through and leave them to Administrators
+    $deep = "$w2\mount\Users\Default\SKTEST-long\" + ((1..5 | ForEach-Object { 'sktest-long-folder-name-' + ('x' * 40) }) -join '\')
+    $pC = @(
+        (PlantOwned "$w2\mount\Windows\System32\config\$regtx" $msSid),
+        (PlantOwned "$w2\mount\Windows\System32\config\SKTEST{fc547011-b89c-11e8-aa7e-248a07e5b1c0}.TM.blf" $msSid),
+        (PlantOwned "$w2\mount\Users\Default\SKTEST-msbuild" $msSid -dir),
+        (PlantOwned "$w2\mount\Users\Default\SKTEST-msbuild\NTUSER.DAT{fc547030-b89c-11e8-aa7e-248a07e5b1c0}.TMContainer00000000000000000002.regtrans-ms" $msSid),
+        (PlantOwned "$deep\sktest-long.txt" $msSid))
+    Result 'sec2 (fix restore-image 2): test set-up - 5 items owned by Microsoft''s build account (one with a path over 260 characters) put into the mounted image' (@($pC | Where-Object { $_ }).Count -eq 5) ("$($pC -join ',') longest=$("$deep\sktest-long.txt".Length)")
 } else { Result 'sec2: install made a new work folder' $false }
 Set-Content "$ud\hold-B.txt" 'go'
 # after the image was closed and checked, just before it is saved: the standard user can no longer add anything to it
@@ -230,6 +278,8 @@ Set-Content "$ud\hold-C.txt" 'go'
 $r = WaitSetup $bg 1800
 Result 'sec2: SnapKitSetup end-to-end still succeeds (silent, from a user-writable folder)' ($r.code -eq 0) ("exit=$($r.code) {0:N0}s" -f ((Get-Date)-$t0).TotalSeconds)
 Result 'sec2: every unpacked file checked against the copy inside the setup (SHA-256)' ($r.out -match '10 files unpacked and checked' -and $r.out -match 'SnapKit files in the restore image checked')
+$gv = [regex]::Match($r.out, '(\d+) items of the image belonged to an account from outside this PC')
+Result 'sec2 (fix restore-image 2): the items of Microsoft''s build account were given to Administrators (EN + AR line), the build went on' ($r.code -eq 0 -and $gv.Success -and [int]$gv.Groups[1].Value -ge 5 -and $r.out -match 'حساب من خارج هذا الجهاز') $gv.Value
 Result 'sec2: restore image closed to normal accounts, then every item checked for its owner' ($r.out -match 'Restore image closed to normal accounts \(\d+ of \d+' -and $r.out -match 'all owned by Windows or an administrator') ([regex]::Match($r.out, 'closed to normal accounts \([^)]*\)').Value)
 Result 'sec2: boot.wim / boot.sdi planted next to the setup by the standard user NOT used' ($r.out -match 'NOT used' -and $r.out -match [regex]::Escape($u) -and $r.out -match 'Building the SnapKit Restore system')
 $marks = @(Get-ChildItem $ud -Filter 'marker-*.txt' -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
@@ -256,6 +306,8 @@ if ($vol) {
         Run 'dism.exe' @('/Mount-Wim',"/WimFile:$vdir\sec2.wim",'/Index:1',"/MountDir:$vdir\sec2mnt",'/ReadOnly') | Out-Null
         $hi = (Get-FileHash "$vdir\sec2mnt\Windows\System32\snapkit.exe" -ErrorAction SilentlyContinue).Hash
         $pl = @(Get-ChildItem "$vdir\sec2mnt\Windows\Temp", "$vdir\sec2mnt\Windows\System32" -Filter 'sk-planted*' -Force -ErrorAction SilentlyContinue).Count
+        $oc = OwnerOf "$vdir\sec2mnt\Windows\System32\config\$regtx"; $od = OwnerOf "$vdir\sec2mnt\Users\Default\SKTEST-msbuild"
+        Result 'sec2 (fix restore-image 2): inside the saved image those items now belong to Administrators' ($oc -eq 'S-1-5-32-544' -and $od -eq 'S-1-5-32-544') "regtrans=$oc folder=$od"
         Result 'sec2: engine inside the restore image = the built engine, nothing planted in the image' ($hi -eq $h2 -and $pl -eq 0) "planted=$pl"
         Run 'dism.exe' @('/Unmount-Wim',"/MountDir:$vdir\sec2mnt",'/Discard') | Out-Null
         Remove-Item "$vdir\sec2.wim" -Force -ErrorAction SilentlyContinue
