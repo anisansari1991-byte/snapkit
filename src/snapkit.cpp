@@ -12518,7 +12518,7 @@ static int cmdLicense(const std::vector<std::wstring>& a) {
     case LS_ENDED: pr(L"Status: TRIAL ENDED - activate to restore or take snapshots (your snapshots are kept).\n"); break;
     case LS_CLOCK: pr(L"Status: STOPPED - the PC clock was set back. Correct the date and time.\n"); break;
     case LS_PCCHANGED: pr(L"Status: NOT ACTIVATED for this PC (motherboard changed) - activate a key made for this PC.\n"); break;
-    case LS_CHANGED: pr(L"Status: STOPPED - this SnapKit program file is not the original file from setup (its content was changed or damaged); reinstall SnapKit.\n"); break;
+    case LS_CHANGED: pr(L"Status: STOPPED - this SnapKit program file is not the original file from setup (its content was changed or damaged); reinstall SnapKit or run SnapKitSetup.exe /update.\n"); break;
     case LS_DUPLICATE: pr(L"Status: STOPPED - this key (serial %u) is activated on another PC; this PC needs its own key (snapshots are kept).\n", s.ki.key.serial); break;
     case LS_BLOCKED: pr(L"Status: STOPPED - this key (serial %u) is blocked by SnapKit (snapshots are kept).\n", s.ki.key.serial); break;
     }
@@ -13186,8 +13186,8 @@ static std::vector<std::wstring> pfNames(const skpf::Table& my) {
 }
 // is this content a good copy of <name> for THIS build? (engine: its own build stamp + the same file table; anything else:
 // its hash is in the file table)
-static bool pfGood(const std::wstring& name, const std::vector<uint8_t>& f, const skpf::Table& my, std::wstring& why) {
-    if (skpf::isEngineName(name)) {
+static bool pfGood(const std::wstring& name, const std::vector<uint8_t>& f, const skpf::Table& my, std::wstring& why, bool engine = false) {
+    if (engine || skpf::isEngineName(name)) {
         uint8_t mk[16], st[32], h[32]; pfSelfMark(mk);
         int r = skpf::stampCheck(f, mk, st, h);
         if (r == 2) { why = L"it is not a SnapKit engine (no build stamp)"; return false; }
@@ -13258,7 +13258,7 @@ static PfRow pfCheckOne(const std::wstring& dir, const std::wstring& name, const
     std::vector<uint8_t> f; DWORD err = 0; bool have = skpf::readFile(path, f, &err);
     if (!have && err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) { r.state = L"unreadable"; r.detail = L"could not be read now (" + licWinErr(err) + L") - not a change"; return r; }
     std::wstring why;
-    if (have && pfGood(name, f, my, why)) { r.state = L"ok"; return r; }
+    if (have && pfGood(name, f, my, why, self)) { r.state = L"ok"; return r; }
     if (!have) { if (!skpf::isEngineName(name) && name != L"SnapKit.exe") { r.state = L"absent"; return r; } r.state = L"missing"; r.detail = L"the file is missing"; }
     else { r.state = L"changed"; r.detail = why; r.oldSha = pfSha(f); }
     if (!repair) return r;
@@ -13269,7 +13269,7 @@ static PfRow pfCheckOne(const std::wstring& dir, const std::wstring& name, const
     if (s == 2) { r.state = L"sealedbad"; r.detail += L"; " + swhy + L" - refused"; return r; }
     HANDLE mx = pfMutex();
     std::vector<uint8_t> again; std::wstring w2;
-    if (skpf::readFile(path, again) && pfGood(name, again, my, w2)) { pfUnmutex(mx); r.state = L"ok"; r.detail = L"repaired by another SnapKit start a moment ago"; return r; }
+    if (skpf::readFile(path, again) && pfGood(name, again, my, w2, self)) { pfUnmutex(mx); r.state = L"ok"; r.detail = L"repaired by another SnapKit start a moment ago"; return r; }
     std::wstring rwhy; int rr = pfReplace(dir, name, clean, rwhy);
     pfUnmutex(mx);
     r.newSha = pfSha(clean);
@@ -13302,7 +13302,7 @@ static bool pfStartCheck(int argc, wchar_t** argv, int& rcOut) {
     PfRow r = pfCheckOne(dir, name, my, true, true);
     if (r.state != L"repaired") {
         if (r.state == L"nosealed" || r.state == L"sealedbad" || r.state == L"failed" || r.state == L"pending")
-            epr(L"SnapKit could not repair its program file %ls: %ls\n", me, r.detail.c_str());
+            epr(L"SnapKit could not repair its program file %ls: %ls. Run SnapKitSetup.exe /update (it puts back the original program files), then scan this PC for viruses.\n", me, r.detail.c_str());
         if (r.state == L"pending") epr(L"It is replaced at the next restart of the PC.\n");
         return false;
     }

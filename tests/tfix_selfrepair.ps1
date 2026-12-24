@@ -78,7 +78,7 @@ function SrOnStores([scriptblock]$what) {
     }
     return $res
 }
-function SrIcaclsOwn($f) { & icacls.exe $f /setowner '*S-1-5-32-544' /c /q | Out-Null; & icacls.exe $f /grant '*S-1-5-32-544:F' /c /q | Out-Null }
+function SrIcaclsOwn($f) { & takeown.exe /f $f /a | Out-Null; & icacls.exe $f /grant '*S-1-5-32-544:F' /c /q | Out-Null }   # like a virus running as administrator
 function SrFlip($f) { $b = [IO.File]::ReadAllBytes($f); $b[$b.Length - 9] = $b[$b.Length - 9] -bxor 0x5A; [IO.File]::WriteAllBytes($f, $b) }
 
 # ---- A. fresh install

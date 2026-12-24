@@ -173,7 +173,9 @@ inline const std::vector<uint8_t>* tableHash(const Table& t, const std::wstring&
     for (auto& e : t.e) if (_wcsicmp(e.first.c_str(), name.c_str()) == 0) return &e.second;
     return nullptr;
 }
-inline bool isEngineName(const std::wstring& n) { std::wstring l = lowerW(n); return l == L"snapkit32.exe" || l == L"snapkit64.exe" || l == L"snapkit.exe"; }
+// the two engines. NOT "snapkit.exe": Windows names ignore case, so that is also the window app SnapKit.exe (the engine is
+// called snapkit.exe only inside the restore system, where the caller knows it is checking itself)
+inline bool isEngineName(const std::wstring& n) { std::wstring l = lowerW(n); return l == L"snapkit32.exe" || l == L"snapkit64.exe"; }
 
 // ---- privileges + permissions
 inline bool privs(bool on) {
@@ -267,8 +269,18 @@ inline std::wstring programDataDir() { wchar_t b[MAX_PATH] = {0}; DWORD n = GetE
 // every place a sealed set can be: the root of each fixed volume (the hidden store partition has no letter - found by its
 // volume name), <volume>\ProgramData\SnapKit-Sealed (the Windows drive seen from the restore system) and %ProgramData%
 inline std::vector<std::wstring> sealedFolders(bool all = true) {
-    std::vector<std::wstring> v;
-    auto add = [&](const std::wstring& f) { for (auto& x : v) if (_wcsicmp(x.c_str(), f.c_str()) == 0) return; if (exists(f + L"\\manifest.txt") || (!all && exists(f))) v.push_back(f); };
+    std::vector<std::wstring> v; std::vector<std::pair<DWORD, uint64_t>> ids;
+    // the same folder can be reached two ways (C:\ProgramData\... and \\?\Volume{...}\ProgramData\...): one entry per real folder
+    auto add = [&](const std::wstring& f) {
+        for (auto& x : v) if (_wcsicmp(x.c_str(), f.c_str()) == 0) return;
+        if (!(exists(f + L"\\manifest.txt") || (!all && exists(f)))) return;
+        HANDLE h = CreateFileW(f.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            BY_HANDLE_FILE_INFORMATION fi{}; bool got = GetFileInformationByHandle(h, &fi) != 0; CloseHandle(h);
+            if (got) { std::pair<DWORD, uint64_t> id{fi.dwVolumeSerialNumber, ((uint64_t)fi.nFileIndexHigh << 32) | fi.nFileIndexLow}; for (auto& x : ids) if (x == id) return; ids.push_back(id); }
+        }
+        v.push_back(f);
+    };
     wchar_t name[MAX_PATH] = {0};
     HANDLE fv = FindFirstVolumeW(name, MAX_PATH);
     if (fv != INVALID_HANDLE_VALUE) {
