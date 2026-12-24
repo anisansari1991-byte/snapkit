@@ -11,6 +11,10 @@
 #  C. a really modified engine (64 + 32-bit) -> still refused (87) with the reason (path + SHA-256)
 #  D. reinstall over an OLDER build (a different, correctly stamped engine) that reuses the store: the new engine replaces
 #     it, starts twice + in parallel -> never "changed"; installed GUI selftest passes
+#  F. snapshots (full + incremental) never add a partition and never give the hidden store a drive letter; a letter left on
+#     the hidden store (setup stopped half way) is removed by the next snapshot
+#  G. a second SNAPSTORE partition left by an earlier install: listed as unused, snapshots still go to the store in use,
+#     'remove-unused' deletes only it and the data drive gets the space back; window answers via test hook
 #  E. PC clock 12 days behind (CMOS battery) from the start -> trial, not "changed" / "clock"; set back after SnapKit saw the
 #     right date -> "clock" with both dates (the real reason, never "program changed")
 Log "---- self-check fix: a genuine install / reinstall never reports 'program file changed' ----"
@@ -85,6 +89,23 @@ $x1 = Run $ipe @('license', 'status', '--tsv'); $x2 = Run $ipe32 @('license', 's
 foreach ($hh in $h1, $h2) { if ($hh -and -not $hh.IsInvalid) { $hh.Close() } }
 Result 'sc A4: while another program holds the engine files (delete access, like a scanner): still trial, not "changed"' ((ScState $x1.out) -eq 'trial' -and (ScState $x2.out) -eq 'trial' -and @($ph | Where-Object { $_ -ne 'trial' }).Count -eq 0 -and $x1.out -notmatch 'changed') "$(ScState $x1.out) $(ScState $x2.out) $($ph -join ',')"
 
+# ---- F. snapshots never create a partition / never show the store
+function ScDisk { (Get-Disk | Where-Object { $_.Location -eq "$vdir\sca.vhdx" } | Select-Object -First 1).Number }
+function ScParts { Update-HostStorageCache -ErrorAction SilentlyContinue; @(Get-Partition -DiskNumber (ScDisk) -ErrorAction SilentlyContinue | Sort-Object Offset) }
+function ScStoreLetters { @(Get-CimInstance Win32_Volume | Where-Object { $_.Label -eq 'SNAPSTORE' -and $_.DriveLetter }).Count }
+$env:SK_LIC_TEST_BYPASS = '1'
+$pc0 = (ScParts).Count; $lt0 = ScStoreLetters
+$f1 = Run $ipe @('create', "${G}:", '--store', 'auto', '--desc', 'sc full'); $f2 = Run $ipe32 @('create', "${G}:", '--store', 'auto', '--desc', 'sc incr')
+$fl = Run $ipe @('list', '--store', 'auto')
+Result 'sc F1: two snapshots (64 + 32-bit engine, the 2nd incremental): no new partition, the hidden store got no drive letter' ($f1.code -eq 0 -and $f2.code -eq 0 -and (ScParts).Count -eq $pc0 -and (ScStoreLetters) -eq 0 -and $lt0 -eq 0 -and $fl.out -match 'sc incr' -and $f2.out -match 'Incremental: only chunks changed') "parts $pc0 -> $((ScParts).Count), letters $lt0 -> $(ScStoreLetters)"
+$sv = (Get-CimInstance Win32_Volume | Where-Object { $_.Label -eq 'SNAPSTORE' } | Select-Object -First 1)
+$freeL = @([char[]]'KLMNOPQRUVWXYZ' | Where-Object { -not (Test-Path "$($_):\") })[0]
+if ($sv) { & mountvol.exe "${freeL}:" $sv.DeviceID | Out-Null }
+$lt1 = ScStoreLetters
+$f3 = Run $ipe @('create', "${G}:", '--store', 'auto', '--desc', 'sc letter')
+Result 'sc F2: a drive letter left on the hidden store (setup stopped half way) is removed by the next snapshot' ($lt1 -eq 1 -and $f3.code -eq 0 -and (ScStoreLetters) -eq 0 -and (ScParts).Count -eq $pc0) "letter before $lt1 after $(ScStoreLetters)"
+$env:SK_LIC_TEST_BYPASS = '0'
+
 # ---- B. a file that cannot be read at all: not tampering
 Copy-Item $ipe "$sc\held\h64.exe" -Force
 $fs = [IO.File]::Open("$sc\held\h64.exe", 'Open', 'Read', 'None')
@@ -123,13 +144,39 @@ $p = Start-Process "$ip\SnapKit.exe" -ArgumentList @('--selftest', "`"$glog`"") 
 $gt = Get-Content $glog -Raw -ErrorAction SilentlyContinue
 Result 'sc D3: installed window app (32-bit) selftest passes, toolbar labels fit (EN + AR)' ($p.ExitCode -eq 0 -and $gt -match '\b0 failure' -and $gt -match 'PASS  toolbar: every Arabic button label fits') "exit $($p.ExitCode)"
 
+# ---- G. a leftover SNAPSTORE partition from an earlier install
+$env:SK_LIC_TEST_BYPASS = '1'
+$dn = ScDisk
+Resize-Partition -DriveLetter $G -Size ((Get-Partition -DriveLetter $G).Size - 800MB) -ErrorAction SilentlyContinue
+$sizeG0 = (Get-Partition -DriveLetter $G).Size
+DiskPart @("select disk $dn", "create partition primary size=700", "format fs=ntfs label=SNAPSTORE quick", "set id=27 override noerr") | Out-Null
+Start-Sleep 2
+$pcG = (ScParts).Count
+foreach ($v in @(Get-CimInstance Win32_Volume | Where-Object { $_.Label -eq 'SNAPSTORE' -and $_.DriveLetter })) { & mountvol.exe $v.DriveLetter /D | Out-Null }
+$ls = Run $ipe @('store-part', 'list', '--tsv')
+$rowsG = @($ls.out -split "`n" | Where-Object { $_ -match "^store`t" })
+Log "  store-part list: $($rowsG -join ' | ')"
+$inuse = @($rowsG | Where-Object { $_ -match "`tinuse\s*$" }).Count; $unused = @($rowsG | Where-Object { $_ -match "`tunused\s*$" }).Count
+Result 'sc G1: two SnapKit partitions -> one "inuse" (the boot entry / snapshots), the leftover "unused"' ($rowsG.Count -eq 2 -and $inuse -eq 1 -and $unused -eq 1) "rows=$($rowsG.Count) inuse=$inuse unused=$unused"
+$g2 = Run $ipe @('create', "${G}:", '--store', 'auto', '--desc', 'sc two stores')
+$ls2 = Run $ipe @('store-part', 'list', '--tsv'); $ll2 = Run $ipe @('store-part', 'list')
+Result 'sc G2: a snapshot with two SnapKit partitions goes to the one in use (the leftover stays empty), EN + AR list text' ($g2.code -eq 0 -and $ls2.out -match "`tunused" -and $ll2.out -match 'NOT USED' -and $ll2.out -match 'غير مستخدم' -and $ll2.out -match 'IN USE') ''
+$env:SK_TEST_UNUSED_ASK = 'no'; $q1 = Run $ipe @('store-part', 'ask-unused'); $env:SK_TEST_UNUSED_ASK = 'yes'; $q2 = Run $ipe @('store-part', 'ask-unused'); Remove-Item Env:SK_TEST_UNUSED_ASK
+Result 'sc G3: question EN + AR "Remove the unused SnapKit partition and give the space back to C:" - no -> 0 (keep), yes -> 10' ($q1.code -eq 0 -and $q2.code -eq 10 -and $q2.out -match 'Remove the unused SnapKit partition and give the space back to C:' -and $q2.out -match 'هل تريد حذف قسم SnapKit غير المستخدم') "$($q1.code) $($q2.code)"
+$rm = Run $ipe @('store-part', 'remove-unused', '--yes') $null 900
+$ls3 = Run $ipe @('store-part', 'list', '--tsv'); $l3 = Run $ipe @('list', '--store', 'auto')
+Result 'sc G4: remove-unused deletes ONLY the leftover: one SnapKit partition left (in use, snapshots kept), data drive got the space back' ($rm.code -eq 0 -and (ScParts).Count -eq $pcG - 1 -and @($ls3.out -split "`n" | Where-Object { $_ -match "^store`t" }).Count -eq 1 -and $ls3.out -match "`tinuse" -and $l3.out -match 'sc two stores' -and (Get-Partition -DriveLetter $G).Size -gt $sizeG0 + 500MB) "parts $pcG -> $((ScParts).Count) G $sizeG0 -> $((Get-Partition -DriveLetter $G).Size)"
+$rm2 = Run $ipe @('store-part', 'remove-unused', '--yes')
+Result 'sc G5: nothing unused left -> nothing removed (exit 0), the store in use is never touched' ($rm2.code -eq 0 -and $rm2.out -match 'No unused SnapKit partition' -and (Run $ipe @('store-part', 'list', '--tsv')).out -match "`tinuse") ''
+$env:SK_LIC_TEST_BYPASS = '0'
+
 # ---- E. PC clock behind (CMOS battery / no time sync)
 $env:SK_LIC_TEST_TAG = 'scclk'; $env:SK_LIC_SHIFT_DAYS = '-12'
 $c1 = Run $ipe @('license', 'status', '--tsv'); $c2 = Run $ipe @('license', 'status', '--tsv')
 Result 'sc E1: clock 12 days behind from the first start: trial (not "changed", not "clock")' ((ScState $c1.out) -eq 'trial' -and (ScState $c2.out) -eq 'trial') "$(ScState $c1.out) $(ScState $c2.out)"
 $env:SK_LIC_TEST_TAG = 'scclk2'; Remove-Item Env:SK_LIC_SHIFT_DAYS
 $c3 = Run $ipe @('license', 'status', '--tsv'); $env:SK_LIC_SHIFT_DAYS = '-12'; $c4 = Run $ipe @('license', 'status')
-Result 'sc E2: clock set back 12 days after SnapKit saw the right date: "clock" with the real reason, never "program changed"' ((ScState $c3.out) -eq 'trial' -and $c4.code -eq 0 -and $c4.out -match 'clock was set back' -and $c4.out -notmatch 'not the original file') "exit $($c4.code)"
+Result 'sc E2: clock set back 12 days after SnapKit saw the right date: "clock" with the real reason, never "program changed"' ((ScState $c3.out) -eq 'trial' -and $c4.code -eq 81 -and $c4.out -match 'clock was set back' -and $c4.out -notmatch 'not the original file') "exit $($c4.code) (81 = clock)"
 Remove-Item Env:SK_LIC_SHIFT_DAYS -ErrorAction SilentlyContinue; Remove-Item Env:SK_LIC_TEST_TAG -ErrorAction SilentlyContinue
 
 # clean up
