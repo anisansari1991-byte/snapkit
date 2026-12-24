@@ -5599,6 +5599,14 @@ static int cmdStorePart(const std::vector<std::wstring>& a, bool yes) {
     if (sub == L"find") {
         auto st = spFindStores(arg1.empty() ? L"" : normLetter(arg1));
         if (st.empty()) { if (g_opt.tsv) pr(L"none\n"); else pr(L"No hidden SnapKit store partition on this PC.\n"); return 3; }
+        // two stores fix (2026-12-24, gap from New 3): a full reinstall on a PC with TWO SnapKit partitions (a leftover of an
+        // earlier install) must reuse the one with the snapshots, not whichever is on the near disk / listed first:
+        // the one the SnapKit Restore boot entry uses first, then the one holding the most snapshots (ties keep the old order)
+        std::stable_sort(st.begin(), st.end(), [](const SpStore& a, const SpStore& b) {
+            bool ab = spIsBootStore(a.guid, a.letter), bb = spIsBootStore(b.guid, b.letter);
+            if (ab != bb) return ab;
+            return a.snaps > b.snaps;
+        });
         auto& s = st[0];
         if (g_opt.tsv) { pr(L"found\t%ls\t%d\t%llu\t%llu\t%d\t%ls\t%lu\n", s.guid.c_str(), s.disk, (unsigned long long)(s.size >> 20), (unsigned long long)(s.freeB >> 20), s.snaps, s.logical ? L"logical" : L"primary", (unsigned long)s.partNo); return 0; }
         pr(L"SnapKit store partition: %ls  disk %d  %ls (%ls free)  %d snapshot(s)%ls\n", s.guid.c_str(), s.disk, gb(s.size).c_str(), gb(s.freeB).c_str(), s.snaps, s.logical ? L"  logical drive" : L"");

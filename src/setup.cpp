@@ -1397,10 +1397,15 @@ static bool oldStorePartition(wstring& vol, uint64_t& sizeGB, int& snaps) {
     do {
         wchar_t lab[MAX_PATH + 1] = {0};
         if (GetDriveTypeW(vn) == DRIVE_FIXED && GetVolumeInformationW(vn, lab, MAX_PATH + 1, nullptr, nullptr, nullptr, nullptr, 0) && _wcsicmp(lab, L"SNAPSTORE") == 0) {
-            vol = vn; ULARGE_INTEGER fr{}, tot{}; sizeGB = GetDiskFreeSpaceExW(vn, &fr, &tot, nullptr) ? (tot.QuadPart >> 30) : 0;
-            snaps = 0; WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW((vol + L"snapkit\\*.ski").c_str(), &fd);
-            if (h != INVALID_HANDLE_VALUE) { do ++snaps; while (FindNextFileW(h, &fd)); FindClose(h); }
-            found = true; break;
+            // two stores fix (2026-12-24): with two SnapKit partitions the one holding the most snapshots is named (the same one
+            // install.cmd reuses through "store-part find")
+            int n = 0; WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW((wstring(vn) + L"snapkit\\*.ski").c_str(), &fd);
+            if (h != INVALID_HANDLE_VALUE) { do ++n; while (FindNextFileW(h, &fd)); FindClose(h); }
+            if (!found || n > snaps) {
+                vol = vn; ULARGE_INTEGER fr{}, tot{}; sizeGB = GetDiskFreeSpaceExW(vn, &fr, &tot, nullptr) ? (tot.QuadPart >> 30) : 0;
+                snaps = n;
+            }
+            found = true;
         }
     } while (FindNextVolumeW(f, vn, MAX_PATH));
     FindVolumeClose(f);
