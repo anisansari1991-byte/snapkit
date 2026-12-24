@@ -446,7 +446,7 @@ static const StrRow STRINGS[] = {
     {S_LIC_ST_ENDED, L"Trial ended - activate to restore or take snapshots. Your snapshots are safe and kept.", L"انتهت الفترة التجريبية - فعّل البرنامج للاستعادة أو لالتقاط اللقطات. لقطاتك آمنة ومحفوظة."},
     {S_LIC_ST_CLOCK, L"Stopped: the PC clock was set back. Set the correct date and time.", L"متوقف: تم إرجاع ساعة الجهاز إلى الوراء. اضبط التاريخ والوقت الصحيحين."},
     {S_LIC_ST_PC, L"This PC's motherboard changed. Send the new request code below to get a key for this PC.", L"تغيّرت اللوحة الأم لهذا الجهاز. أرسل رمز الطلب الجديد أدناه للحصول على مفتاح لهذا الجهاز."},
-    {S_LIC_ST_CHANGED, L"Stopped: the SnapKit program file was changed or damaged. Reinstall SnapKit. Your snapshots are safe.", L"متوقف: تم تغيير ملف برنامج SnapKit أو تلفه. أعد تثبيت SnapKit. لقطاتك آمنة."},
+    {S_LIC_ST_CHANGED, L"Stopped: the SnapKit program file is not the original file from setup - its content was changed or damaged. Reinstall SnapKit. Your snapshots are safe.", L"متوقف: ملف برنامج SnapKit ليس الملف الأصلي من برنامج التثبيت - تم تغيير محتواه أو تلف. أعد تثبيت SnapKit. لقطاتك آمنة."},
     {S_LIC_REQ, L"Request code of this PC:", L"رمز الطلب لهذا الجهاز:"},
     {S_LIC_KEY, L"Activation key:", L"مفتاح التفعيل:"},
     {S_LIC_ACT_BTN, L"Activate", L"تفعيل"},
@@ -902,7 +902,7 @@ static std::wstring licStatusText(const LicInfo& li) {
     else if (li.state == L"ended") { t = T(S_LIC_ST_ENDED); if (!li.trialStart.empty()) t += L"\n" + F(S_LIC_WHY_ENDED, li.trialStart.c_str(), li.trialEnd.c_str()); }
     else if (li.state == L"clock") { t = T(S_LIC_ST_CLOCK); if (!li.lastSeen.empty()) t += L"\n" + F(S_LIC_WHY_CLOCK, li.lastSeen.c_str()); }
     else if (li.state == L"pcchanged") t = li.reason == L"trial-data-damaged" ? std::wstring(T(S_LIC_WHY_DAMAGED)) : li.reason == L"key-other-pc" ? std::wstring(T(S_LIC_ST_PC)) + L"\n" + T(S_LIC_WHY_KEYPC) : std::wstring(T(S_LIC_ST_PC));
-    else if (li.state == L"changed") t = T(S_LIC_ST_CHANGED);
+    else if (li.state == L"changed") { t = T(S_LIC_ST_CHANGED); if (!li.why.empty()) t += L"\n(" + li.why + L")"; }   // fix selfcheck: the exact file + hashes
     else if (li.state == L"duplicate") t = T(S_LIC_ST_DUP);
     else if (li.state == L"blocked") t = T(S_LIC_ST_BLOCKED);
     return t;
@@ -944,14 +944,39 @@ static void licRefresh() {
 }
 
 // ---------------------------------------------------------------- layout + live language switch
+static const int BTN_PAD = 24;   // fix toolbar: room for the button's 3D edge + focus rectangle around the text
+static int g_btnRows = 2;
 static void layout() {
     if (!g_main || !g_status || !g_list || !g_log) return;
     RECT rc; GetClientRect(g_main, &rc);
-    int W = rc.right, H = rc.bottom, m = 8, bh = 30, perRow = (NBUTTONS + 1) / 2;
-    int bw = (W - m * (perRow + 1)) / perRow; if (bw < 60) bw = 60;
-    for (int i = 0; i < NBUTTONS; ++i)
-        MoveWindow(g_btn[i], m + (i % perRow) * (bw + m), m + (i / perRow) * (bh + 6), bw, bh, TRUE);
-    int top = m + 2 * (bh + 6) + 4;
+    int W = rc.right, H = rc.bottom, m = 8;
+    // fix toolbar (2026-12-24, real Win10 32-bit PC at 100%): the buttons used to get one equal width (window / 11), so long
+    // labels were cut on both sides ("eate snapsho", "ock / Unlocl", "tores & disk"). Now every button is as wide as its own
+    // text in the window font (+ padding), they flow into as many rows as the window width needs, and each full row is
+    // stretched evenly to the window edge. Works the same for English and Arabic (RTL mirrors the positions).
+    int widths[NBUTTONS]; int bh = 30;
+    {   HDC dc = GetDC(g_main); HGDIOBJ old = SelectObject(dc, g_font ? (HGDIOBJ)g_font : GetStockObject(DEFAULT_GUI_FONT));
+        for (int i = 0; i < NBUTTONS; ++i) {
+            wchar_t b[256] = {0}; int n = GetWindowTextW(g_btn[i], b, 256); SIZE sz{0, 0};
+            GetTextExtentPoint32W(dc, b, n, &sz);
+            widths[i] = sz.cx + BTN_PAD; if (widths[i] < 64) widths[i] = 64; if (widths[i] > W - 2 * m) widths[i] = W - 2 * m;
+            if (sz.cy + 14 > bh) bh = sz.cy + 14;
+        }
+        SelectObject(dc, old); ReleaseDC(g_main, dc); }
+    int rowOf[NBUTTONS], rows = 1, x = m;
+    for (int i = 0; i < NBUTTONS; ++i) { if (x > m && x + widths[i] > W - m) { ++rows; x = m; } rowOf[i] = rows - 1; x += widths[i] + m; }
+    for (int r = 0, i = 0; r < rows; ++r) {
+        int first = i, used = 0; while (i < NBUTTONS && rowOf[i] == r) { used += widths[i] + m; ++i; }
+        int cnt = i - first, extra = (W - m) - (m + used) + m; if (extra < 0) extra = 0;
+        bool stretch = r < rows - 1 || used > (W - m) * 2 / 3;      // last row: stretched only when it is nearly full
+        int xx = m;
+        for (int k = first; k < i; ++k) {
+            int w = widths[k] + (stretch && cnt ? extra / cnt + (k - first < extra % cnt ? 1 : 0) : 0);
+            MoveWindow(g_btn[k], xx, m + r * (bh + 6), w, bh, TRUE); xx += w + m;
+        }
+    }
+    g_btnRows = rows;
+    int top = m + rows * (bh + 6) + 4;
     SendMessageW(g_status, WM_SIZE, 0, 0);
     RECT sr{0, 0, 0, 0}; GetWindowRect(g_status, &sr); int sh = sr.bottom - sr.top;
     int logH = 150;
@@ -2548,6 +2573,24 @@ static int selftest(const std::wstring& logPath) {
     check(L"footer shows credit + email (EN)", sbText(1).find(CREDIT) != std::wstring::npos && sbText(1).find(EMAIL) != std::wstring::npos);
     check(L"English: no RTL layout", !(GetWindowLongPtrW(g_main, GWL_EXSTYLE) & WS_EX_LAYOUTRTL));
     check(L"English: button text", text(g_btn[0]) == L"Refresh");
+    // fix toolbar (2026-12-24): every button label fits its button (window font), at the normal and the smallest window width
+    auto labelsFit = [&](std::wstring& bad) {
+        bad.clear(); HDC dc = GetDC(g_main); HGDIOBJ old = SelectObject(dc, g_font);
+        for (int i = 0; i < NBUTTONS; ++i) {
+            std::wstring t = text(g_btn[i]); SIZE sz{0, 0}; GetTextExtentPoint32W(dc, t.c_str(), (int)t.size(), &sz);
+            RECT br; GetClientRect(g_btn[i], &br);
+            if (sz.cx + 12 > br.right) bad += L" [" + t + L" " + std::to_wstring(sz.cx) + L"/" + std::to_wstring(br.right) + L"]";
+        }
+        SelectObject(dc, old); ReleaseDC(g_main, dc); return bad.empty();
+    };
+    auto fitAt = [&](int w, const wchar_t* name) {
+        RECT wr; GetWindowRect(g_main, &wr); SetWindowPos(g_main, nullptr, 0, 0, w, wr.bottom - wr.top, SWP_NOMOVE | SWP_NOZORDER); layout();
+        std::wstring bad; bool ok = labelsFit(bad);
+        check((std::wstring(name) + L" (" + std::to_wstring(w) + L" px wide, " + std::to_wstring(g_btnRows) + L" rows)" + bad).c_str(), ok);
+        SetWindowPos(g_main, nullptr, 0, 0, wr.right - wr.left, wr.bottom - wr.top, SWP_NOMOVE | SWP_NOZORDER); layout();
+    };
+    fitAt(900, L"toolbar: every English button label fits its button");
+    fitAt(760, L"toolbar: every English button label fits its button, smallest window");
     g_rows.push_back(Row{L"1", L"2026-12-13 10:00", L"T:", L"test", L"x", 1048576, true, true, true});
     fillList();
     setLanguage(1);
@@ -2559,6 +2602,8 @@ static int selftest(const std::wstring& logPath) {
     check(L"Arabic: footer still shows credit + email", sbText(1).find(CREDIT) != std::wstring::npos && sbText(1).find(EMAIL) != std::wstring::npos);
     check(L"Arabic: title still shows credit", text(g_main).find(CREDIT) != std::wstring::npos);
     check(L"Arabic: snapshot rows kept", ListView_GetItemCount(g_list) == 1);
+    fitAt(900, L"toolbar: every Arabic button label fits its button");
+    fitAt(760, L"toolbar: every Arabic button label fits its button, smallest window");
     setLanguage(0);
     check(L"back to English: RTL flag cleared", !(GetWindowLongPtrW(g_main, GWL_EXSTYLE) & WS_EX_LAYOUTRTL) && !(GetWindowLongPtrW(g_list, GWL_EXSTYLE) & WS_EX_LAYOUTRTL));
     check(L"back to English: button text", text(g_btn[0]) == L"Refresh" && text(g_btn[NBUTTONS - 1]) == STRINGS[S_LANG].en);

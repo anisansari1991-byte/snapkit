@@ -11901,17 +11901,51 @@ static std::wstring licBoardHex(const LicMachine& m) { return fromUtf8(skc::hexE
 // Hash = whole file up to the Authenticode certificate table, with the PE checksum, the certificate directory entry and the
 // 32-byte stamp itself zeroed (so signing the release later does not break it).
 static volatile uint8_t g_selfSlot[48] __attribute__((used)) = { 'S','K','S','E','L','F','H','A','S','H','-','V','1',0,0,0 };
-static int licSelfCheck() {                                     // 0 ok, 1 changed, 2 not stamped
+// fix selfcheck (2026-12-24, real Win10 32-bit PC with New 2): the check used to open its own file with FILE_SHARE_READ only.
+// Any other program holding the file open with write or DELETE access at that moment (antivirus / backup / indexer scan,
+// SnapKitSetup replacing files, a second SnapKit start) made CreateFile fail with a sharing violation, and a file that could
+// not be READ was reported as "changed or damaged" - a genuine install stopped. Now: opened with every share flag (+ backup
+// semantics), retried for up to ~6 s, and a file that cannot be read is NOT tampering (3 = could not check; work goes on, the
+// reason goes to license.log). Only a real content mismatch (or a missing / broken stamp area) is 1 = changed.
+static std::wstring g_selfWhy;      // the plain reason behind the last result (path, Windows error or the two hashes)
+static bool licReadSelf(const std::wstring& path, std::vector<uint8_t>& f, DWORD& err) {
+    err = 0;
+    for (int attempt = 0; attempt < 25; ++attempt) {
+        if (attempt) Sleep(attempt < 5 ? 100 : 250);
+        HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                               FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (h == INVALID_HANDLE_VALUE) { err = GetLastError(); if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return false; continue; }
+        LARGE_INTEGER sz{}; bool ok = GetFileSizeEx(h, &sz) != 0 && sz.QuadPart > 0 && sz.QuadPart <= (64ll << 20);
+        if (ok) { f.resize((size_t)sz.QuadPart); ok = readAll(h, f.data(), (DWORD)f.size()); }
+        if (!ok) err = GetLastError() ? GetLastError() : ERROR_READ_FAULT;
+        CloseHandle(h);
+        if (ok) return true;
+    }
+    return false;
+}
+static std::wstring licWinErr(DWORD e) {
+    wchar_t* m = nullptr; std::wstring t = L"Windows error " + std::to_wstring(e);
+    if (FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, e, MAKELANGID(LANG_ENGLISH, SUBLANG_DEFAULT), (LPWSTR)&m, 0, nullptr) && m) {
+        std::wstring x = m; LocalFree(m); while (!x.empty() && (x.back() == L'\r' || x.back() == L'\n' || x.back() == L' ' || x.back() == L'.')) x.pop_back(); t += L": " + x;
+    }
+    return t;
+}
+static int licSelfCheck() {                                     // 0 ok, 1 changed, 2 not stamped, 3 could not be read (not tampering)
     static int cached = -1;
     if (cached >= 0) return cached;
     uint8_t want[32]; bool zero = true;
     for (int i = 0; i < 32; ++i) { want[i] = g_selfSlot[16 + i]; if (want[i]) zero = false; }
-    if (zero) return cached = 2;
+    if (zero) { g_selfWhy = L"this build has no self-check stamp"; return cached = 2; }
     wchar_t self[MAX_PATH] = {0}; GetModuleFileNameW(nullptr, self, MAX_PATH);
-    std::vector<uint8_t> f;
-    if (!readBytes(self, f, 64u << 20) || f.size() < 0x200) return cached = 1;
+    std::wstring me = self;
+#if SK_LIC_MASTER_IS_TEST
+    { std::wstring alt = licTestEnv(L"SK_LIC_TEST_SELFPATH"); if (!alt.empty()) me = alt; }   // CI: hold / read another copy
+#endif
+    std::vector<uint8_t> f; DWORD err = 0;
+    if (!licReadSelf(me, f, err)) { g_selfWhy = L"could not read the program file " + me + L" to check it (" + licWinErr(err) + L")"; return cached = 3; }
+    if (f.size() < 0x200) { g_selfWhy = L"the program file " + me + L" is too small (" + std::to_wstring(f.size()) + L" bytes)"; return cached = 1; }
     uint32_t pe = skl::get32(&f[0x3C]);
-    if ((size_t)pe + 0x100 > f.size() || memcmp(&f[pe], "PE\0\0", 4) != 0) return cached = 1;
+    if ((size_t)pe + 0x100 > f.size() || memcmp(&f[pe], "PE\0\0", 4) != 0) { g_selfWhy = L"the program file " + me + L" is not a valid Windows program any more"; return cached = 1; }
     size_t opt = pe + 24; uint16_t magic = skl::get16(&f[opt]);
     size_t dirs = opt + (magic == 0x20b ? 112 : 96), sec = dirs + 4 * 8;
     uint32_t certOff = skl::get32(&f[sec]);
@@ -11920,11 +11954,15 @@ static int licSelfCheck() {                                     // 0 ok, 1 chang
     uint8_t mark[16]; for (int i = 0; i < 16; ++i) mark[i] = g_selfSlot[i];   // the slot itself is the only copy of the marker in the file
     size_t at = std::string::npos;
     for (size_t i = 0; i + 48 <= end; ++i) if (f[i] == mark[0] && memcmp(&f[i], mark, 16) == 0) { at = i; break; }
-    if (at == std::string::npos) return cached = 1;
+    if (at == std::string::npos) { g_selfWhy = L"the self-check area of " + me + L" is missing (the file is a different program)"; return cached = 1; }
+    uint8_t onDisk[32]; memcpy(onDisk, &f[at + 16], 32);
     memset(&f[at + 16], 0, 32);
     uint8_t h[32]; skc::sha256(f.data(), end, h);
     g_selfHashHex = skc::hexEnc(h, 32);
-    return cached = skc::ctEqual(h, want, 32) ? 0 : 1;
+    if (skc::ctEqual(h, want, 32)) { g_selfWhy.clear(); return cached = 0; }
+    g_selfWhy = L"the content of " + me + L" (" + std::to_wstring(f.size()) + L" bytes) is not the original build: SHA-256 " + fromUtf8(g_selfHashHex.substr(0, 16)) +
+                L"..., the build stamp says " + fromUtf8(skc::hexEnc(want, 8)) + L"..." + (memcmp(onDisk, want, 32) ? L" (the file on disk is another SnapKit build than the running one)" : L"");
+    return cached = 1;
 }
 
 // ---- sealed markers (trial record). Sealed with AES-256-GCM under a key derived from the motherboard id: machine-bound,
@@ -12039,11 +12077,14 @@ static uint64_t licMaxMB() { std::wstring e = licTestEnv(L"SK_LIC_TEST_MAXMB"); 
 static LicStatus licEval(bool writeBack = true) {
     LicStatus st; st.now = licNow();
     const LicMachine& m = licMachine(); st.weak = m.weak;
-    if (licSelfCheck() == 1 || (licSelfCheck() == 2 && !licTestBuild())) {
-        st.state = LS_CHANGED; st.reason = L"changed";
-        wchar_t self[MAX_PATH] = {0}; GetModuleFileNameW(nullptr, self, MAX_PATH);
-        st.why = std::wstring(L"the self-check of the program file failed: ") + self;
+    int selfRc = licSelfCheck();
+    if (selfRc == 1 || (selfRc == 2 && !licTestBuild())) {
+        st.state = LS_CHANGED; st.reason = L"changed"; st.why = g_selfWhy;
         return st;
+    }
+    if (selfRc == 3) {                                          // fix selfcheck: could not READ the file (in use / locked) - not tampering
+        st.note = L"Note: the program file self-check could not run this time (" + g_selfWhy + L"). SnapKit keeps working; it checks again at the next start.";
+        if (!licInPE() && !licBypass()) appendLog(L"license.log", nowText() + L"  self-check skipped: " + g_selfWhy);
     }
     bool otherPcKey = false;
     for (auto& c : licCandidates()) {
@@ -12184,7 +12225,7 @@ static void licStopMessage(const LicStatus& s) {
     case LS_CLOCK: epr(L"The PC clock was set back (it is earlier than SnapKit last saw). Set the correct date and time - SnapKit works again then.\n"); break;
     case LS_PCCHANGED: epr(L"This PC's motherboard changed, so the licence (or trial) of the old PC does not apply. Activate a key for this PC:\n"
                            L"  snapkit license request   ->   send the code to your distributor   ->   snapkit license activate <key>\n"); break;
-    case LS_CHANGED: epr(L"This SnapKit program file was changed or damaged. Reinstall SnapKit from the original setup. Your snapshots are safe.\n"); break;
+    case LS_CHANGED: epr(L"This SnapKit program file is not the original file from setup: its content was changed or damaged. Reinstall SnapKit from the original setup. Your snapshots are safe.\n"); break;
     case LS_DUPLICATE: epr(L"This activation key is activated on another PC (one key = one PC). SnapKit is stopped on this PC until it has its own key. Your snapshots are safe and kept.\n"); break;
     case LS_BLOCKED: epr(L"This activation key is blocked by SnapKit (used on too many PCs). Contact your seller or Anis Ansari, anis.ansari1991@gmail.com. Your snapshots are safe and kept.\n"); break;
     default: break;
@@ -12230,7 +12271,7 @@ static void licGuard(const wchar_t* what) {                      // second check
     if (licBypass()) return;
     LicStatus s = licEval(false);
     if (s.state == LS_LICENSED || s.state == LS_TRIAL) return;
-    licStopMessage(s); epr(L"(%ls refused)\n", what);
+    licStopMessage(s); if (s.state == LS_CHANGED && !s.why.empty()) epr(L"Reason: %ls.\n", s.why.c_str()); epr(L"(%ls refused)\n", what);
     ExitProcess((UINT)licStopCode(s));
 }
 
@@ -12268,7 +12309,7 @@ static int cmdLicense(const std::vector<std::wstring>& a) {
     }
     if (sub == L"activate") {
         if (a.size() < 2) { epr(L"usage: snapkit license activate <key | key file>\n"); return 1; }
-        if (licSelfCheck() == 1) { LicStatus x; x.state = LS_CHANGED; licStopMessage(x); return LIC_RC_CHANGED; }
+        if (licSelfCheck() == 1) { LicStatus x; x.state = LS_CHANGED; x.why = g_selfWhy; licStopMessage(x); epr(L"Reason: %ls.\n", x.why.c_str()); return LIC_RC_CHANGED; }
         bool offlineOnly = false; std::vector<std::wstring> parts;
         for (size_t i = 1; i < a.size(); ++i) { if (lower(a[i]) == L"--offline") offlineOnly = true; else parts.push_back(a[i]); }
         if (parts.empty()) { epr(L"usage: snapkit license activate <key | key file> [--offline]\n"); return 1; }
@@ -12336,7 +12377,7 @@ static int cmdLicense(const std::vector<std::wstring>& a) {
     case LS_ENDED: pr(L"Status: TRIAL ENDED - activate to restore or take snapshots (your snapshots are kept).\n"); break;
     case LS_CLOCK: pr(L"Status: STOPPED - the PC clock was set back. Correct the date and time.\n"); break;
     case LS_PCCHANGED: pr(L"Status: NOT ACTIVATED for this PC (motherboard changed) - activate a key made for this PC.\n"); break;
-    case LS_CHANGED: pr(L"Status: STOPPED - this SnapKit program file was changed or damaged; reinstall SnapKit.\n"); break;
+    case LS_CHANGED: pr(L"Status: STOPPED - this SnapKit program file is not the original file from setup (its content was changed or damaged); reinstall SnapKit.\n"); break;
     case LS_DUPLICATE: pr(L"Status: STOPPED - this key (serial %u) is activated on another PC; this PC needs its own key (snapshots are kept).\n", s.ki.key.serial); break;
     case LS_BLOCKED: pr(L"Status: STOPPED - this key (serial %u) is blocked by SnapKit (snapshots are kept).\n", s.ki.key.serial); break;
     }
