@@ -117,6 +117,8 @@ enum Str {
     // vss writers fix round (2026-12-23): real reason of a failed snapshot + offer to take one; licence reason with dates
     S_SNAP_FAIL_ASK, S_SNAP_NONE_ASK, S_SNAP_NOWRITERS, S_LIC_WHY_TRIAL, S_LIC_WHY_ENDED, S_LIC_WHY_CLOCK, S_LIC_WHY_DAMAGED, S_LIC_WHY_KEYPC,
     S_LIC_T_CLOCK, S_LIC_T_PC, S_LIC_START_ASK, S_WHY_DETAILS,
+    // extra stores fix (2026-12-24): SnapKit store partitions left by an earlier install
+    S_SP_BTN, S_SP_ASK, S_SP_NONE, S_SP_EXTRA, S_SP_DONE,
     S_COUNT
 };
 struct StrRow { Str id; const wchar_t* en; const wchar_t* ar; };
@@ -588,6 +590,12 @@ static const StrRow STRINGS[] = {
     {S_LIC_T_PC, L"Not activated for this PC", L"غير مُفعّل لهذا الجهاز"},
     {S_LIC_START_ASK, L"%ls\n\nOpen the Activate SnapKit screen now?", L"%ls\n\nهل تريد فتح شاشة تفعيل SnapKit الآن؟"},
     {S_WHY_DETAILS, L"Details", L"التفاصيل"},
+    {S_SP_BTN, L"SnapKit partitions...", L"أقسام SnapKit..."},
+    {S_SP_ASK, L"%ls\n\nFound %d unused SnapKit partition(s) (%ls, no snapshots) left by an earlier install.\n\nRemove the unused SnapKit partition and give the space back to C:?\n(The partition SnapKit uses and your snapshots are not touched.)",
+               L"%ls\n\nتم العثور على %d قسم SnapKit غير مستخدم (%ls، بلا لقطات) من تثبيت سابق.\n\nهل تريد حذف قسم SnapKit غير المستخدم وإرجاع المساحة إلى C:؟\n(لن يُمس القسم الذي يستخدمه SnapKit ولا لقطاتك.)"},
+    {S_SP_NONE, L"No unused SnapKit partition on this PC - nothing to remove.", L"لا يوجد قسم SnapKit غير مستخدم على هذا الجهاز - لا شيء للحذف."},
+    {S_SP_EXTRA, L"extra SnapKit partition (disk %ls, partition %ls) - kept", L"قسم SnapKit إضافي (القرص %ls، القسم %ls) - يُحتفظ به"},
+    {S_SP_DONE, L"Done: the unused SnapKit partition was removed.", L"تم: حُذف قسم SnapKit غير المستخدم."},
 };
 static int g_lang = 0;                       // 0 English, 1 Arabic
 static const wchar_t* T(Str id) {
@@ -1475,8 +1483,8 @@ static HWND buildStoresDialog(DlgState& st, StoresUi& ui) {
     ui.list = addList(ui.d, 12, 12, W - 24, H - 150, {{S_COL_STORE, 300}, {S_COL_FREE, 90}, {S_COL_SNAPS, 80}, {S_COL_KIND, 70}, {S_COL_FOR, 90}, {S_DEFAULT_MARK, 80}});
     addCtl(ui.d, L"STATIC", T(S_FOOTER), 0, 12, H - 132, W - 24, 20, -1);
     {   // gui pass 1: add a backup drive, store encryption, remove a network store, make a Rescue USB
-        const std::pair<int, Str> row2[] = { {308, S_ADD_STORE}, {309, S_STORE_ENC}, {310, S_NAS_REMOVE}, {311, S_RESCUE_USB} };
-        int x2 = 12, bw2 = (W - 24 - 3 * 8) / 4;
+        const std::pair<int, Str> row2[] = { {308, S_ADD_STORE}, {309, S_STORE_ENC}, {310, S_NAS_REMOVE}, {311, S_RESCUE_USB}, {312, S_SP_BTN} };
+        int x2 = 12, bw2 = (W - 24 - 4 * 8) / 5;
         for (auto& b : row2) { addCtl(ui.d, L"BUTTON", T(b.second), WS_TABSTOP, x2, H - 92, bw2, 32, b.first); x2 += bw2 + 8; }
     }
     const std::pair<int, Str> btns[] = { {300, S_MOVE_STORE}, {301, S_ADD_NAS}, {302, S_PLAN}, {303, S_SPACE}, {304, S_DISKS}, {305, S_CLONE}, {306, S_HWFIX}, {307, S_TRUST_STORE}, {IDCANCEL, S_CLOSE} };
@@ -1492,7 +1500,30 @@ static void loadStores(StoresUi& ui) {
         ui.paths.push_back(f[0]);
         rows.push_back({f[0], sizeText(_wcstoui64(f[1].c_str(), nullptr, 10)), f[3], f[5], f[6], f[4] == L"1" ? T(S_DEFAULT_MARK) : L""});
     }
+    // extra stores fix: SnapKit partitions that are not the one in use and still hold snapshots are listed (never deleted)
+    std::wstring sp; runEngine(L"store-part list --tsv", sp);
+    for (auto& l : splitLines(sp)) {
+        auto f = splitTab(l); if (f.size() < 8 || f[0] != L"store" || f[7] != L"extra") continue;
+        ui.paths.push_back(f[1] + L"snapkit");
+        rows.push_back({f[1] + L"snapkit", sizeText(_wcstoui64(f[4].c_str(), nullptr, 10) << 20), f[5], F(S_SP_EXTRA, f[2].c_str(), f[3].c_str()), L"", L""});
+    }
     listSet(ui.list, rows);
+}
+// extra stores fix: list every SnapKit partition; when one is unused (no snapshots, not the one in use) ask - default No
+static int spUnusedCount(const std::wstring& tsv, unsigned long long& mb) {
+    int n = 0; mb = 0;
+    for (auto& l : splitLines(tsv)) { auto f = splitTab(l); if (f.size() >= 8 && f[0] == L"store" && f[7] == L"unused") { ++n; mb += _wcstoui64(f[4].c_str(), nullptr, 10); } }
+    return n;
+}
+static void actStoreParts(HWND h) {
+    std::wstring tsv, text; runEngine(L"store-part list --tsv", tsv); runEngine(L"store-part list", text);
+    unsigned long long mb = 0; int n = spUnusedCount(tsv, mb);
+    if (!n) { textDialog(h, T(S_SP_BTN), text + L"\n" + T(S_SP_NONE)); return; }
+    if (msg(h, F(S_SP_ASK, text.c_str(), n, sizeText(mb << 20).c_str()), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
+    std::wstring o; HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
+    int rc = runEngine(L"store-part remove-unused --yes", o); SetCursor(old);
+    appendLog(L"> snapkit store-part remove-unused --yes"); appendLog(o);
+    msg(h, rc == 0 ? std::wstring(T(S_SP_DONE)) + L"\n\n" + o : F(S_FAILED, rc) + L"\n" + o, rc ? MB_ICONERROR : MB_ICONINFORMATION);
 }
 // sec fix 10: "Trust this backup drive" = snapkit store-register <X:|folder> (signs the store with this PC's key so the
 // restore system uses it). The engine does all the work; this only asks, runs it and turns the exit code into words.
@@ -1525,12 +1556,18 @@ static void actStores() {
     DlgState st; StoresUi ui;
     buildStoresDialog(st, ui);
     loadStores(ui);
+    {   // extra stores fix: an unused SnapKit partition is offered for removal once per session (default No)
+        static bool asked = false;
+        if (!asked && !g_selftest) { std::wstring tsv; runEngine(L"store-part list --tsv", tsv); unsigned long long mb = 0;
+            if (spUnusedCount(tsv, mb) > 0) { asked = true; actStoreParts(ui.d); loadStores(ui); } }
+    }
     st.onCommand = [&](HWND h, int id) {
         if (id < 300) return true;
         int sel = ListView_GetNextItem(ui.list, -1, LVNI_SELECTED);
         std::wstring o; int rc = 0;
         if (id == 307) { actTrustStore(h, sel >= 0 && sel < (int)ui.paths.size() ? ui.paths[(size_t)sel] : L""); loadStores(ui); return false; }
-        if (id == 311) return actRescueUsb(h);   // gui pass 1: a started job closes this dialog (progress in the main window)
+        if (id == 311) return actRescueUsb(h);
+        if (id == 312) { actStoreParts(h); loadStores(ui); return false; }   // gui pass 1: a started job closes this dialog (progress in the main window)
         if (id == 308) { if (actAddStore(h)) loadStores(ui); return false; }
         if (id == 309 || id == 310) {
             if (sel < 0 || sel >= (int)ui.paths.size()) { msg(h, T(id == 310 ? S_NAS_NOT : S_SELECT_STORE), MB_ICONINFORMATION); return false; }

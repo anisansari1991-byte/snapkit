@@ -164,7 +164,7 @@ static bool loadConfig(const wstring& path, wstring& err) {
         int m = MultiByteToWideChar(CP_UTF8, 0, raw.data() + off, (int)(raw.size() - off), nullptr, 0);
         text.assign(m, 0); MultiByteToWideChar(CP_UTF8, 0, raw.data() + off, (int)(raw.size() - off), &text[0], m);
     }
-    static const wchar_t* known[] = { L"protect", L"store", L"storegb", L"dailytime", L"licensekey" };
+    static const wchar_t* known[] = { L"protect", L"store", L"storegb", L"dailytime", L"licensekey", L"removeunusedstore" };
     size_t pos = 0; int lineNo = 0;
     while (pos <= text.size()) {
         size_t e = text.find(L'\n', pos); if (e == wstring::npos) e = text.size();
@@ -174,7 +174,7 @@ static bool loadConfig(const wstring& path, wstring& err) {
         if (eq == wstring::npos) { err = L"line " + std::to_wstring(lineNo) + L" is not key=value: " + line; return false; }
         wstring k = lowerW(trimW(line.substr(0, eq))), v = trimW(line.substr(eq + 1));
         bool ok = false; for (auto kk : known) if (k == kk) ok = true;
-        if (!ok) { err = L"unknown setting on line " + std::to_wstring(lineNo) + L": " + k + L" (known: Protect, Store, StoreGB, DailyTime, LicenseKey)"; return false; }
+        if (!ok) { err = L"unknown setting on line " + std::to_wstring(lineNo) + L": " + k + L" (known: Protect, Store, StoreGB, DailyTime, LicenseKey, RemoveUnusedStore)"; return false; }
         g_cfg[k] = v;
         if (e == text.size()) break;
     }
@@ -2254,6 +2254,30 @@ int wmain(int argc, wchar_t** argv) {
             DWORD lrc = run(L"\"" + skdir + (g_os64 ? L"\\snapkit64.exe" : L"\\snapkit32.exe") + L"\" license activate \"" + trimW(key) + L"\"");
             if (lrc) wprintf(L"  ! The activation key was not accepted (code %lu). SnapKit runs as a 15-day trial; activate later in SnapKit.\n", lrc);
         } else wprintf(L"  15-day trial. Activate any time: open SnapKit and press \"Activate SnapKit\".\n");
+    }
+    // extra stores fix (2026-12-24): a SnapKit store partition of an earlier install that SnapKit does not use. No snapshots in
+    // it -> ask (window, EN + AR, default No; deploy config RemoveUnusedStore=yes); with snapshots -> only listed, never deleted.
+    {
+        wstring eng = L"\"" + skdir + (g_os64 ? L"\\snapkit64.exe" : L"\\snapkit32.exe") + L"\"", lo;
+        run(eng + L" store-part list --tsv", &lo, false);
+        int unused = 0, extra = 0;
+        for (size_t p0 = 0; p0 < lo.size();) { size_t e = lo.find(L'\n', p0); if (e == wstring::npos) e = lo.size(); wstring l = lo.substr(p0, e - p0); p0 = e + 1;
+            while (!l.empty() && (l.back() == L'\r' || l.back() == L' ')) l.pop_back();
+            if (l.size() > 7 && l.compare(l.size() - 7, 7, L"\tunused") == 0) ++unused; else if (l.size() > 6 && l.compare(l.size() - 6, 6, L"\textra") == 0) ++extra; }
+        if (extra) sayEnAr(L"  Note: another SnapKit store partition with snapshots was found - it is kept and listed in SnapKit (Stores & disks).",
+                           L"  ملاحظة: تم العثور على قسم مخزن SnapKit آخر يحتوي على لقطات - يُحتفظ به ويظهر في SnapKit (المخازن والأقراص).");
+        if (unused) {
+            sayEnAr(L"  Found an unused SnapKit partition from an earlier install (no snapshots).", L"  تم العثور على قسم SnapKit غير مستخدم من تثبيت سابق (بلا لقطات).");
+            bool yes = false;
+            if (g_cfg.count(L"removeunusedstore")) yes = lowerW(g_cfg[L"removeunusedstore"]) == L"yes";
+            else if (g_wizard || (!g_silent && GetFileType(GetStdHandle(STD_INPUT_HANDLE)) == FILE_TYPE_CHAR)) {
+                const wchar_t* q = L"Remove the unused SnapKit partition and give the space back to C:?\n(It holds no snapshots. The partition SnapKit uses and your snapshots are not touched.)\n\n"
+                                   L"هل تريد حذف قسم SnapKit غير المستخدم وإرجاع المساحة إلى C:؟\n(لا يحتوي على لقطات. لن يُمس القسم الذي يستخدمه SnapKit ولا لقطاتك.)";
+                yes = MessageBoxW(nullptr, q, L"SnapKit Setup", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST) == IDYES;
+            }
+            if (yes) { DWORD urc = run(eng + L" store-part remove-unused --yes"); if (urc) wprintf(L"  ! the unused partition could not be removed (code %lu) - SnapKit -> Stores & disks can try again.\n", urc); }
+            else sayEnAr(L"  Kept. To remove it later: SnapKit -> Stores & disks -> SnapKit partitions.", L"  تم الاحتفاظ به. لحذفه لاحقاً: SnapKit -> المخازن والأقراص -> أقسام SnapKit.");
+        }
     }
 
     cleanupWork();   // sec fix 2: the whole private folder goes (finish() does this too after any failure)

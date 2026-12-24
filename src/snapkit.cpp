@@ -383,10 +383,16 @@ static std::vector<VolInfo> enumVolumes() {
     FindVolumeClose(f);
     return out;
 }
+static std::wstring spPreferredStore(const std::vector<std::wstring>& guids);   // extra stores fix (store-part code)
+static void spKeepHidden(const std::wstring& guid);
 static std::wstring findStoreRoot() {           // returns "\\?\Volume{...}\" of SNAPSTORE (the hidden boot/store partition)
+    // extra stores fix (2026-12-24): a PC can have TWO SNAPSTORE partitions (an earlier install's store left behind before
+    // the reuse fix). The first one Windows listed used to win; now the one the SnapKit Restore boot entry uses wins.
+    std::vector<std::wstring> all;
     for (auto& v : enumVolumes())
-        if (_wcsicmp(v.label.c_str(), STORE_LABEL) == 0) return v.guidPath;
-    return L"";
+        if (_wcsicmp(v.label.c_str(), STORE_LABEL) == 0) all.push_back(v.guidPath);
+    if (all.size() <= 1) return all.empty() ? L"" : all[0];
+    return spPreferredStore(all);
 }
 static bool fileExists(const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
 static std::wstring pdDir();
@@ -583,7 +589,7 @@ static std::wstring resolveStoreDir(const std::wstring& opt, const std::wstring&
         }
         if (root.empty()) {
             std::wstring sr = findStoreRoot();
-            if (!sr.empty()) root = sr + STORE_DIR;
+            if (!sr.empty()) { root = sr + STORE_DIR; spKeepHidden(sr); }
             else { auto st = allStores(); if (!st.empty()) root = st[0]; }
         }
         if (root.empty()) { epr(L"ERROR: no snapshot store found. Run SnapKitSetup, 'snapkit store-init <X:>', or pass --store <folder>.\n"); ExitProcess(4); }
@@ -5385,12 +5391,130 @@ static int spDropEmptyExtended(int disk) {
     if (rc != 0) epr(L"%ls\n", fromUtf8(po).c_str());
     return rc;
 }
-static int cmdStorePartDelete(bool yes) {
+// ---- extra stores fix (2026-12-24): real Win10 32-bit PC had TWO 17 GB SNAPSTORE partitions (an earlier test install's
+// store, made before the reuse fix, plus the one in use). Which one is in use = the one the SnapKit Restore boot entry
+// boots from (bcdedit shows [\Device\HarddiskVolumeN] or [X:]); without a boot entry: the only one holding snapshots.
+//   snapkit store-part list [--tsv]   -> every SNAPSTORE partition: inuse | unused (no snapshots, not in use) |
+//        extra (holds snapshots, not in use - listed, never deleted) | unknown (cannot tell which one is in use)
+//   snapkit store-part ask-unused     -> window (EN + AR, default No): remove the unused partition(s)? exit 10 = yes
+//   snapkit store-part remove-unused --yes -> deletes ONLY partitions that are unused right now (checked again just before),
+//        the drive in front of each gets the space back
+static int snapkitBootTextFor(std::wstring& text);
+static std::wstring spDevName(const std::wstring& guid) {
+    std::wstring v = guid; if (v.size() > 4 && v.compare(0, 4, L"\\\\?\\") == 0) v = v.substr(4); if (!v.empty() && v.back() == L'\\') v.pop_back();
+    wchar_t b[1024] = {0}; if (!QueryDosDeviceW(v.c_str(), b, 1024)) return L"";
+    return b;
+}
+static std::wstring g_spBootText; static bool g_spBootRead = false;
+static const std::wstring& spBootText() { if (!g_spBootRead) { g_spBootRead = true; snapkitBootTextFor(g_spBootText); g_spBootText = lower(g_spBootText); } return g_spBootText; }
+static bool spIsBootStore(const std::wstring& guid, const std::wstring& letter) {
+    const std::wstring& t = spBootText(); if (t.empty()) return false;
+    std::wstring d = lower(spDevName(guid));
+    if (!d.empty() && t.find(L"[" + d + L"]") != std::wstring::npos) return true;
+    if (!letter.empty() && t.find(L"[" + lower(letter.substr(0, 2)) + L"]") != std::wstring::npos) return true;
+    return false;
+}
+static std::wstring spPreferredStore(const std::vector<std::wstring>& guids) {
+    for (auto& g : guids) if (spIsBootStore(g, L"")) return g;
+    std::wstring best; size_t most = 0;                       // no boot entry: the one with the most snapshots
+    for (auto& g : guids) { size_t n = listImages(g + STORE_DIR).size(); if (best.empty() || n > most) { best = g; most = n; } }
+    return best;
+}
+// the hidden store partition must never show up in Explorer: a drive letter left on it (setup stopped between its temporary
+// letter and hiding it again, or one Windows gave it) is removed when a snapshot uses it - only on a HIDDEN-type partition
+// (MBR 0x27 / GPT recovery), so a SNAPSTORE drive the user made visible on purpose as a normal partition is left alone
+static void spKeepHidden(const std::wstring& guid) {
+    if (skPeMode()) return;
+    int disk = -1; PARTITION_INFORMATION_EX pi{};
+    if (!spVolPart(guid, disk, pi)) return;
+    static const GUID recov = {0xde94bba4, 0x06d1, 0x4d40, {0xa1, 0x6a, 0xbf, 0xd5, 0x01, 0x79, 0xd6, 0xac}};
+    bool hidden = (pi.PartitionStyle == PARTITION_STYLE_MBR && pi.Mbr.PartitionType == 0x27) ||
+                  (pi.PartitionStyle == PARTITION_STYLE_GPT && memcmp(&pi.Gpt.PartitionType, &recov, sizeof(GUID)) == 0);
+    if (!hidden) return;
+    wchar_t paths[1024] = {0}; DWORD len = 0;
+    if (!GetVolumePathNamesForVolumeNameW(guid.c_str(), paths, 1024, &len)) return;
+    for (wchar_t* p = paths; *p; p += wcslen(p) + 1)
+        if (p[1] == L':' && DeleteVolumeMountPointW(p)) appendLog(L"snapshot.log", nowText() + L"  the hidden SnapKit store had drive letter " + std::wstring(p, 2) + L" - removed (it is never shown in Explorer)");
+}
+struct SpClass { SpStore s; std::wstring state; };
+static std::vector<SpClass> spClassify() {
+    std::vector<SpClass> v; for (auto& s : spFindStores(L"")) v.push_back({s, L""});
+    int inUse = -1;
+    for (size_t i = 0; i < v.size(); ++i) if (spIsBootStore(v[i].s.guid, v[i].s.letter)) { inUse = (int)i; break; }
+    if (inUse < 0) {
+        int withSnaps = 0, last = -1; for (size_t i = 0; i < v.size(); ++i) if (v[i].s.snaps > 0) { ++withSnaps; last = (int)i; }
+        if (v.size() == 1) inUse = 0; else if (withSnaps == 1) inUse = last;
+    }
+    for (size_t i = 0; i < v.size(); ++i)
+        v[i].state = (int)i == inUse ? L"inuse" : inUse < 0 ? L"unknown" : v[i].s.snaps > 0 ? L"extra" : L"unused";
+    return v;
+}
+static int cmdStorePartDelete(bool yes, const SpStore* pick = nullptr);
+static int cmdStorePartList() {
+    auto v = spClassify();
+    if (v.empty()) { if (g_opt.tsv) pr(L"none\n"); else pr(L"No SnapKit store partition on this PC.\n"); return 3; }
+    int unused = 0, extra = 0;
+    for (auto& c : v) {
+        if (c.state == L"unused") ++unused; if (c.state == L"extra") ++extra;
+        if (g_opt.tsv) pr(L"store\t%ls\t%d\t%lu\t%llu\t%d\t%ls\t%ls\n", c.s.guid.c_str(), c.s.disk, (unsigned long)c.s.partNo, (unsigned long long)(c.s.size >> 20), c.s.snaps, c.s.letter.c_str(), c.state.c_str());
+        else {
+            const wchar_t* en = c.state == L"inuse" ? L"IN USE (SnapKit uses this one)" : c.state == L"unused" ? L"NOT USED - no snapshots, left by an earlier install (can be removed)" :
+                                c.state == L"extra" ? L"extra store - holds snapshots, kept (not deleted)" : L"cannot tell which one is in use - nothing is removed";
+            const wchar_t* ar = c.state == L"inuse" ? L"قيد الاستخدام (يستخدمه SnapKit)" : c.state == L"unused" ? L"غير مستخدم - بلا لقطات، من تثبيت سابق (يمكن حذفه)" :
+                                c.state == L"extra" ? L"مخزن إضافي - يحتوي على لقطات، يُحتفظ به (لا يُحذف)" : L"لا يمكن معرفة أيها قيد الاستخدام - لن يُحذف شيء";
+            pr(L"SnapKit partition: disk %d, partition %lu, %ls, %d snapshot(s)%ls%ls\n  %ls\n  %ls\n", c.s.disk, (unsigned long)c.s.partNo, gb(c.s.size).c_str(), c.s.snaps,
+               c.s.letter.empty() ? L"" : L", drive ", c.s.letter.c_str(), en, ar);
+        }
+    }
+    if (!g_opt.tsv && unused) spSay(L"Remove the unused SnapKit partition and give the space back to C: -> Stores & disks, or: snapkit store-part remove-unused --yes",
+                                    L"احذف قسم SnapKit غير المستخدم وأرجع المساحة إلى C: -> المخازن والأقراص، أو: snapkit store-part remove-unused --yes");
+    return 0;
+}
+static int cmdStorePartRemoveUnused(bool yes) {
+    if (skPeMode() || !secIsAdmin()) { epr(L"ERROR: run as Administrator on the installed Windows.\n"); return 5; }
+    if (!yes) { epr(L"ERROR: add --yes (only SnapKit partitions with no snapshots that SnapKit does not use are removed).\n"); return 1; }
+    int done = 0, failed = 0;
+    for (int round = 0; round < 8; ++round) {                  // one at a time: the partition table changes after each
+        auto v = spClassify(); const SpClass* c = nullptr;
+        for (auto& x : v) if (x.state == L"unused") { c = &x; break; }
+        if (!c) break;
+        if (!listImages(c->s.guid + STORE_DIR).empty()) break;  // checked again right before
+        pr(L"Removing the unused SnapKit partition (disk %d, partition %lu, %ls, no snapshots)...\n", c->s.disk, (unsigned long)c->s.partNo, gb(c->s.size).c_str());
+        SpStore s = c->s; int rc = cmdStorePartDelete(true, &s);
+        if (rc == 0) ++done; else { ++failed; break; }
+    }
+    if (!done && !failed) spSay(L"No unused SnapKit partition - nothing removed.", L"لا يوجد قسم SnapKit غير مستخدم - لم يُحذف شيء.");
+    return failed ? 4 : 0;
+}
+static int cmdStorePartAskUnused() {
+    auto v = spClassify(); int n = 0; uint64_t bytes = 0;
+    for (auto& c : v) if (c.state == L"unused") { ++n; bytes += c.s.len; }
+    for (auto& c : v) if (c.state == L"extra") pr(L"Extra SnapKit store found (disk %d, partition %lu, %d snapshot(s)) - kept and listed, never deleted.\n", c.s.disk, (unsigned long)c.s.partNo, c.s.snaps);
+    if (!n) return 0;
+    std::wstring q = L"Found " + std::to_wstring(n) + L" unused SnapKit partition(s) (" + gb(bytes) + L", no snapshots) left by an earlier install.\n\n"
+        L"Remove the unused SnapKit partition and give the space back to C:?\nThe partition SnapKit uses and your snapshots are not touched.\n\n"
+        L"تم العثور على " + std::to_wstring(n) + L" قسم SnapKit غير مستخدم (" + gb(bytes) + L"، بلا لقطات) من تثبيت سابق.\n\n"
+        L"هل تريد حذف قسم SnapKit غير المستخدم وإرجاع المساحة إلى C:؟\nلن يُمس القسم الذي يستخدمه SnapKit ولا لقطاتك.";
+    pr(L"%ls\n", q.c_str());
+    std::wstring hook = skHookEnv(L"SK_TEST_UNUSED_ASK");          // TEST builds: yes | no
+    DWORD m = 0; bool console = GetFileType(GetStdHandle(STD_INPUT_HANDLE)) == FILE_TYPE_CHAR && GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &m);
+    int a = IDNO;
+    if (!hook.empty()) a = hook == L"yes" ? IDYES : IDNO;
+    else if (console) a = MessageBoxW(nullptr, q.c_str(), L"SnapKit", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST);
+    pr(L"Choice: %ls\n", a == IDYES ? L"remove the unused partition" : L"keep it");
+    return a == IDYES ? 10 : 0;
+}
+static int cmdStorePartDelete(bool yes, const SpStore* pick) {
     if (skPeMode() || !secIsAdmin()) { epr(L"ERROR: run as Administrator on the installed Windows.\n"); return 5; }
     if (!yes) { epr(L"ERROR: this deletes every snapshot on the hidden SnapKit partition. Add --yes.\n"); return 1; }
     auto st = spFindStores(L"");
     if (st.empty()) { spSay(L"No hidden SnapKit snapshot partition was found - nothing to delete.", L"لم يُعثر على قسم لقطات SnapKit المخفي - لا شيء للحذف."); return 3; }
-    SpStore s = st[0];
+    SpStore s = pick ? *pick : st[0];
+    if (!pick) {                                                 // uninstall /delete-snapshots: the store SnapKit uses
+        std::vector<std::wstring> g; for (auto& x : st) g.push_back(x.guid);
+        std::wstring want = st.size() > 1 ? spPreferredStore(g) : st[0].guid;
+        for (auto& x : st) if (x.guid == want) s = x;
+    }
     wchar_t win[MAX_PATH] = {0}; GetWindowsDirectoryW(win, MAX_PATH);
     if (!s.letter.empty() && towupper(s.letter[0]) == towupper(win[0])) { epr(L"ERROR: the SNAPSTORE volume is the Windows drive - not deleted.\n"); return 4; }
     // the partition in front of it (or in front of the extended partition it sits in) takes the space back
@@ -5545,12 +5669,15 @@ static int cmdStorePart(const std::vector<std::wstring>& a, bool yes) {
         return 0;
     }
     if (sub == L"delete") return cmdStorePartDelete(yes);
+    if (sub == L"list") return cmdStorePartList();
+    if (sub == L"remove-unused") return cmdStorePartRemoveUnused(yes);
+    if (sub == L"ask-unused") return cmdStorePartAskUnused();
     if (sub == L"drop-empty-extended") {                           // install.cmd: an extended partition it made, when the logical drive failed
         if (skPeMode() || !secIsAdmin() || arg1.empty()) return 5;
         int disk = diskNumberOf(normLetter(arg1)); if (disk < 0) return 4;
         return spDropEmptyExtended(disk) == 0 ? 0 : 4;
     }
-    epr(L"usage: snapkit store-part find [X:] [--tsv] | plan <X:> | reuse-note [GB] | kept | ask-uninstall | delete --yes\n");
+    epr(L"usage: snapkit store-part find [X:] [--tsv] | plan <X:> | reuse-note [GB] | kept | ask-uninstall | delete --yes | list [--tsv] | ask-unused | remove-unused --yes\n");
     return 1;
 }
 // GUI "restore the Windows drive": boot once into the SnapKit Restore entry (bcdedit /bootsequence)
@@ -6891,6 +7018,11 @@ static std::wstring snapkitBootGuid() {
     if (!readBytes(dir + L"\\bootentry.txt", b) && !readBytes(std::wstring(pf) + L"\\SnapKit\\bootentry.txt", b)) return L"";
     std::string g(b.begin(), b.end()); size_t s0 = g.find('{'), s1 = g.find('}');
     return (s0 == std::string::npos || s1 == std::string::npos || s1 < s0) ? L"" : fromUtf8(g.substr(s0, s1 - s0 + 1));
+}
+static int snapkitBootTextFor(std::wstring& text) {          // extra stores fix: 'bcdedit /enum {SnapKit Restore}' text
+    text.clear(); std::wstring g = snapkitBootGuid(); if (g.empty()) return 3;
+    std::string o; int rc = runProcess(L"\"" + spSys(L"bcdedit.exe") + L"\" /enum " + g, &o);
+    text = fromUtf8(o); return rc;
 }
 // value of one element in "bcdedit /enum <id> /v" output ("" = not set)
 static std::wstring bcdValue(const std::wstring& id, const std::wstring& name) {
