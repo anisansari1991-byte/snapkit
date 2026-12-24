@@ -91,13 +91,20 @@ for t in x86_64:64 i686:32; do
      -lole32 -loleaut32 -luuid -lbcrypt -lcrypt32 -lmpr -lwtsapi32 -lwinhttp -lws2_32 -lnetapi32
   # GUI (Win32): SnapKit.exe = 64-bit, SnapKit-x86.exe = 32-bit (not "SnapKit32": Windows names ignore case and snapkit32.exe is the engine)
   g=SnapKit; [ "$b" = 32 ] && g=SnapKit-x86
-  $a-w64-mingw32-g++ $CXXFLAGS -mwindows src/gui.cpp gui_res$b.o -o "$OUT/$g.exe" -lcomctl32 -lshell32 -lole32 -luuid
+  $a-w64-mingw32-g++ $CXXFLAGS -mwindows src/gui.cpp gui_res$b.o -o "$OUT/$g.exe" -lcomctl32 -lshell32 -lole32 -luuid -lbcrypt
   # boot restore screen (WinPE / WinRE): kernel32 + user32 + gdi32 only, no common controls / .NET
   $a-w64-mingw32-g++ $CXXFLAGS -mwindows src/bootgui.cpp boot_res$b.o -o "$OUT/skboot$b.exe"
   rm -f sk_res$b.o gui_res$b.o boot_res$b.o libzstd$b.a
-  # 0.7 anti-tamper: stamp the engine's own SHA-256 (checked at run time; sign AFTER this step)
-  python3 tools/stamp_selfhash.py "$OUT/snapkit$b.exe"
 done
+# self-repair (2026-12-24): both engines carry the build id + the hash of every other program file (window app, boot
+# screens, scripts), so a sealed copy can be checked without any new key; then the engine's own build stamp (0.7
+# anti-tamper, covers the table too). Sign AFTER this step (both hashes leave out the signature).
+BUILDID=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+python3 tools/stamp_filetab.py "$BUILDID" "$OUT/snapkit64.exe" "$OUT/snapkit32.exe" -- \
+  "SnapKit.exe=$OUT/SnapKit-x86.exe" "SnapKit-x64.exe=$OUT/SnapKit.exe" "skboot32.exe=$OUT/skboot32.exe" "skboot64.exe=$OUT/skboot64.exe" \
+  "snapshot-now.cmd=scripts/snapshot-now.cmd" "schedule-daily.cmd=scripts/schedule-daily.cmd" "uninstall.cmd=scripts/uninstall.cmd" \
+  "make-rescue-usb.cmd=scripts/make-rescue-usb.cmd" "restore-menu.cmd=winpe/restore-menu.cmd" "rescue.cmd=winpe/rescue.cmd" "restore-start.cmd=winpe/restore-start.cmd"
+for b in 64 32; do python3 tools/stamp_selfhash.py "$OUT/snapkit$b.exe"; done
 # vendor-only reset signing tool (never shipped to customers)
 x86_64-w64-mingw32-g++ $CXXFLAGS tools/skreset/skreset.cpp src/sk_crypto.cpp -o "$OUT/skreset.exe" -lbcrypt -lcrypt32
 # vendor / distributor licence tool (credit packs + activation keys; never shipped to customers, not in setup)

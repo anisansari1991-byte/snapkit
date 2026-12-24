@@ -129,6 +129,7 @@ $dr = Run "$ip\snapkit64.exe" @('cert-clean', '--dryrun')
 Result 'sec7: cert-clean --dryrun finds every copy and changes nothing' ($dr.code -eq 0 -and $ourCopies -ge 5 -and ([regex]::Matches($dr.out, 'found in')).Count -eq $ourCopies -and $dr.out -match 'CurrentUser' -and $dr.out -match [regex]::Escape($fakeSid) -and @(TrustedAnywhere $thumb).Count -eq $n) "found=$(([regex]::Matches($dr.out, 'found in')).Count)"
 
 # ---- C. upgrade from a PC with the old certificate trusted + old files
+Run "$ip\snapkit64.exe" @('progfiles', 'unlock') | Out-Null   # self-repair (2026-12-24): the program folder is locked after setup
 Copy-Item $cer "$ip\SnapKit.cer" -Force
 "@echo off`r`ncertutil -addstore -f Root `"%~dp0SnapKit.cer`"`r`n" | Set-Content "$ip\trust-cert.cmd" -Encoding ascii
 Baseline

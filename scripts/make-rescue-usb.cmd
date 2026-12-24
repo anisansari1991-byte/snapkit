@@ -48,8 +48,10 @@ for %%L in (R Q P O N M L K J I H) do if not exist %%L:\ (if not defined RL (set
 set SPLIT=
 if %SIZE_MB% GEQ 16000 set SPLIT=1
 
-rem sec fix 2: diskpart script next to this script (the admin-only SnapKit program folder), random name, not in %TEMP%
-set DP=%~dp0sk_usb_dp_%RANDOM%%RANDOM%.txt
+rem sec fix 2: diskpart script in an admin-only folder, random name, not in %TEMP%. Self-repair (2026-12-24): the program
+rem folder is read-only now, so %ProgramData%\SnapKit (SYSTEM + Administrators only, sec fix 1)
+if not exist "%ProgramData%\SnapKit\" mkdir "%ProgramData%\SnapKit"
+set DP=%ProgramData%\SnapKit\sk_usb_dp_%RANDOM%%RANDOM%.txt
 if exist "%DP%" del /f /q "%DP%"
 (
  echo select disk %DISK%

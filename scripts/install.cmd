@@ -121,6 +121,9 @@ exit /b 7
 :partok
 
 rem --- 2. copy program + WinPE restore system ----------------------------
+rem self-repair (2026-12-24): an installed SnapKit has a locked program folder (owner SYSTEM, read + run only) - the new
+rem engine takes it over for this install; step 10 locks it again
+if exist "%ProgramFiles%\SnapKit\" "%HERE%%EXE%" progfiles unlock --dir "%ProgramFiles%\SnapKit" >nul 2>&1
 mkdir "%ProgramFiles%\SnapKit" 2>nul
 copy /y "%HERE%snapkit32.exe" "%ProgramFiles%\SnapKit\" >nul
 copy /y "%HERE%snapkit64.exe" "%ProgramFiles%\SnapKit\" >nul
@@ -241,6 +244,10 @@ rem --- 8. weekly verify + daily disk health check (Task Scheduler, SYSTEM, low 
 "%ProgramFiles%\SnapKit\%EXE%" schedule health daily 12:30 >nul || echo WARNING: disk health task not registered.
 rem --- 9. office console agent (sec fix 13): OFF until "Allow an office console" is pressed; an update keeps it on only while a console is paired
 "%ProgramFiles%\SnapKit\%EXE%" agent refresh >nul || echo WARNING: office console agent state not checked.
+rem --- 10. self-repair (2026-12-24): sealed clean copies of the program files (hidden SnapKit partition + %ProgramData%),
+rem      then the program folder is locked: owner SYSTEM, Administrators + Users read + run only
+"%ProgramFiles%\SnapKit\%EXE%" progfiles seal || echo WARNING: the sealed copies of the program files were not made - SnapKit cannot repair itself.
+"%ProgramFiles%\SnapKit\%EXE%" progfiles lock >nul || echo WARNING: the SnapKit program folder could not be locked.
 echo.
 echo Installed. Boot menu now shows "SnapKit Restore" for 5 seconds at every start.
 if defined FIRSTFAIL exit /b 5

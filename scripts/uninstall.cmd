@@ -26,6 +26,12 @@ if not defined DELSNAP (
     if errorlevel 10 set DELSNAP=1
   )
 )
+rem self-repair (2026-12-24): the sealed copies of the program files go, and the locked program folder (owner SYSTEM, read +
+rem run only) is opened again so it can be removed at the end (without the engine: icacls takes it back for Administrators)
+if exist "%EXE%" "%EXE%" progfiles unseal >nul 2>&1
+if exist "%EXE%" "%EXE%" progfiles unlock >nul 2>&1
+if not exist "%EXE%" icacls "%ProgramFiles%\SnapKit" /setowner *S-1-5-32-544 /t /c /q >nul 2>&1
+if not exist "%EXE%" icacls "%ProgramFiles%\SnapKit" /reset /t /c /q >nul 2>&1
 set GUID=
 if exist "%ProgramFiles%\SnapKit\bootentry.txt" set /p GUID=<"%ProgramFiles%\SnapKit\bootentry.txt"
 if defined GUID bcdedit /delete %GUID%

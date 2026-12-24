@@ -139,6 +139,7 @@ $okStamp = (ScStamp "$sc\old\snapkit64.exe") -and (ScStamp "$sc\old\snapkit32.ex
 $o1 = Run "$sc\old\snapkit64.exe" @('license', 'status', '--tsv')
 Result 'sc D0: "older build" = a different engine with its own valid stamp (passes its self-check)' ($okStamp -and (ScState $o1.out) -eq 'trial') "$(ScState $o1.out)"
 $env:SK_LIC_TEST_BYPASS = '1'
+Run $ipe @('progfiles', 'unlock') | Out-Null   # self-repair (2026-12-24): the program folder is locked after setup
 Copy-Item "$sc\old\snapkit64.exe" $ipe -Force; Copy-Item "$sc\old\snapkit32.exe" $ipe32 -Force
 $r = Run 'cmd.exe' @('/c', "$ip\uninstall.cmd", '/keep') $null 600
 $r = ScSetup $ini 'd1'

@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include "sk_progfiles.h"   // self-repair (2026-12-24): unlock / lock the program folder around an update
 #include <map>
 #include <cstdarg>
 #include <cstdlib>
@@ -1592,6 +1593,11 @@ static int doUpdate(wstring dir) {
         if (!ok) { wprintf(L"  ! %ls is a link or is not owned by an administrator (%ls) - not updated.\n", dir.c_str(), who.c_str()); return 13; }
     }
     Sleep(1500);   // let the engine that started this update exit
+    // self-repair (2026-12-24): the program folder is locked (owner SYSTEM, Administrators + Users read + run only). It is
+    // taken over (SeRestore / SeTakeOwnership) while the files are replaced, then sealed copies are made and it is locked
+    // again - also when the update stops (the old files are put back first).
+    skpf::unlockProgramDir(dir);
+    struct Relock { wstring d; ~Relock() { int bad = skpf::lockProgramDir(d); if (bad) wprintf(L"  ! the program folder could not be locked again (%d item(s)) - SnapKit locks it at its next check.\n", bad); } } relock{dir};
     struct F { int id; const wchar_t* name; bool always; } files[] = {
         {IDR_SNAPKIT32, L"snapkit32.exe", true}, {IDR_SNAPKIT64, L"snapkit64.exe", true}, {IDR_GUI, L"SnapKit.exe", true},
         {IDR_SNAPNOW, L"snapshot-now.cmd", false}, {IDR_DAILY, L"schedule-daily.cmd", false}, {IDR_UNINSTALL, L"uninstall.cmd", false},
@@ -1642,6 +1648,10 @@ static int doUpdate(wstring dir) {
     }
     // sec fix 1: an update from 0.7 or older locks %ProgramData%\SnapKit + every store and re-wraps old secrets now
     run(L"\"" + dir + (g_os64 ? L"\\snapkit64.exe" : L"\\snapkit32.exe") + L"\" secure", nullptr, false);
+    {   // self-repair: sealed clean copies of the new program files (hidden SnapKit partition + %ProgramData%\SnapKit-Sealed)
+        DWORD src = run(L"\"" + dir + (g_os64 ? L"\\snapkit64.exe" : L"\\snapkit32.exe") + L"\" progfiles seal");
+        if (src) wprintf(L"  ! the sealed copies of the program files could not all be made (code %lu) - SnapKit cannot repair itself until the next update.\n", src);
+    }
     wprintf(L"SnapKit is updated to %ls (%zu files). Snapshots, settings and the licence were not touched.\n", SETUP_VER, done.size());
     // sec fix 9: the restore system (boot entry "SnapKit Restore") gets the new engine and menus too; on any failure the
     // old one stays in place and keeps working (exit 14: program updated, restore system not)
