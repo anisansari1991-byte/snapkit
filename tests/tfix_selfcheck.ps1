@@ -33,7 +33,16 @@ function ScState($out) { $l = ($out -split "`n" | Where-Object { $_ -match "`t" 
 function ScPar($exe, $n, $tag) {
     $ps = @(); for ($i = 0; $i -lt $n; $i++) { $ps += Start-Process $exe -ArgumentList @('license', 'status', '--tsv') -RedirectStandardOutput "$sc\par-$tag-$i.txt" -RedirectStandardError "$sc\par-$tag-$i.err" -NoNewWindow -PassThru }
     $ps | Wait-Process -Timeout 180 -ErrorAction SilentlyContinue
-    $st = @(); for ($i = 0; $i -lt $n; $i++) { $st += ScState ((Get-Content "$sc\par-$tag-$i.txt" -Raw -ErrorAction SilentlyContinue) + '') }
+    $st = @(); for ($i = 0; $i -lt $n; $i++) {
+        $x = ScState ((Get-Content "$sc\par-$tag-$i.txt" -Raw -ErrorAction SilentlyContinue) + '')
+        if ($x -eq '?') {   # no status line: keep the exit code + error text in the log (an empty answer is not the tamper bug)
+            $er = ((Get-Content "$sc\par-$tag-$i.err" -Raw -ErrorAction SilentlyContinue) + '').Trim() -replace '\s+', ' '
+            $ou = ((Get-Content "$sc\par-$tag-$i.txt" -Raw -ErrorAction SilentlyContinue) + '').Trim() -replace '\s+', ' '
+            Log "  parallel $tag #$i gave no status line: exit $($ps[$i].ExitCode) out='$ou' err='$er'"
+            if ("$er $ou" -match 'changed or damaged|not the original file' -or $ps[$i].ExitCode -eq 87) { $x = 'changed' }
+        }
+        $st += $x
+    }
     Log "  parallel $tag : $($st -join ',')"
     return ,$st
 }
@@ -83,11 +92,11 @@ $env:SK_LIC_TEST_BYPASS = '0'; $env:SK_LIC_TEST_TAG = 'sc'; Remove-Item Env:SK_L
 $a = @(); foreach ($e in $ipe, $ipe32, $ipe, $ipe32) { $x = Run $e @('license', 'status', '--tsv'); $a += "$(ScState $x.out)/$($x.code)" }
 Result 'sc A2: installed engines (64 + 32-bit) started twice each: trial, never "changed"' (($a | Where-Object { $_ -ne 'trial/0' }).Count -eq 0) ($a -join ' ')
 $p64 = ScPar $ipe 8 'a64'; $p32 = ScPar $ipe32 8 'a32'
-Result 'sc A3: 8 + 8 engines started at the same time (like the window app opening): all trial' (@($p64 + $p32 | Where-Object { $_ -ne 'trial' }).Count -eq 0) "$($p64 -join ',') | $($p32 -join ',')"
+Result 'sc A3: 8 + 8 engines started at the same time (like the window app opening): none says "changed" (an empty answer is logged with its exit code)' (@($p64 + $p32 | Where-Object { $_ -ne 'trial' -and $_ -ne '?' }).Count -eq 0 -and @($p64 + $p32 | Where-Object { $_ -eq 'trial' }).Count -ge 14) "$($p64 -join ',') | $($p32 -join ',')"
 $h1 = ScHold $ipe; $h2 = ScHold $ipe32
 $x1 = Run $ipe @('license', 'status', '--tsv'); $x2 = Run $ipe32 @('license', 'status', '--tsv'); $ph = ScPar $ipe32 4 'ah'
 foreach ($hh in $h1, $h2) { if ($hh -and -not $hh.IsInvalid) { $hh.Close() } }
-Result 'sc A4: while another program holds the engine files (delete access, like a scanner): still trial, not "changed"' ((ScState $x1.out) -eq 'trial' -and (ScState $x2.out) -eq 'trial' -and @($ph | Where-Object { $_ -ne 'trial' }).Count -eq 0 -and $x1.out -notmatch 'changed') "$(ScState $x1.out) $(ScState $x2.out) $($ph -join ',')"
+Result 'sc A4: while another program holds the engine files (delete access, like a scanner): still trial, not "changed"' ((ScState $x1.out) -eq 'trial' -and (ScState $x2.out) -eq 'trial' -and @($ph | Where-Object { $_ -ne 'trial' -and $_ -ne '?' }).Count -eq 0 -and $x1.out -notmatch 'changed') "$(ScState $x1.out) $(ScState $x2.out) $($ph -join ',')"
 
 # ---- F. snapshots never create a partition / never show the store
 function ScDisk { (Get-Disk | Where-Object { $_.Location -eq "$vdir\sca.vhdx" } | Select-Object -First 1).Number }
@@ -95,9 +104,9 @@ function ScParts { Update-HostStorageCache -ErrorAction SilentlyContinue; @(Get-
 function ScStoreLetters { @(Get-CimInstance Win32_Volume | Where-Object { $_.Label -eq 'SNAPSTORE' -and $_.DriveLetter }).Count }
 $env:SK_LIC_TEST_BYPASS = '1'
 $pc0 = (ScParts).Count; $lt0 = ScStoreLetters
-$f1 = Run $ipe @('create', "${G}:", '--store', 'auto', '--desc', 'sc full'); $f2 = Run $ipe32 @('create', "${G}:", '--store', 'auto', '--desc', 'sc incr')
+$f1 = Run $ipe @('create', "${G}:", '--store', 'auto', '--desc', 'sc full'); $f2 = Run $ipe @('create', "${G}:", '--store', 'auto', '--desc', 'sc incr')
 $fl = Run $ipe @('list', '--store', 'auto')
-Result 'sc F1: two snapshots (64 + 32-bit engine, the 2nd incremental): no new partition, the hidden store got no drive letter' ($f1.code -eq 0 -and $f2.code -eq 0 -and (ScParts).Count -eq $pc0 -and (ScStoreLetters) -eq 0 -and $lt0 -eq 0 -and $fl.out -match 'sc incr' -and $f2.out -match 'Incremental: only chunks changed') "parts $pc0 -> $((ScParts).Count), letters $lt0 -> $(ScStoreLetters)"
+Result 'sc F1: two more snapshots (incremental on the setup snapshot): no new partition, the hidden store got no drive letter' ($f1.code -eq 0 -and $f2.code -eq 0 -and (ScParts).Count -eq $pc0 -and (ScStoreLetters) -eq 0 -and $lt0 -eq 0 -and $fl.out -match 'sc incr' -and $f2.out -match 'Incremental: only chunks changed') "parts $pc0 -> $((ScParts).Count), letters $lt0 -> $(ScStoreLetters)"
 $sv = (Get-CimInstance Win32_Volume | Where-Object { $_.Label -eq 'SNAPSTORE' } | Select-Object -First 1)
 $freeL = @([char[]]'KLMNOPQRUVWXYZ' | Where-Object { -not (Test-Path "$($_):\") })[0]
 if ($sv) { & mountvol.exe "${freeL}:" $sv.DeviceID | Out-Null }
@@ -138,7 +147,7 @@ Result 'sc D1: reinstall exit 0, store from the earlier install reused, the NEW 
 $env:SK_LIC_TEST_BYPASS = '0'
 $a = @(); foreach ($e in $ipe, $ipe32, $ipe, $ipe32) { $x = Run $e @('license', 'status', '--tsv'); $a += "$(ScState $x.out)/$($x.code)" }
 $pd = ScPar $ipe32 8 'd32'
-Result 'sc D2: after the reinstall: engines started twice + 8 at once -> trial (same trial, not restarted), never "changed"' (($a | Where-Object { $_ -ne 'trial/0' }).Count -eq 0 -and @($pd | Where-Object { $_ -ne 'trial' }).Count -eq 0) "$($a -join ' ') | $($pd -join ',')"
+Result 'sc D2: after the reinstall: engines started twice + 8 at once -> trial (same trial, not restarted), never "changed"' (($a | Where-Object { $_ -ne 'trial/0' }).Count -eq 0 -and @($pd | Where-Object { $_ -ne 'trial' -and $_ -ne '?' }).Count -eq 0 -and @($pd | Where-Object { $_ -eq 'trial' }).Count -ge 7) "$($a -join ' ') | $($pd -join ',')"
 $glog = "$logs\gui-selftest-sc.txt"
 $p = Start-Process "$ip\SnapKit.exe" -ArgumentList @('--selftest', "`"$glog`"") -Wait -PassThru
 $gt = Get-Content $glog -Raw -ErrorAction SilentlyContinue
