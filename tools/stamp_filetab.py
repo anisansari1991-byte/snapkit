@@ -28,6 +28,22 @@ a = sys.argv[1:]
 build = bytes.fromhex(a[0]); assert len(build) == 16
 sep = a.index("--"); engines = a[1:sep]; files = a[sep + 1:]
 assert 0 < len(files) <= MAXN
+# New 4 real PC fix: the window app carries the same build id (slot "SKGUIBUILD-V1" in gui.cpp, read from memory), so a
+# window app whose file a virus changed still picks the sealed engine of its own build. Written BEFORE its hash is taken.
+GUIMARK = b"SKGUIBUILD-V1\0\0\0"
+done = set()
+for nf in files:
+    name, path = nf.split("=", 1)
+    if not name.lower().endswith(".exe") or path in done: continue
+    done.add(path)
+    g = bytearray(open(path, "rb").read())
+    n = g.count(GUIMARK + b"\0" * 16)
+    if n == 0: continue
+    if n != 1: sys.exit(f"{path}: expected exactly one empty window app build id slot, found {n}")
+    at = g.find(GUIMARK + b"\0" * 16)
+    g[at + 16:at + 32] = build
+    open(path, "wb").write(g)
+    print(f"build id in {path}: {build.hex()[:8]}...")
 tab = bytearray(HEAD + ENTRY * MAXN)
 tab[0:16] = MARK; tab[16:32] = build; struct.pack_into("<I", tab, 32, len(files))
 for i, nf in enumerate(files):

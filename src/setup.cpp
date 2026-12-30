@@ -445,6 +445,20 @@ static bool recheck(const std::vector<Payload>& list, const wchar_t* when) {
     }
     return true;
 }
+// New 4 real PC fix (self-repair): a virus changed SnapKit.exe + snapkit64.exe right after they were copied into the program
+// folder, so sealing from the installed files refused them ("2 refused"). The sealed copies are now made from THIS setup's
+// own embedded files: written straight from the resources into <work>\seal as <name>.sealed (not .exe, so a file infector
+// that looks for programs skips them), each read back and checked against the copy inside SnapKitSetup.exe. The engine then
+// checks every one against its build's file table again before it seals it ("progfiles seal --from <work>\seal").
+static bool stageSealed(const wstring& seal) {
+    CreateDirectoryW(seal.c_str(), nullptr);   // inside the private work folder: SYSTEM + Administrators only
+    struct { int id; const wchar_t* name; } f[] = {
+        {IDR_SNAPKIT32, L"snapkit32.exe"}, {IDR_SNAPKIT64, L"snapkit64.exe"}, {IDR_GUI, L"SnapKit.exe"}, {IDR_SNAPNOW, L"snapshot-now.cmd"},
+        {IDR_DAILY, L"schedule-daily.cmd"}, {IDR_UNINSTALL, L"uninstall.cmd"}, {IDR_MAKEUSB, L"make-rescue-usb.cmd"} };
+    int n = 0;
+    for (auto& x : f) if (extractChecked(x.id, seal + L"\\" + x.name + L".sealed", nullptr)) ++n;
+    return n == (int)(sizeof(f) / sizeof(f[0]));
+}
 // copy a file the admin put next to SnapKitSetup.exe (boot.wim / boot.sdi) into the work folder. The source is opened
 // once (no link followed, nobody may write, delete or rename it meanwhile), its owner must be trusted, and the copy is
 // read from that same open handle, so it cannot be swapped between the check and the copy.
@@ -1602,7 +1616,7 @@ static int doUpdate(wstring dir) {
     // taken over (SeRestore / SeTakeOwnership) while the files are replaced, then sealed copies are made and it is locked
     // again - also when the update stops (the old files are put back first).
     skpf::unlockProgramDir(dir);
-    struct Relock { wstring d; ~Relock() { int bad = skpf::lockProgramDir(d); if (bad) wprintf(L"  ! the program folder could not be locked again (%d item(s)) - SnapKit locks it at its next check.\n", bad); } } relock{dir};
+    struct Relock { wstring d; ~Relock() { std::wstring why; if (!skpf::lockProgramDirChecked(d, why)) wprintf(L"  ! the program folder could not be locked again (%ls) - SnapKit locks it at its next check.\n", why.c_str()); } } relock{dir};
     struct F { int id; const wchar_t* name; bool always; } files[] = {
         {IDR_SNAPKIT32, L"snapkit32.exe", true}, {IDR_SNAPKIT64, L"snapkit64.exe", true}, {IDR_GUI, L"SnapKit.exe", true},
         {IDR_SNAPNOW, L"snapshot-now.cmd", false}, {IDR_DAILY, L"schedule-daily.cmd", false}, {IDR_UNINSTALL, L"uninstall.cmd", false},
@@ -1653,8 +1667,18 @@ static int doUpdate(wstring dir) {
     }
     // sec fix 1: an update from 0.7 or older locks %ProgramData%\SnapKit + every store and re-wraps old secrets now
     run(L"\"" + dir + (g_os64 ? L"\\snapkit64.exe" : L"\\snapkit32.exe") + L"\" secure", nullptr, false);
-    {   // self-repair: sealed clean copies of the new program files (hidden SnapKit partition + %ProgramData%\SnapKit-Sealed)
-        DWORD src = run(L"\"" + dir + (g_os64 ? L"\\snapkit64.exe" : L"\\snapkit32.exe") + L"\" progfiles seal");
+    {   // self-repair: sealed clean copies of the new program files (hidden SnapKit partition + %ProgramData%\SnapKit-Sealed).
+        // New 4 real PC fix: from this setup's own copy (a virus may change the files just written), by an engine unpacked into
+        // a private admin-only folder; copies of another build left in any sealed place are replaced.
+        wstring eng = dir + (g_os64 ? L"\\snapkit64.exe" : L"\\snapkit32.exe"), from;
+        wstring werr; if (g_work.empty()) makeWorkDir(werr);
+        if (!g_work.empty()) {
+            wstring seal = g_work + L"\\seal";
+            if (stageSealed(seal)) from = L" --from \"" + seal + L"\"";
+            wstring weng = g_work + (g_os64 ? L"\\snapkit64.exe" : L"\\snapkit32.exe");
+            if (extractChecked(g_os64 ? IDR_SNAPKIT64 : IDR_SNAPKIT32, weng, nullptr)) eng = weng;
+        }
+        DWORD src = run(L"\"" + eng + L"\" progfiles seal --dir \"" + dir + L"\"" + from);
         if (src) wprintf(L"  ! the sealed copies of the program files could not all be made (code %lu) - SnapKit cannot repair itself until the next update.\n", src);
     }
     wprintf(L"SnapKit is updated to %ls (%zu files). Snapshots, settings and the licence were not touched.\n", SETUP_VER, done.size());
@@ -2202,6 +2226,11 @@ int wmain(int argc, wchar_t** argv) {
         {IDR_RESCUE, L"rescue.cmd"}, {IDR_MAKEUSB, L"make-rescue-usb.cmd"}, {IDR_GUI, L"SnapKit.exe"} };
     for (auto& f : files) if (!extractChecked(f.id, work + L"\\" + f.name)) { wprintf(L"  ! could not unpack %ls\n", f.name); pauseI(); return finish(2); }
     wprintf(L"  %zu files unpacked and checked (SHA-256 = the copy inside SnapKitSetup.exe).\n", g_payloads.size());
+    {   // New 4 real PC fix: the sealed copies come from this setup's own files (install.cmd step 10 reads SK_SEAL_SRC)
+        wstring seal = work + L"\\seal";
+        if (stageSealed(seal)) SetEnvironmentVariableW(L"SK_SEAL_SRC", seal.c_str());
+        else wprintf(L"  ! the clean copies for self-repair could not be prepared - SnapKit seals the installed files instead.\n");
+    }
 
     // ---- 2. restore system ------------------------------------------------------------
     wstring wim, sdi;
@@ -2295,6 +2324,13 @@ int wmain(int argc, wchar_t** argv) {
         }
     }
 
+    {   // New 4 real PC fix: one last program-file check with the engine from the private folder - a file a virus changed
+        // after it was sealed is put back now, a missing sealed copy is made again (only from an original), the folder is
+        // locked again. Shown only when something was found.
+        wstring o, weng = work + L"\\" + exeName;
+        DWORD prc = run(L"\"" + (exists(weng) ? weng : skdir + L"\\" + exeName) + L"\" progfiles check --repair --dir \"" + skdir + L"\"", &o, false);
+        if (prc != 0) wprintf(L"%ls", o.c_str());
+    }
     cleanupWork();   // sec fix 2: the whole private folder goes (finish() does this too after any failure)
     if (firstFailed) {
         sayEnAr(L"\n  SnapKit is installed and works, but has no snapshot yet. Open SnapKit and press \"Take snapshot now\".\n"

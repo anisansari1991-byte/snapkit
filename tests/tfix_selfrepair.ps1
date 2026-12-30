@@ -16,6 +16,16 @@
 #  F. restore system copy (simulated WinPE): repaired for this start from the sealed copy, told to refresh the image
 #  G. two SnapKit partitions + full uninstall (/keep): uninstall works with the locked folder (folder + sealed copies gone),
 #     "store-part find" (what a reinstall reuses) names the partition WITH the snapshots (gap from New 3)
+# New 4 real PC fix (Win10 1809 32-bit, a virus re-infecting files; 2026-12-30):
+#  A0. a virus-like change of SnapKit.exe + snapkit64.exe right AFTER setup copied them: setup still seals all 7 files (from
+#      its own copy, = the originals) and puts both back before it ends
+#  L.  program folder not locked -> status says why ("lock no" said nothing); check --repair locks it again
+#  V.  Windows error 225 (antivirus blocks the file): own state + plain EN + AR message, exit 94; --repair replaces it
+#  C6. the window app ITSELF changed + the engine changed (the real PC): the window app still repairs the engine (build id
+#      from memory, not the hash of its own changed file), the engine then repairs the window app
+#  S.  a stale sealed copy of ANOTHER build in the store: every place is tried, reasons of all places kept, the next check /
+#      seal replaces the stale copy with this build's
+#  D4-D5. a missing sealed copy is made again only from originals; one final message (never "repaired" + "could not repair")
 Log "---- self-repair: changed program files are put back from the sealed copies ----"
 $sr = "$vdir\sr"; Remove-Item $sr -Recurse -Force -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Force "$sr\s", "$sr\pe" | Out-Null
 $ip = "$env:ProgramFiles\SnapKit"; $ipe = "$ip\snapkit64.exe"; $ipe32 = "$ip\snapkit32.exe"; $igui = "$ip\SnapKit.exe"
@@ -90,7 +100,11 @@ New-Item -ItemType Directory -Force "${G}:\data" | Out-Null
 Get-ChildItem "$env:WINDIR\System32\*.exe" | Select-Object -First 20 | Copy-Item -Destination "${G}:\data" -ErrorAction SilentlyContinue
 "[SnapKit]`r`nProtect=$G`r`nStore=hidden`r`nStoreGB=2`r`nDailyTime=none`r`n" | Set-Content "$sr\a.ini" -Encoding ascii
 $env:SK_LIC_TEST_BYPASS = '1'
+$env:SK_PF_TEST_INFECT = 'SnapKit.exe,snapkit64.exe'   # New 4 real PC: a virus changes the installed files right before they are sealed
 $r = Run "$sr\s\SnapKitSetup.exe" @('/silent', '/config', "$sr\a.ini", '/log', "$logs\sr-a.log") $null 1200
+Remove-Item Env:SK_PF_TEST_INFECT
+$pl0 = Get-Content "$env:ProgramData\SnapKit\progfiles.log" -Raw -ErrorAction SilentlyContinue
+Result 'sr A0: SnapKit.exe + snapkit64.exe changed right after setup copied them: all 7 program files still sealed (from setup''s own copy, none refused), both put back before setup ended' ($r.out -match '\[test\] SnapKit.exe changed right before sealing' -and $r.out -notmatch 'is NOT sealed' -and $pl0 -match 'sealed clean copies of 7 program files in 2 place\(s\) \(7 from setup''s own copy\)' -and $pl0 -notmatch 'refused' -and (SrHash $igui) -eq $HGUI -and (SrHash $ipe) -eq $H64) "exit $($r.code) gui=$((SrHash $igui) -eq $HGUI) e64=$((SrHash $ipe) -eq $H64)"
 Result 'sr A1: fresh install exit 0, engines + window app installed, sealed copies made' ($r.code -eq 0 -and (Test-Path $ipe) -and (Test-Path $ipe32) -and (Test-Path $igui) -and $r.out -match 'Sealed clean copies of \d+ program files') "exit $($r.code)"
 $man = Get-Content "$pds\manifest.txt" -Raw -ErrorAction SilentlyContinue
 $sealedOk = (Test-Path "$pds\snapkit64.exe.sealed") -and (SrHash "$pds\snapkit64.exe.sealed") -eq $H64 -and (SrHash "$pds\snapkit32.exe.sealed") -eq $H32 -and (SrHash "$pds\SnapKit.exe.sealed") -eq $HGUI -and (Test-Path "$pds\uninstall.cmd.sealed")
@@ -107,6 +121,23 @@ $glog = "$logs\gui-selftest-sr.txt"
 $p = Start-Process $igui -ArgumentList @('--selftest', "`"$glog`"") -Wait -PassThru
 $gt = Get-Content $glog -Raw -ErrorAction SilentlyContinue
 Result 'sr A6: installed window app (locked folder) selftest passes, self-repair strings EN + AR + About status line' ($p.ExitCode -eq 0 -and $gt -match '\b0 failure' -and $gt -match 'PASS  self-repair: notice EN \+ AR') "exit $($p.ExitCode)"
+Result 'sr A7: window app: readable log lines, one final message for the real PC output, antivirus message, build id (selftest)' ($gt -match 'PASS  self-repair: log panel = one plain line' -and $gt -match 'PASS  self-repair: real PC result -> one message' -and $gt -match 'PASS  self-repair: antivirus block' -and $gt -match 'PASS  self-repair: Arabic final message' -and $gt -match 'PASS  self-repair: this window app carries its build id') ''
+
+# ---- L. folder lock missing -> reported with the reason, check --repair locks it again
+Run $ipe @('progfiles', 'unlock') | Out-Null
+$l0 = Run $ipe @('progfiles', 'status', '--tsv'); $l0h = Run $ipe @('progfiles', 'status')
+$l1 = Run $ipe32 @('progfiles', 'check', '--repair', '--tsv')
+$pll = Get-Content "$env:ProgramData\SnapKit\progfiles.log" -Raw -ErrorAction SilentlyContinue
+Result 'sr L1: folder not locked -> status says why (lock no + owner / who may change it), EN text' ($l0.out -match "lock`tno`t[^`r`n]*(owner is|may change files)" -and $l0h.out -match 'Program folder locked: NO - ') ($l0.out -split "`n" | Where-Object { $_ -match '^lock' })
+Result 'sr L2: check --repair locks it again (lock yes, locked again; owner SYSTEM, Administrators read only; logged)' ($l1.code -eq 0 -and $l1.out -match "lock`tyes`tlocked again" -and (SrAclOwner $ip) -match 'SYSTEM' -and -not (SrAdminsWrite $ip) -and $pll -match 'was not locked .* - locked again') "exit $($l1.code)"
+
+# ---- V. Windows error 225: the antivirus blocks a program file (test hook = what Defender did on the real PC)
+$env:SK_PF_TEST_BLOCK = 'snapkit64.exe'
+$v1 = Run $ipe32 @('progfiles', 'status', '--tsv'); $v2 = Run $ipe32 @('progfiles', 'status')
+$v3 = Run $ipe32 @('progfiles', 'check', '--repair', '--tsv')
+Remove-Item Env:SK_PF_TEST_BLOCK
+Result 'sr V1: error 225 -> state blocked + "Your antivirus blocked this file ... SnapKitSetup.exe /update", exit 94, EN + AR, no "could not repair" text' ($v1.code -eq 94 -and $v1.out -match "file`tsnapkit64.exe`tblocked`tYour antivirus blocked this file because it may be infected\. Scan the PC, then run SnapKitSetup\.exe /update\." -and $v2.out -match 'Your antivirus blocked this file' -and $v2.out -match 'مكافحة الفيروسات' -and $v2.out -notmatch 'could not repair it' -and $v2.out -notmatch 'and repaired it') "exit $($v1.code)"
+Result 'sr V2: check --repair puts the blocked file back from the sealed copy (exit 90, row repaired, file = original)' ($v3.code -eq 90 -and $v3.out -match "file`tsnapkit64.exe`trepaired" -and (SrHash $ipe) -eq $H64) "exit $($v3.code)"
 
 # ---- B. infected-like engines repair themselves at the next start
 $env:SK_LIC_TEST_BYPASS = '0'; $env:SK_LIC_TEST_TAG = 'sr'
@@ -138,6 +169,9 @@ $hUn = SrHash "$ip\uninstall.cmd"
 SrTamper "$ip\uninstall.cmd" { Add-Content "$ip\uninstall.cmd" "`r`ncertutil -addstore Root evil.cer`r`n" } | Out-Null
 $c3 = Run $ipe @('progfiles', 'check', '--repair', '--tsv')
 Result 'sr C3: a changed script (uninstall.cmd) is put back too' ($c3.code -eq 90 -and $c3.out -match "file`tuninstall.cmd`trepaired" -and (SrHash "$ip\uninstall.cmd") -eq $hUn) "exit $($c3.code)"
+SrTamper "$ip\snapshot-now.cmd" { Add-Content "$ip\snapshot-now.cmd" "`r`nrem changed`r`n" } | Out-Null
+$c3h = Run $ipe @('progfiles', 'check', '--repair')
+Result 'sr C3b: check (window text): one line per file + ONE final message: repaired notice EN + AR, no "could not repair"' ($c3h.code -eq 90 -and $c3h.out -match 'snapshot-now\.cmd\s+repaired' -and $c3h.out -match 'and repaired it\. Please scan this PC' -and $c3h.out -match 'غالباً فيروس' -and $c3h.out -notmatch 'could not repair') "exit $($c3h.code)"
 SrTamper $ipe32 { SrInfect $ipe32 } | Out-Null
 $env:SK_PF_REPAIRED = '1'; $env:SK_PF_TEST_HOLD = '40'
 $held = Start-Process $ipe32 -ArgumentList @('about') -PassThru -WindowStyle Hidden
@@ -149,6 +183,54 @@ Result 'sr C4: a changed engine that is RUNNING (in use) is renamed aside and re
 $held | Wait-Process -Timeout 90 -ErrorAction SilentlyContinue
 $c5 = Run $ipe @('progfiles', 'check', '--repair', '--tsv')
 Result 'sr C5: when the old copy has ended, the next check removes the renamed damaged copy' ($c5.code -eq 0 -and @(Get-ChildItem $ip -Filter '*.damaged-*' -Force -ErrorAction SilentlyContinue).Count -eq 0) "exit $($c5.code)"
+# C6 = the real PC: the window app file is changed too ("another SnapKit build than this window app" -> code 91 before)
+SrTamper $igui { SrInfect $igui } | Out-Null; SrTamper $ipe { SrInfect $ipe } | Out-Null
+$tl6 = "$logs\gui-progfiles-sr6.txt"
+$p = Start-Process $igui -ArgumentList @('--test-progfiles', "`"$tl6`"") -Wait -PassThru
+$t6 = Get-Content $tl6 -Raw -ErrorAction SilentlyContinue
+Log "  changed window app start check: $($t6 -replace "`r?`n", ' | ')"
+Result 'sr C6: changed WINDOW APP + changed engine (real PC): window app still repairs the engine (its build id, not its file), engine repairs the window app, one final repaired message' ($p.ExitCode -eq 0 -and $t6 -match 'gui-engine=1' -and $t6 -notmatch 'another SnapKit build' -and $t6 -match "file`tSnapKit.exe`trepaired" -and $t6 -match 'final=SnapKit found that one of its program files' -and $t6 -notmatch 'final=[^\r\n]*could not' -and $t6 -match 'log=  snapkit32.exe: OK' -and (SrHash $ipe) -eq $H64 -and (SrHash $igui) -eq $HGUI) "exit $($p.ExitCode)"
+
+# ---- S. a stale sealed copy of ANOTHER SnapKit build in the store (left from an earlier install)
+function SrWrongBuild($src, $dst) {   # same engine, other build id in its file table, build stamp made valid again
+    $b = [IO.File]::ReadAllBytes($src); $enc = [Text.Encoding]::GetEncoding(28591); $s = $enc.GetString($b)
+    $t = $s.IndexOf('SKFILETAB-V1'); $m = $s.IndexOf('SKSELFHASH-V1')
+    $b[$t + 16] = $b[$t + 16] -bxor 0xFF
+    $pe = [BitConverter]::ToUInt32($b, 0x3C); $opt = $pe + 24; $magic = [BitConverter]::ToUInt16($b, $opt)
+    $sec = $opt + $(if ($magic -eq 0x20B) { 112 } else { 96 }) + 32
+    $cert = [BitConverter]::ToUInt32($b, $sec); $end = if ($cert -gt 0 -and $cert -le $b.Length) { $cert } else { $b.Length }
+    $g = [byte[]]$b.Clone(); for ($i = 0; $i -lt 4; $i++) { $g[$opt + 64 + $i] = 0 }; for ($i = 0; $i -lt 8; $i++) { $g[$sec + $i] = 0 }; for ($i = 0; $i -lt 32; $i++) { $g[$m + 16 + $i] = 0 }
+    $h = [Security.Cryptography.SHA256]::Create().ComputeHash($g, 0, $end); [Array]::Copy($h, 0, $b, $m + 16, 32)
+    [IO.File]::WriteAllBytes($dst, $b)
+    return ($t -gt 0 -and $m -gt 0)
+}
+function SrStaleStore {   # the store's sealed folder gets a snapkit64.exe of another build + a manifest of that build
+    return @(SrOnStores { param($L) $f = "$L\SnapKit-Sealed"; if (-not (Test-Path "$f\manifest.txt")) { return $false }
+        & takeown.exe /f $f /a /r /d y | Out-Null; & icacls.exe $f /grant '*S-1-5-32-544:F' /t /c /q | Out-Null
+        $ok = SrWrongBuild (Join-Path $bin 'snapkit64.exe') "$f\snapkit64.exe.sealed"
+        $hs = (Get-FileHash "$f\snapkit64.exe.sealed" -Algorithm SHA256).Hash.ToLower()
+        $mt = [IO.File]::ReadAllText("$f\manifest.txt") -replace 'file=snapkit64\.exe\|[0-9a-f]{64}\|', "file=snapkit64.exe|$hs|" -replace 'build=[0-9a-f]{32}', 'build=00112233445566778899aabbccddeeff'
+        [IO.File]::WriteAllText("$f\manifest.txt", $mt); return $ok })
+}
+function SrStoreHash { return @(SrOnStores { param($L) SrHash "$L\SnapKit-Sealed\snapkit64.exe.sealed" }) }
+$st0 = SrStaleStore
+$stH = SrStoreHash
+SrTamper $ipe { SrInfect $ipe } | Out-Null
+$s1 = Run $ipe32 @('progfiles', 'check', '--repair', '--tsv')
+$plS = Get-Content "$env:ProgramData\SnapKit\progfiles.log" -Raw -ErrorAction SilentlyContinue
+$stH1 = SrStoreHash
+Result 'sr S1: stale sealed copy of ANOTHER build in the store: skipped, the place of this build repairs the engine (exit 90, file = original)' ($st0 -contains $true -and @($stH | Where-Object { $_ -ne $H64 }).Count -ge 1 -and $s1.code -eq 90 -and $s1.out -match "file`tsnapkit64.exe`trepaired" -and (SrHash $ipe) -eq $H64) "exit $($s1.code) stale=$($st0 -join ',')"
+Result 'sr S2: the same check --repair replaces the stale copy in the store with this build''s (logged "sealed clean copies again")' (@($stH1 | Where-Object { $_ -eq $H64 }).Count -ge 1 -and $s1.out -match "resealed`t" -and $plS -match 'sealed clean copies again in .*another SnapKit build') "store: $($stH1 -join ',')"
+# both places unusable (stale in the store, changed in ProgramData): every reason is reported, then "seal" (setup / update) replaces both
+SrStaleStore | Out-Null
+SrIcaclsOwn "$pds\snapkit64.exe.sealed"; SrFlip "$pds\snapkit64.exe.sealed"
+SrTamper $ipe { SrInfect $ipe } | Out-Null
+$s3 = Run $ipe32 @('progfiles', 'check', '--repair', '--tsv')
+Result 'sr S3: no usable sealed copy -> refused (92) and the reasons of EVERY place are given (another build + changed)' ($s3.code -eq 92 -and $s3.out -match "file`tsnapkit64.exe`tsealedbad`t[^`r`n]*of another SnapKit build[^`r`n]*" -and $s3.out -match "file`tsnapkit64.exe`tsealedbad`t[^`r`n]*does not match its manifest") "exit $($s3.code)"
+Run $ipe32 @('progfiles', 'unlock') | Out-Null; Copy-Item (Join-Path $bin 'snapkit64.exe') $ipe -Force
+$s4 = Run $ipe @('progfiles', 'seal'); Run $ipe @('progfiles', 'lock') | Out-Null
+$stH4 = SrStoreHash
+Result 'sr S4: seal (what setup / update run) replaces the stale copy in the store and the changed one in ProgramData' ($s4.code -eq 0 -and (SrHash "$pds\snapkit64.exe.sealed") -eq $H64 -and @($stH4 | Where-Object { $_ -eq $H64 }).Count -ge 1) "exit $($s4.code) store: $($stH4 -join ',')"
 
 # ---- D. sealed copies changed too / missing -> the old stop + "/update"
 SrIcaclsOwn "$pds\snapkit64.exe.sealed"; SrFlip "$pds\snapkit64.exe.sealed"
@@ -163,8 +245,14 @@ $rs = Run $ipe @('progfiles', 'seal'); Run $ipe @('progfiles', 'lock') | Out-Nul
 Result 'sr D2: sealing again replaces changed sealed copies (both places)' ($rs.code -eq 0 -and (SrHash "$pds\snapkit64.exe.sealed") -eq $H64 -and ([regex]::Matches($rs.out, 'Sealed clean copies')).Count -eq 2) "exit $($rs.code)"
 $un = Run $ipe32 @('progfiles', 'unseal')
 SrTamper $ipe { SrInfect $ipe } | Out-Null
+$noPds = -not (Test-Path $pds)
 $d3 = Run $ipe @('license', 'status'); $d4 = Run $ipe32 @('progfiles', 'check', '--repair', '--tsv')
-Result 'sr D3: no sealed copy -> the old stop (87) + "no sealed copy" + "run SnapKitSetup.exe /update"; check exit 91' (-not (Test-Path $pds) -and $d3.code -eq 87 -and $d3.out -match 'no sealed copy' -and $d3.out -match 'SnapKitSetup.exe /update' -and $d4.code -eq 91 -and $d4.out -match "file`tsnapkit64.exe`tnosealed") "exit $($d3.code) / $($d4.code)"
+Result 'sr D3: no sealed copy -> the old stop (87) + "no sealed copy" + "run SnapKitSetup.exe /update"; check exit 91' ($noPds -and $d3.code -eq 87 -and $d3.out -match 'no sealed copy' -and $d3.out -match 'SnapKitSetup.exe /update' -and $d4.code -eq 91 -and $d4.out -match "file`tsnapkit64.exe`tnosealed") "exit $($d3.code) / $($d4.code)"
+Result 'sr D4: the missing sealed copies are made again by check --repair ONLY from originals (snapkit32 + window app sealed again, the changed snapkit64.exe NOT)' ((SrHash "$pds\snapkit32.exe.sealed") -eq $H32 -and (SrHash "$pds\SnapKit.exe.sealed") -eq $HGUI -and -not (Test-Path "$pds\snapkit64.exe.sealed") -and $d4.out -match "resealed`t") ''
+# D5 = the message of the real PC: the engine repairs ITSELF at start, then its check cannot repair another file -> ONE message
+Run $ipe32 @('progfiles', 'unlock') | Out-Null; SrInfect $ipe32 | Out-Null
+$d5 = Run $ipe32 @('progfiles', 'check', '--repair')
+Result 'sr D5: engine repaired itself, then could not repair snapkit64.exe -> only the "could not repair" message (EN + AR), never "repaired it" with it; exit 91' ($d5.code -eq 91 -and (SrHash $ipe32) -eq $H32 -and $d5.out -match 'could not repair it\. Run SnapKitSetup\.exe /update' -and $d5.out -match 'لم يتمكن SnapKit من إصلاحه' -and $d5.out -notmatch 'and repaired it' -and $d5.out -notmatch 'Repaired: ') "exit $($d5.code)"
 
 # ---- E. update + SYSTEM task with the locked folder
 $env:SK_LIC_TEST_BYPASS = '1'

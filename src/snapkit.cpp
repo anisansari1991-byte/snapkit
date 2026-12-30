@@ -13165,12 +13165,14 @@ static int skMain(int argc, wchar_t** argv);
 //   * snapkit progfiles check [--repair] [--tsv]   every program file (other engine, window app, scripts) against this
 //     build's file table; --repair puts back a sealed copy (the window app, the daily task and "Check & repair" use it)
 //   * snapkit progfiles status [--tsv]              the same check without repairing + the date of the last repair
-//   * snapkit progfiles seal                        setup / update: sealed copies on the hidden store + %ProgramData%
+//   * snapkit progfiles seal [--dir D] [--from S]... setup / update: sealed copies on the hidden store + %ProgramData%,
+//                                                   from setup's own copy S first (New 4), the installed files last
 //   * snapkit progfiles unseal | lock | unlock [--dir D]   uninstall / setup / update
 // Exit codes: 0 all OK, 90 repaired (all OK now, or replaced at the next restart), 91 changed and no sealed copy,
-//             92 changed and the sealed copy is changed too (refused), 93 a repair could not be written, 3 not possible here
+//             92 changed and the sealed copy is changed too (refused), 93 a repair could not be written, 3 not possible here,
+//             94 the antivirus blocks a program file (Windows error 225: it may be infected) and it could not be repaired
 static volatile uint8_t g_fileTab[skpf::TAB_SIZE] __attribute__((used)) = { 'S','K','F','I','L','E','T','A','B','-','V','1',0,0,0,0 };
-static const int PF_RC_REPAIRED = 90, PF_RC_NOSEALED = 91, PF_RC_SEALEDBAD = 92, PF_RC_FAILED = 93;
+static const int PF_RC_REPAIRED = 90, PF_RC_NOSEALED = 91, PF_RC_SEALEDBAD = 92, PF_RC_FAILED = 93, PF_RC_BLOCKED = 94;
 static void pfSelfMark(uint8_t m[16]) { for (int i = 0; i < 16; ++i) m[i] = g_selfSlot[i]; }
 static void pfTabMark(uint8_t m[16]) { for (int i = 0; i < 16; ++i) m[i] = g_fileTab[i]; }
 static skpf::Table pfMyTable() { std::vector<uint8_t> v(skpf::TAB_SIZE); for (size_t i = 0; i < v.size(); ++i) v[i] = g_fileTab[i]; return skpf::parseTable(v.data()); }
@@ -13202,10 +13204,14 @@ static bool pfGood(const std::wstring& name, const std::vector<uint8_t>& f, cons
     if (memcmp(h, want->data(), 32) != 0) { why = L"its content changed (SHA-256 " + pfShort(h) + L", this build has " + pfShort(want->data()) + L")"; return false; }
     return true;
 }
-// 0 found a good sealed copy, 1 no sealed copy at all, 2 sealed copies exist but none passes the checks (why)
+// 0 found a good sealed copy, 1 no sealed copy at all, 2 sealed copies exist but none passes the checks (why).
+// New 4 real PC fix: EVERY sealed place is tried (hidden store, %ProgramData%, another volume) and the first copy that
+// matches this build's file table is used; a copy of another build (stale, from an earlier install) is skipped, and the
+// reasons of all places are kept (the message used to name only the last one)
 static int pfSealedCopy(const std::wstring& name, const std::wstring& dir, const skpf::Table& my, const uint8_t* wantStamp,
                         std::vector<uint8_t>& out, std::wstring& from, std::wstring& why) {
-    bool any = false; bool pe = pfPE();
+    bool any = false; bool pe = pfPE(); std::vector<std::wstring> reasons;
+    auto note = [&](const std::wstring& w) { for (auto& x : reasons) if (x == w) return; reasons.push_back(w); };
     for (auto& s : skpf::sealedSets()) {
         if (!pe && !skpf::sameDir(s.dir, dir)) continue;
         std::vector<std::wstring> names; if (wantStamp) names = { L"snapkit32.exe", L"snapkit64.exe" }; else names = { name };
@@ -13215,18 +13221,24 @@ static int pfSealedCopy(const std::wstring& name, const std::wstring& dir, const
             std::vector<uint8_t> b;
             if (wantStamp) {   // the engine that runs now: only the sealed engine of exactly its own build
                 uint8_t mk[16], st[32]; pfSelfMark(mk);
-                if (!skpf::readFile(sp, b)) { any = true; why = L"the sealed copy " + sp + L" cannot be read"; continue; }
-                if (skpf::stampCheck(b, mk, st) == 2 || memcmp(st, wantStamp, 32) != 0) continue;   // the other engine
-            } else if (!skpf::readFile(sp, b)) { any = true; why = L"the sealed copy " + sp + L" cannot be read"; continue; }
+                if (!skpf::readFile(sp, b)) { any = true; note(L"the sealed copy " + sp + L" cannot be read"); continue; }
+                if (skpf::stampCheck(b, mk, st) == 2 || memcmp(st, wantStamp, 32) != 0) {   // the other engine, or another build
+                    uint8_t tm[16]; pfTabMark(tm); skpf::Table t = skpf::readTable(b, tm);
+                    if (_wcsicmp(n.c_str(), name.c_str()) == 0 && t.ok && t.raw != my.raw) { any = true; note(L"the sealed copy " + sp + L" is of another SnapKit build (left from an earlier install)"); }
+                    continue;
+                }
+            } else if (!skpf::readFile(sp, b)) { any = true; note(L"the sealed copy " + sp + L" cannot be read"); continue; }
             any = true;
-            if (lower(pfSha(b)) != it->second) { why = L"the sealed copy " + sp + L" does not match its manifest (it was changed too)"; continue; }
+            if (lower(pfSha(b)) != it->second) { note(L"the sealed copy " + sp + L" does not match its manifest (it was changed too)"); continue; }
             std::wstring w;
-            if (!pfGood(wantStamp ? n : name, b, my, w)) { why = L"the sealed copy " + sp + L" was changed too: " + w; continue; }
+            if (!pfGood(wantStamp ? n : name, b, my, w)) { note(L"the sealed copy " + sp + (w == L"it is another SnapKit build than this one" ? L" is of another SnapKit build (left from an earlier install)" : L" was changed too: " + w)); continue; }
             out = b; from = s.folder; return 0;
         }
     }
-    if (!any) why = L"no sealed copy of " + name + L" was found (made by setup / update)";
-    return any ? 2 : 1;
+    if (!any) { why = L"no sealed copy of " + name + L" was found (made by setup / update)"; return 1; }
+    why.clear(); for (auto& r : reasons) why += (why.empty() ? L"" : L"; ") + r;
+    if (why.empty()) why = L"no sealed copy of " + name + L" for this SnapKit build was found";
+    return 2;
 }
 static void pfLog(const std::wstring& line, const std::wstring& auditResult, const std::wstring& auditDetail) {
     if (pfPE()) return;
@@ -13256,40 +13268,50 @@ static PfRow pfCheckOne(const std::wstring& dir, const std::wstring& name, const
     PfRow r; r.name = name;
     std::wstring path = dir + L"\\" + name;
     std::vector<uint8_t> f; DWORD err = 0; bool have = skpf::readFile(path, f, &err);
-    if (!have && err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) { r.state = L"unreadable"; r.detail = L"could not be read now (" + licWinErr(err) + L") - not a change"; return r; }
+#if SK_LIC_MASTER_IS_TEST
+    { std::wstring b = licTestEnv(L"SK_PF_TEST_BLOCK"); if (!b.empty() && _wcsicmp(b.c_str(), name.c_str()) == 0) { have = false; err = 225; } }   // CI: Defender-style block
+#endif
+    // New 4 real PC fix: Windows error 225 = the antivirus blocks the file (it may be infected): its own state + plain message,
+    // and with --repair it is replaced from the sealed copy like a changed file
+    bool blocked = !have && skpf::isAvError(err);
+    if (!have && !blocked && err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) { r.state = L"unreadable"; r.detail = L"could not be read now (" + licWinErr(err) + L") - not a change"; return r; }
     std::wstring why;
     if (have && pfGood(name, f, my, why, self)) { r.state = L"ok"; return r; }
-    if (!have) { if (!skpf::isEngineName(name) && name != L"SnapKit.exe") { r.state = L"absent"; return r; } r.state = L"missing"; r.detail = L"the file is missing"; }
+    if (blocked) { r.state = L"blocked"; r.detail = std::wstring(skpf::AV_EN) + L" (Windows error " + std::to_wstring(err) + L")"; }
+    else if (!have) { if (!skpf::isEngineName(name) && name != L"SnapKit.exe") { r.state = L"absent"; return r; } r.state = L"missing"; r.detail = L"the file is missing"; }
     else { r.state = L"changed"; r.detail = why; r.oldSha = pfSha(f); }
     if (!repair) return r;
     uint8_t ws[32]; bool useStamp = self && pfMyStamp(ws);
     std::vector<uint8_t> clean; std::wstring from, swhy;
     int s = pfSealedCopy(name, dir, my, useStamp ? ws : nullptr, clean, from, swhy);
-    if (s == 1) { r.state = L"nosealed"; r.detail += L"; " + swhy; return r; }
-    if (s == 2) { r.state = L"sealedbad"; r.detail += L"; " + swhy + L" - refused"; return r; }
+    if (s == 1) { if (!blocked) r.state = L"nosealed"; r.detail += L"; " + swhy; return r; }
+    if (s == 2) { if (!blocked) r.state = L"sealedbad"; r.detail += L"; " + swhy + L" - refused"; return r; }
     HANDLE mx = pfMutex();
     std::vector<uint8_t> again; std::wstring w2;
-    if (skpf::readFile(path, again) && pfGood(name, again, my, w2, self)) { pfUnmutex(mx); r.state = L"ok"; r.detail = L"repaired by another SnapKit start a moment ago"; return r; }
+    if (!blocked && skpf::readFile(path, again) && pfGood(name, again, my, w2, self)) { pfUnmutex(mx); r.state = L"ok"; r.detail = L"repaired by another SnapKit start a moment ago"; return r; }
     std::wstring rwhy; int rr = pfReplace(dir, name, clean, rwhy);
     pfUnmutex(mx);
     r.newSha = pfSha(clean);
-    if (rr < 0) { r.state = L"failed"; r.detail += L"; " + rwhy; pfLog(path + L": REPAIR FAILED - " + rwhy, L"fail", name + L" " + rwhy); return r; }
+    if (rr < 0) { if (!blocked) r.state = L"failed"; r.detail += L"; " + rwhy; pfLog(path + L": REPAIR FAILED - " + rwhy, L"fail", name + L" " + rwhy); return r; }
     r.state = rr == 1 ? L"pending" : L"repaired";
-    std::wstring line = path + L" " + (r.oldSha.empty() ? L"was missing" : L"was changed (SHA-256 " + r.oldSha + L")") + L", " +
+    std::wstring was = blocked ? L"was blocked by the antivirus (Windows error " + std::to_wstring(err) + L", it may be infected)" : r.oldSha.empty() ? L"was missing" : L"was changed (SHA-256 " + r.oldSha + L")";
+    std::wstring line = path + L" " + was + L", " +
                         (rr == 1 ? L"replaced at the next restart" : L"repaired") + L" from the sealed copy in " + from + L" (SHA-256 " + r.newSha + L")" + (rwhy.empty() ? L"" : L" - " + rwhy);
-    pfLog(line, L"repaired", name + L" old " + (r.oldSha.empty() ? L"missing" : r.oldSha) + L" new " + r.newSha);
+    pfLog(line, L"repaired", name + L" old " + (blocked ? L"blocked" : r.oldSha.empty() ? L"missing" : r.oldSha) + L" new " + r.newSha);
     if (!pfPE()) skpf::writeNotice(name);
     return r;
 }
 // ---- the engine's own file at start: repair from the sealed copy of its own build and run again
 static bool pfStartCheck(int argc, wchar_t** argv, int& rcOut) {
-    (void)argc; (void)argv;
     std::wstring dir = skExeDir();
 #if SK_LIC_MASTER_IS_TEST
     { std::wstring hold = licTestEnv(L"SK_PF_TEST_HOLD"); if (!hold.empty()) Sleep((DWORD)_wtoi(hold.c_str()) * 1000); }   // CI: a running (in use) copy
 #endif
     if (!skEnv(L"SK_PF_REPAIRED").empty()) { SetEnvironmentVariableW(L"SK_PF_REPAIRED", nullptr); if (!pfPE()) skpf::cleanupAside(dir); return false; }   // programs it starts check themselves again
     if (!licTestEnv(L"SK_LIC_TEST_SELFPATH").empty()) return false;   // CI: the self-check reads another copy
+    // New 4 real PC fix: "progfiles seal" (setup / update) checks every copy it seals itself; it never repairs from (or
+    // waits for) sealed copies that it is about to replace
+    if (argc >= 3 && _wcsicmp(argv[1], L"progfiles") == 0 && _wcsicmp(argv[2], L"seal") == 0) return false;
     int sc = licSelfCheck();
     if (sc != 1) {
         if (!pfPE()) { WIN32_FIND_DATAW fd; HANDLE f = FindFirstFileW((dir + L"\\*.damaged-*").c_str(), &fd); if (f != INVALID_HANDLE_VALUE) { FindClose(f); skpf::cleanupAside(dir); } }
@@ -13306,7 +13328,6 @@ static bool pfStartCheck(int argc, wchar_t** argv, int& rcOut) {
         if (r.state == L"pending") epr(L"It is replaced at the next restart of the PC.\n");
         return false;
     }
-    pfNoticeOut(me, r.oldSha, r.newSha);
     if (pfPE()) epr(L"This is the copy inside the SnapKit Restore system: it is repaired for this start only. In Windows, run SnapKitSetup.exe /refreshimage (or reinstall) to repair the restore system itself.\n"
                     L"هذه هي النسخة داخل نظام الاستعادة SnapKit Restore: تم إصلاحها لهذا التشغيل فقط. في ويندوز شغّل SnapKitSetup.exe /refreshimage (أو أعد التثبيت) لإصلاح نظام الاستعادة نفسه.\n");
     // run the repaired program with the same command line
@@ -13316,10 +13337,14 @@ static bool pfStartCheck(int argc, wchar_t** argv, int& rcOut) {
     si.hStdInput = GetStdHandle(STD_INPUT_HANDLE); si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE); si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
     for (HANDLE h : { si.hStdInput, si.hStdOutput, si.hStdError }) if (h && h != INVALID_HANDLE_VALUE) SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
     PROCESS_INFORMATION pi{}; std::vector<wchar_t> b(cl.begin(), cl.end()); b.push_back(0);
-    if (!CreateProcessW(me, b.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) { epr(L"Could not start the repaired program (%ls). Start it again.\n", licWinErr(GetLastError()).c_str()); rcOut = PF_RC_REPAIRED; return true; }
+    if (!CreateProcessW(me, b.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) { pfNoticeOut(me, r.oldSha, r.newSha); epr(L"Could not start the repaired program (%ls). Start it again.\n", licWinErr(GetLastError()).c_str()); rcOut = PF_RC_REPAIRED; return true; }
     WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD x = 1; GetExitCodeProcess(pi.hProcess, &x); CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     rcOut = (int)x;
+    // New 4 real PC fix: one final message. When the program run again was a program-file check that could not repair
+    // something, its "could not repair" message is the only one (never "repaired" and "could not repair" together)
+    bool pfCmd = argc >= 2 && _wcsicmp(argv[1], L"progfiles") == 0;
+    if (!(pfCmd && x >= (DWORD)PF_RC_NOSEALED && x <= (DWORD)PF_RC_BLOCKED)) pfNoticeOut(me, r.oldSha, r.newSha);
     return true;
 }
 // ---- seal: clean copies of every program file + manifest, owner SYSTEM, SYSTEM + Administrators read only
@@ -13330,39 +13355,103 @@ static bool pfClearFolder(const std::wstring& f) {
     if (h != INVALID_HANDLE_VALUE) { do { std::wstring n = fd.cFileName; if (n != L"." && n != L"..") skpf::delPriv(f + L"\\" + n); } while (FindNextFileW(h, &fd)); FindClose(h); }
     return true;
 }
-static int pfSeal(const std::wstring& srcDir) {
-    skpf::Table my = pfMyTable();
-    if (!my.ok) { epr(L"This SnapKit build has no file table - nothing can be sealed.\n"); return 3; }
-    if (licSelfCheck() == 1) { epr(L"This SnapKit engine is itself changed (%ls) - it does not seal anything.\n", g_selfWhy.c_str()); return PF_RC_NOSEALED; }
-    std::wstring dir = skExeDir();
-    std::vector<std::pair<std::wstring, std::vector<uint8_t>>> files; int refused = 0;
-    for (auto& n : pfNames(my)) {
-        std::vector<uint8_t> f; std::wstring why;
-        if (!skpf::readFile(srcDir + L"\\" + n, f)) { if (skpf::isEngineName(n)) { epr(L"! %ls is missing in %ls - not sealed.\n", n.c_str(), srcDir.c_str()); ++refused; } continue; }
-        if (!pfGood(n, f, my, why)) { epr(L"! %ls is NOT sealed: %ls.\n", n.c_str(), why.c_str()); ++refused; continue; }
-        files.push_back({n, f});
-    }
-    if (files.empty()) return PF_RC_NOSEALED;
+typedef std::vector<std::pair<std::wstring, std::vector<uint8_t>>> PfFiles;
+static std::string pfManifest(const skpf::Table& my, const std::wstring& dir, const PfFiles& files) {
     std::string man = "SNAPKIT-SEALED-1\r\nbuild=" + toUtf8(skpf::hex(my.build, 16)) + "\r\ndir=" + toUtf8(dir) + "\r\ndate=" + toUtf8(nowText()) + "\r\n";
     for (auto& f : files) man += "file=" + toUtf8(f.first) + "|" + toUtf8(pfSha(f.second)) + "|" + std::to_string(f.second.size()) + "\r\n";
-    std::vector<std::wstring> targets;
-    std::wstring sr = findStoreRoot(); if (!sr.empty()) targets.push_back(sr + skpf::SEALED_DIR);
-    std::wstring pd = skpf::programDataDir(); if (!pd.empty()) targets.push_back(pd + L"\\" + skpf::SEALED_DIR);
+    return man;
+}
+// one sealed folder written fresh (whatever was in it - also a copy of another build - is replaced)
+static bool pfWriteSealedFolder(const std::wstring& t, const PfFiles& files, const std::string& man, DWORD& e) {
+    skpf::Privs pv; e = 0;
+    if (skpf::exists(t)) pfClearFolder(t);
+    CreateDirectoryW(t.c_str(), nullptr);
+    skpf::setSec(t, WinBuiltinAdministratorsSid, skpf::DACL_OPEN);
+    bool good = skpf::exists(t);
+    for (auto& f : files) if (good) good = skpf::writeAll(t + L"\\" + f.first + skpf::SEALED_EXT, f.second, e);
+    if (good) { std::vector<uint8_t> m(man.begin(), man.end()); good = skpf::writeAll(t + L"\\manifest.txt", m, e); }
+    int bad = skpf::setTree(t, WinLocalSystemSid, skpf::DACL_SEALED, skpf::DACL_SEALED_F);
+    return good && !bad;
+}
+static bool pfFolderId(const std::wstring& f, std::pair<DWORD, uint64_t>& id) {
+    HANDLE h = CreateFileW(f.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION fi{}; bool got = GetFileInformationByHandle(h, &fi) != 0; CloseHandle(h);
+    if (got) id = {fi.dwVolumeSerialNumber, ((uint64_t)fi.nFileIndexHigh << 32) | fi.nFileIndexLow};
+    return got;
+}
+// where the sealed copies of this program folder go: the hidden store + %ProgramData%, and every other place that already
+// holds sealed copies for this folder (New 4 real PC fix: a copy of ANOTHER build left there by an earlier install is
+// replaced by this build's, not kept beside it). One entry per real folder.
+static std::vector<std::wstring> pfSealTargets(const std::wstring& dir) {
+    std::vector<std::wstring> c, out; std::vector<std::pair<DWORD, uint64_t>> ids;
+    std::wstring sr = findStoreRoot(); if (!sr.empty()) c.push_back(sr + skpf::SEALED_DIR);
+    std::wstring pd = skpf::programDataDir(); if (!pd.empty()) c.push_back(pd + L"\\" + skpf::SEALED_DIR);
+    for (auto& s : skpf::sealedSets()) if (skpf::sameDir(s.dir, dir)) c.push_back(s.folder);
+    for (auto& t : c) {
+        bool dup = false; for (auto& o : out) if (_wcsicmp(o.c_str(), t.c_str()) == 0) dup = true;
+        std::pair<DWORD, uint64_t> id; if (!dup && pfFolderId(t, id)) { for (auto& x : ids) if (x == id) dup = true; if (!dup) ids.push_back(id); }
+        if (!dup) out.push_back(t);
+    }
+    return out;
+}
+// New 4 real PC fix (a virus changed SnapKit.exe + snapkit64.exe right after setup copied them, so "seal" refused them):
+// setup / update now seal from their OWN copy (--from: the files unpacked from SnapKitSetup.exe, checked there, named
+// <name>.sealed); the installed files are only the last place looked at. Every copy must match this build's file table.
+static int pfSeal(const std::wstring& dir, const std::vector<std::wstring>& froms) {
+    skpf::Table my = pfMyTable();
+    if (!my.ok) { epr(L"This SnapKit build has no file table - nothing can be sealed.\n"); return 3; }
+    // a changed engine file does not stop sealing any more: every copy sealed is checked against the build table here and
+    // again whenever it is used, so a copy that is not the original can never be used
+    if (licSelfCheck() == 1) epr(L"Note: this SnapKit engine file is itself changed (%ls) - only copies that match this build are sealed.\n", g_selfWhy.c_str());
+#if SK_LIC_MASTER_IS_TEST
+    {   // CI: a file infector changes installed program files right before they are sealed (the real PC of New 4)
+        std::wstring inf = licTestEnv(L"SK_PF_TEST_INFECT");
+        for (size_t p0 = 0; !inf.empty() && p0 <= inf.size();) {
+            size_t e = inf.find(L',', p0); if (e == std::wstring::npos) e = inf.size();
+            std::wstring n = inf.substr(p0, e - p0); p0 = e + 1;
+            if (n.empty()) continue;
+            std::vector<uint8_t> f; if (!skpf::readFile(dir + L"\\" + n, f)) continue;
+            f.resize(f.size() + 4096, 0xE9); DWORD we = 0; skpf::writeAll(dir + L"\\" + n, f, we);
+            epr(L"[test] %ls changed right before sealing\n", n.c_str());
+        }
+    }
+#endif
+    std::vector<std::wstring> srcs = froms; srcs.push_back(dir);
+    PfFiles files; int refused = 0, fromSetup = 0;
+    for (auto& n : pfNames(my)) {
+        bool found = false, seen = false; std::wstring firstWhy;
+        for (size_t k = 0; k < srcs.size() && !found; ++k) {
+            bool inst = k + 1 == srcs.size();
+            for (const std::wstring& cand : { srcs[k] + L"\\" + n + skpf::SEALED_EXT, srcs[k] + L"\\" + n }) {
+                if (inst && cand.size() > 7 && _wcsicmp(cand.c_str() + cand.size() - 7, skpf::SEALED_EXT) == 0) continue;
+                std::vector<uint8_t> f; DWORD e = 0;
+                if (!skpf::readFile(cand, f, &e)) {
+                    if (e != ERROR_FILE_NOT_FOUND && e != ERROR_PATH_NOT_FOUND) { seen = true; if (firstWhy.empty()) firstWhy = cand + L" cannot be read (" + (skpf::isAvError(e) ? std::wstring(L"the antivirus blocks it, it may be infected") : licWinErr(e)) + L")"; }
+                    continue;
+                }
+                seen = true; std::wstring why;
+                if (!pfGood(n, f, my, why)) { if (firstWhy.empty()) firstWhy = cand + L": " + why; continue; }
+                files.push_back({n, f}); found = true; if (!inst) ++fromSetup;
+                break;
+            }
+        }
+        if (found) continue;
+        if (!seen && !skpf::isEngineName(n)) continue;   // an optional script this install does not have
+        epr(L"! %ls is NOT sealed: %ls.\n", n.c_str(), firstWhy.empty() ? L"it was not found" : firstWhy.c_str());
+        ++refused;
+    }
+    if (files.empty()) return PF_RC_NOSEALED;
+    std::string man = pfManifest(my, dir, files);
     int ok = 0;
-    skpf::Privs pv;
-    for (auto& t : targets) {
-        if (skpf::exists(t)) pfClearFolder(t);
-        CreateDirectoryW(t.c_str(), nullptr);
-        skpf::setSec(t, WinBuiltinAdministratorsSid, skpf::DACL_OPEN);
-        bool good = skpf::exists(t); DWORD e = 0;
-        for (auto& f : files) if (good) good = skpf::writeAll(t + L"\\" + f.first + skpf::SEALED_EXT, f.second, e);
-        if (good) { std::vector<uint8_t> m(man.begin(), man.end()); good = skpf::writeAll(t + L"\\manifest.txt", m, e); }
-        int bad = skpf::setTree(t, WinLocalSystemSid, skpf::DACL_SEALED, skpf::DACL_SEALED_F);
-        if (good && !bad) { ++ok; pr(L"Sealed clean copies of %zu program files: %ls\n", files.size(), t.c_str()); }
+    for (auto& t : pfSealTargets(dir)) {
+        DWORD e = 0;
+        if (pfWriteSealedFolder(t, files, man, e)) { ++ok; pr(L"Sealed clean copies of %zu program files: %ls\n", files.size(), t.c_str()); }
         else epr(L"! the sealed copies could not be written to %ls (%ls)\n", t.c_str(), e ? licWinErr(e).c_str() : L"permissions");
     }
     if (!ok) return 3;
-    pfLog(L"sealed clean copies of " + std::to_wstring(files.size()) + L" program files in " + std::to_wstring(ok) + L" place(s)" + (refused ? L", " + std::to_wstring(refused) + L" refused" : L""), L"sealed", std::to_wstring(files.size()) + L" files");
+    pfLog(L"sealed clean copies of " + std::to_wstring(files.size()) + L" program files in " + std::to_wstring(ok) + L" place(s)" +
+          (fromSetup ? L" (" + std::to_wstring(fromSetup) + L" from setup's own copy)" : L"") + (refused ? L", " + std::to_wstring(refused) + L" refused" : L""), L"sealed", std::to_wstring(files.size()) + L" files");
     return refused ? PF_RC_NOSEALED : 0;
 }
 static int pfUnseal() {
@@ -13370,6 +13459,45 @@ static int pfUnseal() {
     for (auto& f : skpf::sealedFolders(false)) { pfClearFolder(f); if (RemoveDirectoryW(f.c_str())) { ++n; pr(L"Removed the sealed copies in %ls\n", f.c_str()); } }
     if (!n) pr(L"No sealed copies found.\n");
     return 0;
+}
+// the installed program folder (sealed copies name it, or it is %ProgramFiles%\SnapKit)
+static bool pfIsInstallDir(const std::wstring& dir) {
+    for (auto& s : skpf::sealedSets()) if (skpf::sameDir(s.dir, dir)) return true;
+    for (const wchar_t* v : { L"ProgramW6432", L"ProgramFiles" }) { std::wstring p = skEnv(v); if (!p.empty() && skpf::sameDir(dir, p + L"\\SnapKit")) return true; }
+    return false;
+}
+// New 4 real PC fix: a sealed copy that is missing (it was refused at setup) or of another build is made again during
+// "check --repair" - ONLY from a copy that matches this build's file table (the installed file when it is the original,
+// else a good sealed copy from another place). Returns the names sealed again.
+static std::wstring pfReseal(const std::wstring& dir, const skpf::Table& my) {
+    PfFiles good;
+    for (auto& n : pfNames(my)) {
+        std::vector<uint8_t> f; std::wstring why, from;
+        if (skpf::readFile(dir + L"\\" + n, f) && pfGood(n, f, my, why)) { good.push_back({n, f}); continue; }
+        if (pfSealedCopy(n, dir, my, nullptr, f, from, why) == 0) good.push_back({n, f});
+    }
+    if (good.empty()) return L"";
+    std::wstring names; int places = 0;
+    for (auto& t : pfSealTargets(dir)) {
+        skpf::SealedSet s; bool have = skpf::readManifest(t, s);
+        bool need = !have || !s.haveBuild || memcmp(s.build, my.build, 16) != 0 || !skpf::sameDir(s.dir, dir);
+        std::wstring missing;
+        for (auto& g : good) {
+            auto it = s.sha.find(lower(g.first)); std::vector<uint8_t> b; std::wstring w;
+            bool fine = have && it != s.sha.end() && skpf::readFile(t + L"\\" + g.first + skpf::SEALED_EXT, b) && lower(pfSha(b)) == it->second && pfGood(g.first, b, my, w);
+            if (!fine) { need = true; missing += (missing.empty() ? L"" : L", ") + g.first; }
+        }
+        if (!need) continue;
+        DWORD e = 0;
+        if (pfWriteSealedFolder(t, good, pfManifest(my, dir, good), e)) {
+            ++places;
+            bool otherBuild = have && (!s.haveBuild || memcmp(s.build, my.build, 16) != 0);
+            pfLog(L"sealed clean copies again in " + t + L" (" + (otherBuild ? std::wstring(L"they were of another SnapKit build") : L"missing or not the original: " + missing) + L"), only from copies that match this build", L"sealed", missing);
+            if (!missing.empty()) { for (size_t p0 = 0; p0 <= missing.size();) { size_t e2 = missing.find(L", ", p0); if (e2 == std::wstring::npos) e2 = missing.size(); std::wstring n = missing.substr(p0, e2 - p0); p0 = e2 + 2; if (!n.empty() && names.find(n) == std::wstring::npos) names += (names.empty() ? L"" : L", ") + n; } }
+        }
+    }
+    if (places && names.empty()) names = L"(another build replaced)";
+    return names;
 }
 static std::wstring pfLastRepair() { std::wstring last, files; bool n = false; return skpf::readNotice(last, files, n) ? last : L""; }
 // check every program file of this folder (status: no repair)
@@ -13387,7 +13515,7 @@ static int pfCheckAll(bool repair, const std::wstring& dirArg) {
         PfRow r = (self && licSelfCheck() != 1) ? PfRow{n, L"ok"} : pfCheckOne(dir, n, my, repair && !self, self);
         if (self && licSelfCheck() == 1 && r.state == L"ok") { r.state = L"changed"; r.detail = g_selfWhy; }
         if (r.state == L"repaired" || r.state == L"pending") repaired = true;
-        int c = r.state == L"nosealed" ? PF_RC_NOSEALED : r.state == L"sealedbad" ? PF_RC_SEALEDBAD : r.state == L"failed" ? PF_RC_FAILED : (r.state == L"changed" || r.state == L"missing") ? PF_RC_NOSEALED : 0;
+        int c = r.state == L"blocked" ? PF_RC_BLOCKED : r.state == L"nosealed" ? PF_RC_NOSEALED : r.state == L"sealedbad" ? PF_RC_SEALEDBAD : r.state == L"failed" ? PF_RC_FAILED : (r.state == L"changed" || r.state == L"missing") ? PF_RC_NOSEALED : 0;
         if (c > worst) worst = c;
         if (r.state != L"absent") rows.push_back(r);
     }
@@ -13402,52 +13530,75 @@ static int pfCheckAll(bool repair, const std::wstring& dirArg) {
             rows.push_back(r);
         }
     }
-    int locked = pfPE() ? -1 : skpf::programDirLocked(dir);
-    bool installDir = false; for (auto& s : skpf::sealedSets()) if (skpf::sameDir(s.dir, dir)) installDir = true;
-    if (repair && !pfPE() && installDir && locked == 0) { skpf::cleanupAside(dir); skpf::lockProgramDir(dir); locked = skpf::programDirLocked(dir); }
-    else if (repair && !pfPE()) skpf::cleanupAside(dir);
+    bool inst = !pfPE() && pfIsInstallDir(dir);
+    std::wstring resealed;
+    if (repair && inst) resealed = pfReseal(dir, my);
+    // New 4 real PC fix: the lock state says what is wrong ("lock no" said nothing); check --repair locks it again and checks
+    std::wstring lockWhy, lockNote;
+    int locked = pfPE() ? -1 : skpf::programDirLocked(dir, &lockWhy);
+    if (repair && inst) {
+        skpf::cleanupAside(dir);
+        if (locked != 1) {
+            std::wstring was = lockWhy;
+            if (skpf::lockProgramDirChecked(dir, lockWhy)) { locked = 1; lockNote = L"locked again"; pfLog(L"the program folder " + dir + L" was not locked (" + was + L") - locked again", L"relocked", was); }
+            else { locked = skpf::programDirLocked(dir, nullptr) == 1 ? 1 : 0; pfLog(L"the program folder " + dir + L" could not be locked: " + lockWhy, L"fail", L"lock " + lockWhy); }
+        }
+    } else if (repair && !pfPE()) skpf::cleanupAside(dir);
     int sealedN = 0; for (auto& s : skpf::sealedSets()) if (pfPE() || skpf::sameDir(s.dir, dir)) ++sealedN;
-    std::wstring sum = worst == PF_RC_SEALEDBAD ? L"sealedbad" : worst == PF_RC_FAILED ? L"failed" : worst ? L"changed" : repaired ? L"repaired" : L"ok";
+    bool blockedOnly = worst == PF_RC_BLOCKED;
+    for (auto& r : rows) if (r.state != L"ok" && r.state != L"blocked" && r.state != L"repaired" && r.state != L"pending" && r.state != L"unreadable") blockedOnly = false;
+    std::wstring sum = worst == PF_RC_BLOCKED ? L"blocked" : worst == PF_RC_SEALEDBAD ? L"sealedbad" : worst == PF_RC_FAILED ? L"failed" : worst ? L"changed" : repaired ? L"repaired" : L"ok";
     std::wstring last = pfLastRepair();
     if (g_opt.tsv) {
         for (auto& r : rows) pr(L"file\t%ls\t%ls\t%ls\t%ls\t%ls\n", r.name.c_str(), r.state.c_str(), r.detail.c_str(), r.oldSha.c_str(), r.newSha.c_str());
-        pr(L"lock\t%ls\n", locked == 1 ? L"yes" : locked == 0 ? L"no" : L"-");
+        if (!resealed.empty()) pr(L"resealed\t%ls\n", resealed.c_str());
+        pr(L"lock\t%ls\t%ls\n", locked == 1 ? L"yes" : locked == 0 ? L"no" : L"-", locked == 1 ? lockNote.c_str() : lockWhy.c_str());
         pr(L"summary\t%ls\t%ls\t%d\n", sum.c_str(), last.c_str(), sealedN);
     } else {
         pr(L"SnapKit program files in %ls - %ls\n", dir.c_str(), SK_CREDIT);
         for (auto& r : rows) pr(L"  %-20ls %ls%ls%ls\n", r.name.c_str(), r.state == L"ok" ? L"OK" : r.state.c_str(), r.detail.empty() ? L"" : L" - ", r.detail.c_str());
-        pr(L"Sealed clean copies: %d place(s).  Program folder locked: %ls.%ls\n", sealedN, locked == 1 ? L"yes" : locked == 0 ? L"NO" : L"-", last.empty() ? L"" : (L"  Last repair: " + last).c_str());
-        if (repaired) pr(L"%ls\n%ls\n", skpf::NOTICE_EN, skpf::NOTICE_AR);
-        if (worst) pr(L"A program file is changed and SnapKit could not repair it. Run SnapKitSetup.exe /update (it puts back the original program files), then scan this PC for viruses.\n"
-                      L"تم تغيير أحد ملفات البرنامج ولم يتمكن SnapKit من إصلاحه. شغّل SnapKitSetup.exe /update (يعيد ملفات البرنامج الأصلية)، ثم افحص هذا الجهاز بحثاً عن الفيروسات.\n");
+        if (!resealed.empty()) pr(L"Sealed clean copies made again: %ls\n", resealed.c_str());
+        pr(L"Sealed clean copies: %d place(s).  Program folder locked: %ls%ls%ls.%ls\n", sealedN, locked == 1 ? L"yes" : locked == 0 ? L"NO" : L"-",
+           (locked == 1 && !lockNote.empty()) || (locked != 1 && !lockWhy.empty()) ? L" - " : L"", locked == 1 ? lockNote.c_str() : lockWhy.c_str(), last.empty() ? L"" : (L"  Last repair: " + last).c_str());
+        // ONE final message (New 4 real PC fix: never "repaired" and "could not repair" together)
+        if (blockedOnly) pr(L"%ls\n%ls\n", skpf::AV_EN, skpf::AV_AR);
+        else if (worst) pr(L"%ls\n%ls\n", skpf::FAIL_EN, skpf::FAIL_AR);
+        else if (repaired) pr(L"%ls\n%ls\n", skpf::NOTICE_EN, skpf::NOTICE_AR);
+        else pr(L"All SnapKit program files are the original files from setup.\nكل ملفات برنامج SnapKit هي الملفات الأصلية من برنامج التثبيت.\n");
     }
-    if (repaired) for (auto& r : rows) if (r.state == L"repaired" || r.state == L"pending") pfNoticeOut(dir + L"\\" + r.name, r.oldSha.empty() ? L"(missing)" : r.oldSha.substr(0, 16) + L"...", r.newSha.substr(0, 16) + L"...");
+    if (repaired && !worst) for (auto& r : rows) if (r.state == L"repaired" || r.state == L"pending") epr(L"Repaired: %ls (changed SHA-256 %ls -> original %ls)\n", (dir + L"\\" + r.name).c_str(), r.oldSha.empty() ? L"(missing / blocked)" : (r.oldSha.substr(0, 16) + L"...").c_str(), (r.newSha.substr(0, 16) + L"...").c_str());
     return worst ? worst : repaired ? PF_RC_REPAIRED : 0;
 }
 static int cmdProgfiles(const std::vector<std::wstring>& a) {
-    std::wstring sub = a.empty() ? L"status" : lower(a[0]), dir, from;
+    std::wstring sub = a.empty() ? L"status" : lower(a[0]), dir;
+    std::vector<std::wstring> froms;
     bool repair = false;
+    auto strip = [](std::wstring d) { while (!d.empty() && (d.back() == L'\\' || d.back() == L'/' || (d.size() > 3 && d.back() == L'.' && (d[d.size() - 2] == L'\\' || d[d.size() - 2] == L'/')))) d.pop_back(); return d; };
     for (size_t i = 1; i < a.size(); ++i) {
         std::wstring x = lower(a[i]);
         if (x == L"--repair") repair = true;
-        else if (x == L"--dir" && i + 1 < a.size()) dir = a[++i];
-        else if (x == L"--from" && i + 1 < a.size()) from = a[++i];
+        else if (x == L"--dir" && i + 1 < a.size()) dir = strip(a[++i]);
+        else if (x == L"--from" && i + 1 < a.size()) { std::wstring f = strip(a[++i]); if (!f.empty()) froms.push_back(f); }
     }
-    while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/')) dir.pop_back();
     if (sub == L"check") return pfCheckAll(repair, dir);
     if (sub == L"status") return pfCheckAll(false, dir);
-    if (sub == L"seal") return pfSeal(from.empty() ? skExeDir() : from);
+    if (sub == L"seal") return pfSeal(dir.empty() ? skExeDir() : dir, froms);
     if (sub == L"unseal") return pfUnseal();
     if (sub == L"lock" || sub == L"unlock") {
         std::wstring d = dir.empty() ? skExeDir() : dir;
         if (!skpf::exists(d + L"\\snapkit32.exe") && !skpf::exists(d + L"\\snapkit64.exe")) { epr(L"%ls is not a SnapKit program folder.\n", d.c_str()); return 3; }
-        int bad = sub == L"lock" ? skpf::lockProgramDir(d) : skpf::unlockProgramDir(d);
-        if (sub == L"lock") skpf::cleanupAside(d);
-        pr(L"Program folder %ls %ls%ls.\n", d.c_str(), sub == L"lock" ? L"locked (owner SYSTEM; Administrators + Users read and run only)" : L"opened for setup (owner Administrators)",
-           bad ? (L" - " + std::to_wstring(bad) + L" item(s) could not be changed").c_str() : L"");
+        if (sub == L"lock") {
+            std::wstring why; bool ok = skpf::lockProgramDirChecked(d, why);
+            skpf::cleanupAside(d);
+            if (ok) pr(L"Program folder %ls locked (owner SYSTEM; Administrators + Users read and run only).\n", d.c_str());
+            else epr(L"! The program folder %ls could not be locked: %ls\n", d.c_str(), why.c_str());
+            return ok ? 0 : 3;
+        }
+        int bad = skpf::unlockProgramDir(d);
+        pr(L"Program folder %ls opened for setup (owner Administrators)%ls.\n", d.c_str(), bad ? (L" - " + std::to_wstring(bad) + L" item(s) could not be changed").c_str() : L"");
         return bad ? 3 : 0;
     }
-    epr(L"usage: snapkit progfiles status|check [--repair] [--tsv] [--dir D] | seal [--from D] | unseal | lock|unlock [--dir D]\n");
+    epr(L"usage: snapkit progfiles status|check [--repair] [--tsv] [--dir D] | seal [--dir D] [--from D]... | unseal | lock|unlock [--dir D]\n");
     return 1;
 }
 

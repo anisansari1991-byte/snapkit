@@ -193,6 +193,8 @@ inline bool privs(bool on) {
 // nested users (seal -> clear folder -> set permissions) share one switch-on: only the outermost switches them off again
 inline int& privDepth() { static int d = 0; return d; }
 struct Privs { bool ok; Privs() { ok = privDepth()++ == 0 ? privs(true) : true; } ~Privs() { if (--privDepth() == 0) privs(false); } };
+// the last Windows error of a permission change that failed (shown in the lock report)
+inline DWORD& lastSecErr() { static DWORD e = 0; return e; }
 // owner + protected DACL through a handle opened with backup semantics (SeRestore: works whatever the current permissions say)
 inline bool setSec(const std::wstring& path, WELL_KNOWN_SID_TYPE owner, const wchar_t* sddl) {
     PSECURITY_DESCRIPTOR sd = nullptr;
@@ -203,11 +205,20 @@ inline bool setSec(const std::wstring& path, WELL_KNOWN_SID_TYPE owner, const wc
     HANDLE h = CreateFileW(path.c_str(), READ_CONTROL | WRITE_DAC | WRITE_OWNER, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (h != INVALID_HANDLE_VALUE) {
-        ok = SetSecurityInfo(h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, (PSID)ob, nullptr, dacl, nullptr) == ERROR_SUCCESS;
+        DWORD e = SetSecurityInfo(h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, (PSID)ob, nullptr, dacl, nullptr);
+        ok = e == ERROR_SUCCESS; if (!ok) lastSecErr() = e;
         CloseHandle(h);
+    } else lastSecErr() = GetLastError();
+    if (!ok) {   // fallback: by name (take ownership first, then the DACL as owner)
+        DWORD e = SetNamedSecurityInfoW((LPWSTR)path.c_str(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, (PSID)ob, nullptr, dacl, nullptr);
+        ok = e == ERROR_SUCCESS;
+        if (!ok) {   // New 4 real PC fix: owner and DACL in two steps (some Windows / antivirus setups refuse the combined change)
+            DWORD e1 = SetNamedSecurityInfoW((LPWSTR)path.c_str(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, (PSID)ob, nullptr, nullptr, nullptr);
+            DWORD e2 = SetNamedSecurityInfoW((LPWSTR)path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, dacl, nullptr);
+            ok = e1 == ERROR_SUCCESS && e2 == ERROR_SUCCESS;
+            if (!ok) lastSecErr() = e1 ? e1 : e2 ? e2 : e;
+        }
     }
-    if (!ok)   // fallback: by name (take ownership first, then the DACL as owner)
-        ok = SetNamedSecurityInfoW((LPWSTR)path.c_str(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, (PSID)ob, nullptr, dacl, nullptr) == ERROR_SUCCESS;
     LocalFree(sd);
     return ok;
 }
@@ -227,26 +238,51 @@ inline int setTree(const std::wstring& dir, WELL_KNOWN_SID_TYPE owner, const wch
     return bad;
 }
 inline int lockProgramDir(const std::wstring& dir) { Privs p; return setTree(dir, WinLocalSystemSid, DACL_LOCKED, DACL_LOCKED_F); }
-inline int unlockProgramDir(const std::wstring& dir) { Privs p; return setTree(dir, WinBuiltinAdministratorsSid, DACL_OPEN, DACL_OPEN_F); }
-// 1 locked as designed, 0 not locked, -1 cannot read
-inline int programDirLocked(const std::wstring& dir) {
+inline std::wstring sidText(PSID s) {
+    wchar_t n[256], d[256]; DWORD nn = 256, dn = 256; SID_NAME_USE u;
+    if (s && LookupAccountSidW(nullptr, s, n, &nn, d, &dn, &u)) return dn && d[0] ? std::wstring(d) + L"\\" + n : std::wstring(n);
+    LPWSTR p = nullptr; std::wstring r = L"unknown account"; if (s && ConvertSidToStringSidW(s, &p)) { r = p; LocalFree(p); } return r;
+}
+// 1 locked as designed, 0 not locked, -1 cannot read. why (New 4 real PC fix): what is wrong, in plain words
+inline int programDirLocked(const std::wstring& dir, std::wstring* whyOut = nullptr) {
     PSID owner = nullptr; PACL dacl = nullptr; PSECURITY_DESCRIPTOR sd = nullptr;
-    if (GetNamedSecurityInfoW(dir.c_str(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, nullptr, &dacl, nullptr, &sd) != ERROR_SUCCESS) return -1;
+    DWORD ge = GetNamedSecurityInfoW(dir.c_str(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, nullptr, &dacl, nullptr, &sd);
+    if (ge != ERROR_SUCCESS) { if (whyOut) *whyOut = L"its permissions cannot be read (Windows error " + std::to_wstring(ge) + L")"; return -1; }
     BYTE sy[SECURITY_MAX_SID_SIZE], ba[SECURITY_MAX_SID_SIZE], bu[SECURITY_MAX_SID_SIZE]; DWORD n1 = sizeof(sy), n2 = sizeof(ba), n3 = sizeof(bu);
     CreateWellKnownSid(WinLocalSystemSid, nullptr, sy, &n1); CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, ba, &n2); CreateWellKnownSid(WinBuiltinUsersSid, nullptr, bu, &n3);
-    bool ok = owner && EqualSid(owner, (PSID)sy) && dacl;
+    std::wstring why;
+    bool ok = true;
+    if (!owner || !EqualSid(owner, (PSID)sy)) { ok = false; why = L"its owner is " + (owner ? sidText(owner) : std::wstring(L"nobody")) + L" (should be SYSTEM)"; }
+    if (!dacl) { ok = false; why += std::wstring(why.empty() ? L"" : L"; ") + L"it has no permission list (everyone may change it)"; }
     const DWORD WRITEISH = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES | FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
-    for (DWORD i = 0; ok && i < dacl->AceCount; ++i) {
+    for (DWORD i = 0; dacl && i < dacl->AceCount; ++i) {
         ACE_HEADER* h = nullptr; if (!GetAce(dacl, i, (LPVOID*)&h)) { ok = false; break; }
         if (h->AceType != ACCESS_ALLOWED_ACE_TYPE) continue;
         ACCESS_ALLOWED_ACE* a = (ACCESS_ALLOWED_ACE*)h; PSID s = (PSID)&a->SidStart;
         if (EqualSid(s, (PSID)sy)) continue;
-        if (a->Mask & WRITEISH) ok = false;   // nobody but SYSTEM may write
+        if (a->Mask & WRITEISH) { ok = false; why += std::wstring(why.empty() ? L"" : L"; ") + sidText(s) + L" may change files in it"; }   // nobody but SYSTEM may write
     }
+    (void)ba; (void)bu;
     LocalFree(sd);
+    if (whyOut) *whyOut = why;
     return ok ? 1 : 0;
 }
 
+// lock + check that it took (New 4 real PC fix: "lock no" with nothing said). why = what is still wrong + the Windows error
+inline bool lockProgramDirChecked(const std::wstring& dir, std::wstring& why) {
+    why.clear(); lastSecErr() = 0;
+    Privs p;
+    for (int t = 0; t < 3; ++t) {
+        if (t) Sleep(300);
+        lockProgramDir(dir);
+        std::wstring w; if (programDirLocked(dir, &w) == 1) return true;
+        why = w;
+    }
+    if (!p.ok) why += std::wstring(why.empty() ? L"" : L"; ") + L"SnapKit does not have the administrator rights to change permissions (run it as administrator)";
+    if (lastSecErr()) why += L" (Windows error " + std::to_wstring(lastSecErr()) + L")";
+    return false;
+}
+inline int unlockProgramDir(const std::wstring& dir) { Privs p; return setTree(dir, WinBuiltinAdministratorsSid, DACL_OPEN, DACL_OPEN_F); }
 // ---- sealed sets
 struct SealedSet { std::wstring folder, dir, date; uint8_t build[16] = {0}; bool haveBuild = false; std::map<std::wstring, std::wstring> sha; };   // sha: lower-case name -> hex
 inline bool readManifest(const std::wstring& folder, SealedSet& s) {
@@ -370,6 +406,12 @@ inline int cleanupAside(const std::wstring& dir) {
 // the message the user sees after a repair (EN + AR) - same words in the engine, the window app and the notice file
 static const wchar_t* NOTICE_EN = L"SnapKit found that one of its program files was changed by another program (often a virus) and repaired it. Please scan this PC for viruses.";
 static const wchar_t* NOTICE_AR = L"اكتشف SnapKit أن أحد ملفات برنامجه قد غيّره برنامج آخر (غالباً فيروس) وقام بإصلاحه. يرجى فحص هذا الجهاز بحثاً عن الفيروسات.";
+// New 4 real PC fix: Windows error 225 / 226 = the antivirus blocks the file (it may be infected) - its own plain message
+static const wchar_t* AV_EN = L"Your antivirus blocked this file because it may be infected. Scan the PC, then run SnapKitSetup.exe /update.";
+static const wchar_t* AV_AR = L"قام برنامج مكافحة الفيروسات بحظر هذا الملف لأنه قد يكون مصاباً. افحص الجهاز، ثم شغّل SnapKitSetup.exe /update.";
+static const wchar_t* FAIL_EN = L"A SnapKit program file was changed by another program and SnapKit could not repair it. Run SnapKitSetup.exe /update (it puts back the original program files), then scan this PC for viruses.";
+static const wchar_t* FAIL_AR = L"تم تغيير أحد ملفات برنامج SnapKit ببرنامج آخر ولم يتمكن SnapKit من إصلاحه. شغّل SnapKitSetup.exe /update (يعيد ملفات البرنامج الأصلية)، ثم افحص هذا الجهاز بحثاً عن الفيروسات.";
+inline bool isAvError(DWORD e) { return e == 225 || e == 226; }   // ERROR_VIRUS_INFECTED / ERROR_VIRUS_DELETED
 inline std::wstring noticePath() { std::wstring pd = programDataDir(); return pd.empty() ? L"" : pd + L"\\SnapKit\\progfiles.txt"; }
 // progfiles.txt: last=<date>  files=<names>  notice=1 (the window app shows it once and writes notice=0)
 inline void writeNotice(const std::wstring& files) {

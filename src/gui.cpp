@@ -122,6 +122,9 @@ enum Str {
     S_SP_BTN, S_SP_ASK, S_SP_NONE, S_SP_EXTRA, S_SP_DONE,
     // self-repair (2026-12-24): program files changed by another program (virus) are put back from the sealed copies
     S_PF_NOTICE, S_PF_OK, S_PF_REPAIRED_ON, S_PF_CHANGED, S_PF_BTN, S_PF_ALL_OK, S_PF_FAILED, S_PF_FILES, S_PF_RESTART,
+    // New 4 real PC fix: one line per file in the log panel, antivirus block, lock state
+    S_PF_ROW_OK, S_PF_ROW_REPAIRED, S_PF_ROW_PENDING, S_PF_ROW_CHANGED, S_PF_ROW_MISSING, S_PF_ROW_NOSEALED, S_PF_ROW_SEALEDBAD, S_PF_ROW_FAILED,
+    S_PF_ROW_BLOCKED, S_PF_ROW_UNREADABLE, S_PF_LOCK_YES, S_PF_LOCK_NO, S_PF_AV, S_PF_RESEALED,
     S_COUNT
 };
 struct StrRow { Str id; const wchar_t* en; const wchar_t* ar; };
@@ -605,8 +608,22 @@ static const StrRow STRINGS[] = {
     {S_PF_CHANGED, L"Program files: CHANGED - press \"Check & repair program files\"", L"ملفات البرنامج: تم تغييرها - اضغط \"فحص وإصلاح ملفات البرنامج\""},
     {S_PF_BTN, L"Check && repair program files", L"فحص وإصلاح ملفات البرنامج"},
     {S_PF_ALL_OK, L"All SnapKit program files are the original files from setup.", L"كل ملفات برنامج SnapKit هي الملفات الأصلية من برنامج التثبيت."},
-    {S_PF_FAILED, L"A SnapKit program file was changed by another program and SnapKit could not repair it (code %d).\nRun SnapKitSetup.exe /update (it puts back the original program files), then scan this PC for viruses.\n\n%ls",
-                  L"غيّر برنامج آخر أحد ملفات برنامج SnapKit ولم يتمكن SnapKit من إصلاحه (الرمز %d).\nشغّل SnapKitSetup.exe /update (يعيد ملفات البرنامج الأصلية)، ثم افحص هذا الجهاز بحثاً عن الفيروسات.\n\n%ls"},
+    {S_PF_FAILED, L"SnapKit could not repair: %ls.\nA SnapKit program file was changed by another program (often a virus). Run SnapKitSetup.exe /update (it puts back the original program files), then scan this PC for viruses.",
+                  L"لم يتمكن SnapKit من إصلاح: %ls.\nغيّر برنامج آخر (غالباً فيروس) أحد ملفات برنامج SnapKit. شغّل SnapKitSetup.exe /update (يعيد ملفات البرنامج الأصلية)، ثم افحص هذا الجهاز بحثاً عن الفيروسات."},
+    {S_PF_ROW_OK, L"OK", L"سليم"},
+    {S_PF_ROW_REPAIRED, L"repaired", L"تم إصلاحه"},
+    {S_PF_ROW_PENDING, L"repaired - finished at the next restart of the PC", L"تم إصلاحه - يكتمل عند إعادة تشغيل الجهاز"},
+    {S_PF_ROW_CHANGED, L"changed - press \"Check & repair program files\"", L"تم تغييره - اضغط \"فحص وإصلاح ملفات البرنامج\""},
+    {S_PF_ROW_MISSING, L"missing", L"مفقود"},
+    {S_PF_ROW_NOSEALED, L"could not repair - setup saved no clean copy of it (run SnapKitSetup.exe /update)", L"تعذّر الإصلاح - لم يحفظ برنامج التثبيت نسخة سليمة منه (شغّل SnapKitSetup.exe /update)"},
+    {S_PF_ROW_SEALEDBAD, L"could not repair - the saved clean copy was changed too (run SnapKitSetup.exe /update)", L"تعذّر الإصلاح - النسخة السليمة المحفوظة تغيّرت أيضاً (شغّل SnapKitSetup.exe /update)"},
+    {S_PF_ROW_FAILED, L"could not repair - the clean copy could not be written (run SnapKitSetup.exe /update)", L"تعذّر الإصلاح - لم تُكتب النسخة السليمة (شغّل SnapKitSetup.exe /update)"},
+    {S_PF_ROW_BLOCKED, L"could not repair - blocked by your antivirus (it may be infected)", L"تعذّر الإصلاح - حظره برنامج مكافحة الفيروسات (قد يكون مصاباً)"},
+    {S_PF_ROW_UNREADABLE, L"could not be read right now (not a change)", L"تعذّرت قراءته الآن (ليس تغييراً)"},
+    {S_PF_LOCK_YES, L"Program folder locked: yes", L"مجلد البرنامج مقفل: نعم"},
+    {S_PF_LOCK_NO, L"Program folder locked: NO - %ls", L"مجلد البرنامج مقفل: لا - %ls"},
+    {S_PF_AV, skpf::AV_EN, skpf::AV_AR},   // the same words as the engine (src/sk_progfiles.h)
+    {S_PF_RESEALED, L"Clean copies saved again: %ls", L"حُفظت نسخ سليمة من جديد: %ls"},
     {S_PF_FILES, L"Repaired: %ls", L"تم إصلاح: %ls"},
     {S_PF_RESTART, L"The SnapKit window app itself was repaired - it starts again now.", L"تم إصلاح نافذة SnapKit نفسها - ستبدأ من جديد الآن."},
 };
@@ -2337,10 +2354,16 @@ static void actConsole() {
 }
 // ---------------------------------------------------------------- self-repair of the program files (2026-12-24)
 // The window app repairs the ENGINE (a component that is not the damaged file): before it runs the engine it checks the
-// engine's build stamp; a changed engine is replaced from the sealed copy whose file table lists THIS window app (= the
-// same build). Then the engine checks + repairs every other program file (this window app too: "progfiles check --repair").
+// engine's build stamp; a changed engine is replaced from the sealed copy of the SAME build. Then the engine checks +
+// repairs every other program file (this window app too: "progfiles check --repair").
+// New 4 real PC fix: the window app knew "the same build" from the hash of its OWN file - on the real PC a virus had changed
+// SnapKit.exe too, so every good sealed engine was refused as "another SnapKit build" (code 91). Now the build id is stamped
+// into the window app at build time (tools/stamp_filetab.py, the same id as the engines' file table) and read from MEMORY:
+// a changed window app file cannot change what it decides.
 static const uint8_t PF_SELFMARK[16] = { 'S','K','S','E','L','F','H','A','S','H','-','V','1',0,0,0 };
 static const uint8_t PF_TABMARK[16]  = { 'S','K','F','I','L','E','T','A','B','-','V','1',0,0,0,0 };
+static volatile uint8_t g_guiBuild[32] __attribute__((used)) = { 'S','K','G','U','I','B','U','I','L','D','-','V','1',0,0,0 };
+static bool pfGuiBuildId(uint8_t id[16]) { bool nz = false; for (int i = 0; i < 16; ++i) { id[i] = g_guiBuild[16 + i]; if (id[i]) nz = true; } return nz; }
 static std::wstring pfLogDir() { std::wstring pd = skpf::programDataDir(); return pd.empty() ? L"" : pd + L"\\SnapKit"; }
 static void pfGuiLog(const std::wstring& line) {
     std::wstring d = pfLogDir(); if (d.empty()) return;
@@ -2350,29 +2373,34 @@ static void pfGuiLog(const std::wstring& line) {
 // 0 engine fine (or nothing to do), 1 repaired by the window app, -1 changed and not repaired (info says why)
 static int pfGuiCheckEngine(std::wstring& info) {
     std::wstring eng = enginePath(), name = skpf::baseName(eng), dir = skpf::dirName(eng);
+    uint8_t myId[16]; bool haveId = pfGuiBuildId(myId);
     wchar_t self[MAX_PATH] = {0}; GetModuleFileNameW(nullptr, self, MAX_PATH);
-    std::vector<uint8_t> mef; uint8_t me[32];
-    if (!skpf::readFile(self, mef) || !skpf::contentHash(L"SnapKit.exe", mef, me)) return 0;
+    std::vector<uint8_t> mef; uint8_t me[32]; bool haveMe = skpf::readFile(self, mef) && skpf::contentHash(L"SnapKit.exe", mef, me);
+    if (!haveId && !haveMe) return 0;
     std::vector<uint8_t> f; DWORD err = 0; bool have = skpf::readFile(eng, f, &err);
-    if (!have && err != ERROR_FILE_NOT_FOUND) return 0;                 // in use / locked: not a change
+    if (!have && err != ERROR_FILE_NOT_FOUND) return 0;                 // in use / locked / blocked: the engine itself reports it
     uint8_t st[32], h[32]; int sc = have ? skpf::stampCheck(f, PF_SELFMARK, st, h) : 1;
     if (sc == 0) return 0;
     std::wstring oldSha = have ? (skpf::sha256(f.data(), f.size(), h) ? skpf::hex(h, 32) : L"?") : L"missing";
-    std::wstring why = L"no sealed copy of " + name + L" for this SnapKit build";
-    for (auto& set : skpf::sealedSets()) {
+    std::vector<std::wstring> reasons;
+    auto note = [&](const std::wstring& w) { for (auto& x : reasons) if (x == w) return; reasons.push_back(w); };
+    for (auto& set : skpf::sealedSets()) {   // every sealed place, the first copy of this build wins
         if (!skpf::sameDir(set.dir, dir)) continue;
         auto it = set.sha.find(skpf::lowerW(name)); if (it == set.sha.end()) continue;
         std::vector<uint8_t> b; std::wstring sp = set.folder + L"\\" + name + skpf::SEALED_EXT;
         uint8_t bh[32], bst[32];
-        if (!skpf::readFile(sp, b) || !skpf::sha256(b.data(), b.size(), bh) || skpf::hex(bh, 32) != it->second) { why = L"the sealed copy " + sp + L" does not match its manifest"; continue; }
-        if (skpf::stampCheck(b, PF_SELFMARK, bst) != 0) { why = L"the sealed copy " + sp + L" was changed too"; continue; }
-        skpf::Table t = skpf::readTable(b, PF_TABMARK); const auto* mine = skpf::tableHash(t, L"SnapKit.exe");
-        if (!t.ok || !mine || memcmp(mine->data(), me, 32) != 0) { why = L"the sealed copy " + sp + L" belongs to another SnapKit build than this window app"; continue; }
+        if (!skpf::readFile(sp, b) || !skpf::sha256(b.data(), b.size(), bh) || skpf::hex(bh, 32) != it->second) { note(L"the sealed copy " + sp + L" does not match its manifest"); continue; }
+        if (skpf::stampCheck(b, PF_SELFMARK, bst) != 0) { note(L"the sealed copy " + sp + L" was changed too"); continue; }
+        skpf::Table t = skpf::readTable(b, PF_TABMARK);
+        bool same;
+        if (haveId) same = t.ok && memcmp(t.build, myId, 16) == 0;
+        else { const auto* mine = skpf::tableHash(t, L"SnapKit.exe"); same = t.ok && mine && memcmp(mine->data(), me, 32) == 0; }   // older window app without a build id
+        if (!same) { note(L"the sealed copy " + sp + L" is of another SnapKit build (left from an earlier install)"); continue; }
         HANDLE mx = CreateMutexW(nullptr, FALSE, L"Global\\SnapKitProgramFiles"); if (mx) WaitForSingleObject(mx, 60000);
         std::vector<uint8_t> again; uint8_t ast[32];
         int rr = 0; std::wstring rwhy;
         if (skpf::readFile(eng, again) && skpf::stampCheck(again, PF_SELFMARK, ast) == 0) rr = 2;   // another SnapKit start repaired it just now
-        else { skpf::unlockProgramDir(dir); std::wstring aside; { skpf::Privs pv; rr = skpf::replaceFile(eng, b, aside, rwhy); } skpf::lockProgramDir(dir); }
+        else { skpf::unlockProgramDir(dir); std::wstring aside; { skpf::Privs pv; rr = skpf::replaceFile(eng, b, aside, rwhy); } std::wstring lw; skpf::lockProgramDirChecked(dir, lw); }
         if (mx) { ReleaseMutex(mx); CloseHandle(mx); }
         if (rr == 2) return 0;
         if (rr < 0) { info = eng + L": repair failed - " + rwhy; pfGuiLog(info); return -1; }
@@ -2380,6 +2408,8 @@ static int pfGuiCheckEngine(std::wstring& info) {
         pfGuiLog(info); skpf::writeNotice(name);
         return 1;
     }
+    std::wstring why; for (auto& r : reasons) why += (why.empty() ? L"" : L"; ") + r;
+    if (why.empty()) why = L"no sealed copy of " + name + L" for this SnapKit build";
     info = eng + L" is changed (SHA-256 " + oldSha + L") and the window app could not repair it: " + why;
     return -1;
 }
@@ -2395,36 +2425,86 @@ static std::wstring pfRepairedNames(const std::wstring& tsv, bool& gui) {
     for (auto& l : splitLines(tsv)) { auto f = splitTab(l); if (f.size() >= 3 && f[0] == L"file" && (f[2] == L"repaired" || f[2] == L"pending")) { if (!n.empty()) n += L", "; n += f[1]; if (_wcsicmp(f[1].c_str(), L"SnapKit.exe") == 0) gui = true; } }
     return n;
 }
+// New 4 real PC fix: the result in plain words - the log panel used to get the raw tab-separated engine output, and the
+// user saw "repaired" and "could not repair" for the same check. Now one line per file + the lock, and ONE final message.
+static bool pfIsAvRow(const std::wstring& state, const std::wstring& detail) {
+    return state == L"blocked" || (state == L"unreadable" && (detail.find(L"error 225") != std::wstring::npos || detail.find(L"error 226") != std::wstring::npos));
+}
+static std::wstring pfLogText(const std::wstring& tsv) {
+    std::wstring t;
+    for (auto& l : splitLines(tsv)) {
+        auto f = splitTab(l); if (f.size() < 2) continue;
+        if (f[0] == L"file" && f.size() >= 3) {
+            const std::wstring& s = f[2]; std::wstring d = f.size() >= 4 ? f[3] : L"";
+            Str id = s == L"ok" ? S_PF_ROW_OK : s == L"repaired" ? S_PF_ROW_REPAIRED : s == L"pending" ? S_PF_ROW_PENDING : pfIsAvRow(s, d) ? S_PF_ROW_BLOCKED :
+                     s == L"unreadable" ? S_PF_ROW_UNREADABLE : s == L"nosealed" ? S_PF_ROW_NOSEALED : s == L"sealedbad" ? S_PF_ROW_SEALEDBAD :
+                     s == L"failed" ? S_PF_ROW_FAILED : s == L"missing" ? S_PF_ROW_MISSING : S_PF_ROW_CHANGED;
+            t += L"  " + f[1] + L": " + T(id) + L"\r\n";
+        } else if (f[0] == L"lock") {
+            std::wstring why = f.size() >= 3 ? f[2] : L"";
+            if (f[1] == L"yes") t += std::wstring(L"  ") + T(S_PF_LOCK_YES) + L"\r\n";
+            else if (f[1] == L"no") t += L"  " + F(S_PF_LOCK_NO, why.empty() ? L"-" : why.c_str()) + L"\r\n";
+        } else if (f[0] == L"resealed") t += L"  " + F(S_PF_RESEALED, f[1].c_str()) + L"\r\n";
+    }
+    while (!t.empty() && (t.back() == L'\n' || t.back() == L'\r')) t.pop_back();
+    return t;
+}
+// kind: 0 all OK, 1 repaired (all OK now), 2 could not repair, 3 only blocked by the antivirus
+struct PfResult { int kind = 0; std::wstring repaired, failed, blocked; bool gui = false; };
+static PfResult pfResult(const std::wstring& tsv, int ge, const std::wstring& engName) {
+    PfResult r; bool engRowOk = false;
+    auto add = [](std::wstring& l, const std::wstring& n) { if (l.find(n) == std::wstring::npos) l += (l.empty() ? L"" : L", ") + n; };
+    for (auto& l : splitLines(tsv)) {
+        auto f = splitTab(l); if (f.size() < 3 || f[0] != L"file") continue;
+        const std::wstring& s = f[2]; std::wstring d = f.size() >= 4 ? f[3] : L"";
+        if (_wcsicmp(f[1].c_str(), engName.c_str()) == 0 && (s == L"ok" || s == L"repaired" || s == L"pending")) engRowOk = true;
+        if (s == L"repaired" || s == L"pending") { add(r.repaired, f[1]); if (_wcsicmp(f[1].c_str(), L"SnapKit.exe") == 0) r.gui = true; }
+        else if (pfIsAvRow(s, d)) add(r.blocked, f[1]);
+        else if (s == L"nosealed" || s == L"sealedbad" || s == L"failed" || s == L"changed" || s == L"missing") add(r.failed, f[1]);
+    }
+    if (ge == 1) add(r.repaired, engName);
+    if (ge == -1 && !engRowOk) add(r.failed, engName);
+    r.kind = !r.failed.empty() ? 2 : !r.blocked.empty() ? 3 : !r.repaired.empty() ? 1 : 0;
+    return r;
+}
+static std::wstring pfFinalText(const PfResult& r) {
+    if (r.kind == 2) { std::wstring t = F(S_PF_FAILED, r.failed.c_str()); if (!r.blocked.empty()) t += L"\n\n" + r.blocked + L" - " + T(S_PF_AV); return t; }
+    if (r.kind == 3) return r.blocked + L" - " + T(S_PF_AV);
+    if (r.kind == 1) return std::wstring(T(S_PF_NOTICE)) + L"\n\n" + F(S_PF_FILES, r.repaired.c_str()) + (r.gui ? std::wstring(L"\n\n") + T(S_PF_RESTART) : L"");
+    return T(S_PF_ALL_OK);
+}
 static void pfRelaunch() {
     std::wstring exe = exeDir() + L"\\SnapKit.exe", cl = quoteArg(exe);
     STARTUPINFOW si{}; si.cb = sizeof(si); PROCESS_INFORMATION pi{};
     if (CreateProcessW(exe.c_str(), &cl[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) { CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
     ExitProcess(0);
 }
-// at start (and the test hook): window app repairs the engine, the engine repairs the rest, the user is told once
-static std::wstring pfGuiStart(HWND h, bool test) {
+// window app start (button = false) and About -> "Check & repair program files" (button = true): window app repairs the
+// engine, the engine repairs the rest, the log panel gets one line per file, the user gets ONE final message
+static std::wstring pfCheckAndTell(HWND h, bool test, bool button, HWND statusLine) {
     std::wstring info, report;
     int ge = pfGuiCheckEngine(info);
     report += L"gui-engine=" + std::to_wstring(ge) + (info.empty() ? L"" : L" " + info) + L"\r\n";
-    if (!info.empty()) appendLog(info);
     std::wstring o; int rc = runEngine(L"progfiles check --repair --tsv", o);
     report += L"engine-rc=" + std::to_wstring(rc) + L"\r\n" + o;
-    bool gui = false; std::wstring names = pfRepairedNames(o, gui);
+    if (statusLine) SetWindowTextW(statusLine, pfStatusText(o).c_str());
+    PfResult r = pfResult(o, ge, skpf::baseName(enginePath()));
     std::wstring last, files; bool notice = false; skpf::readNotice(last, files, notice);
-    if (notice) {
-        std::wstring t = std::wstring(T(S_PF_NOTICE)) + L"\n\n" + F(S_PF_FILES, (files.empty() ? names : files).c_str());
-        report += L"notice=" + t + L"\r\n";
-        appendLog(t);
-        if (!test) { skpf::clearNotice(); msg(h, t, MB_ICONWARNING); }
-    }
-    if (rc >= 91 && rc <= 93) {
-        std::wstring t = F(S_PF_FAILED, rc, info.c_str());
-        report += L"failed=" + t + L"\r\n"; appendLog(t);
-        if (!test) msg(h, t, MB_ICONERROR);
-    }
-    if (gui && !test) { msg(h, T(S_PF_RESTART), MB_ICONINFORMATION); pfRelaunch(); }
+    if (r.kind == 0 && notice && !files.empty()) { r.kind = 1; r.repaired = files; }   // repaired earlier (daily check, another start)
+    std::wstring logText = pfLogText(o);
+    report += L"log=" + logText + L"\r\n";
+    std::wstring fin = pfFinalText(r);
+    if (button || r.kind != 0) { appendLog(logText); appendLog(fin); }
+    if (r.kind == 1) report += L"notice=" + fin + L"\r\n";
+    else if (r.kind >= 2) report += L"failed=" + fin + L"\r\n";
+    report += L"final=" + fin + L"\r\n";
+    if (notice) skpf::clearNotice();
+    if (!test && (button || r.kind != 0)) msg(h, fin, r.kind >= 2 ? MB_ICONERROR : r.kind == 1 ? MB_ICONWARNING : MB_ICONINFORMATION);
+    if (r.gui && r.kind == 1 && !test) pfRelaunch();
+    (void)rc;
     return report;
 }
+static std::wstring pfGuiStart(HWND h, bool test) { return pfCheckAndTell(h, test, false, nullptr); }
 static void actAbout() {
     std::wstring t = T(S_ABOUT_TEXT);
 #if SK_BUILD_IS_TEST
@@ -2439,16 +2519,7 @@ static void actAbout() {
     addCtl(d, L"BUTTON", T(S_CLOSE), WS_TABSTOP | BS_DEFPUSHBUTTON, W - 132, H - 44, 120, 30, IDCANCEL);
     st.onCommand = [&](HWND hh, int id) {
         if (id != 330) return true;
-        std::wstring info; int ge = pfGuiCheckEngine(info);
-        std::wstring r; int rc = runEngine(L"progfiles check --repair --tsv", r);
-        bool gui = false; std::wstring names = pfRepairedNames(r, gui);
-        if (ge == 1) { std::wstring en = skpf::baseName(enginePath()); names = names.empty() ? en : en + L", " + names; }
-        appendLog(r);
-        SetWindowTextW(line, pfStatusText(r).c_str());
-        if (rc >= 91 && rc <= 93) msg(hh, F(S_PF_FAILED, rc, info.c_str()), MB_ICONERROR);
-        else if (!names.empty()) { skpf::clearNotice(); msg(hh, std::wstring(T(S_PF_NOTICE)) + L"\n\n" + F(S_PF_FILES, names.c_str()), MB_ICONWARNING); }
-        else msg(hh, T(S_PF_ALL_OK), MB_ICONINFORMATION);
-        if (gui) { msg(hh, T(S_PF_RESTART), MB_ICONINFORMATION); pfRelaunch(); }
+        pfCheckAndTell(hh, false, true, line);
         return false;
     };
     runModal(g_main, d, st);
@@ -3172,6 +3243,27 @@ static int selftest(const std::wstring& logPath) {
           pfStatusText(L"summary\tchanged\t\t0\n").find(L"CHANGED") != std::wstring::npos && std::wstring(STRINGS[S_PF_BTN].ar).size() > 5);
     { bool g = false; std::wstring n = pfRepairedNames(L"file\tSnapKit.exe\trepaired\tx\ta\tb\nfile\tuninstall.cmd\tok\t\t\t\n", g);
       check(L"self-repair: repaired file names + window app restart detected", n == L"SnapKit.exe" && g); }
+    {   // New 4 real PC fix: the engine output of the real PC (2026-12-24 14:54) -> readable lines + ONE final message
+        std::wstring real = L"file\tsnapkit32.exe\tok\t\t\t\nfile\tsnapkit64.exe\tunreadable\tcould not be read now (Windows error 225: Operation did not complete successfully because the file contains a virus or potentially unwanted software) - not a change\t\t\n"
+                            L"file\tSnapKit.exe\tnosealed\tits content changed (SHA-256 6b4d56024979d6b6..., this build has a9bde8624e1afc57...); no sealed copy of SnapKit.exe was found (made by setup / update)\t9d80e75b\t\n"
+                            L"file\tsnapshot-now.cmd\tok\t\t\t\nlock\tno\n" L"summary\tchanged\t2026-12-24 14:54\t2\n";
+        std::wstring lg = pfLogText(real); PfResult r = pfResult(real, -1, L"snapkit32.exe"); std::wstring fin = pfFinalText(r);
+        check(L"self-repair: log panel = one plain line per file + lock (no tabs, no raw engine text)", lg.find(L'\t') == std::wstring::npos && lg.find(L"snapkit32.exe: OK") != std::wstring::npos &&
+              lg.find(L"snapkit64.exe: could not repair - blocked by your antivirus") != std::wstring::npos && lg.find(L"SnapKit.exe: could not repair - setup saved no clean copy") != std::wstring::npos &&
+              lg.find(L"Program folder locked: NO") != std::wstring::npos && lg.find(L"SHA-256") == std::wstring::npos);
+        check(L"self-repair: real PC result -> one message: could not repair + antivirus line, never 'repaired' with it", r.kind == 2 && fin.find(L"could not repair: SnapKit.exe") != std::wstring::npos &&
+              fin.find(L"snapkit64.exe - Your antivirus blocked this file because it may be infected. Scan the PC, then run SnapKitSetup.exe /update.") != std::wstring::npos &&
+              fin.find(L"and repaired it") == std::wstring::npos && fin.find(L"Repaired:") == std::wstring::npos && fin.find(L"snapkit32.exe") == std::wstring::npos);
+        PfResult av = pfResult(L"file\tsnapkit64.exe\tblocked\tx\t\t\nfile\tsnapkit32.exe\trepaired\tx\ta\tb\n", 0, L"snapkit64.exe");
+        check(L"self-repair: antivirus block (Windows error 225) has its own plain message", av.kind == 3 && pfFinalText(av) == std::wstring(L"snapkit64.exe - ") + skpf::AV_EN);
+        PfResult rp = pfResult(L"file\tsnapkit64.exe\tok\t\t\t\nfile\tuninstall.cmd\trepaired\tx\ta\tb\nlock\tyes\tlocked again\n", 1, L"snapkit64.exe");
+        check(L"self-repair: repaired only -> notice + names, no failure text", rp.kind == 1 && pfFinalText(rp).find(skpf::NOTICE_EN) == 0 && pfFinalText(rp).find(L"uninstall.cmd, snapkit64.exe") != std::wstring::npos && pfFinalText(rp).find(L"could not") == std::wstring::npos);
+        setLanguage(1);
+        std::wstring arFin = pfFinalText(r), arLog = pfLogText(real);
+        setLanguage(0);
+        check(L"self-repair: Arabic final message + log lines", arFin.find(skpf::AV_AR) != std::wstring::npos && arFin.find(L"لم يتمكن SnapKit من إصلاح") != std::wstring::npos && arLog.find(L"مجلد البرنامج مقفل: لا") != std::wstring::npos);
+        uint8_t id[16]; check(L"self-repair: this window app carries its build id (decides the build, not its own file)", pfGuiBuildId(id));
+    }
     check(L"0.5b: About names zstd licence", std::wstring(STRINGS[S_ABOUT_TEXT].en).find(L"zstd") != std::wstring::npos && std::wstring(STRINGS[S_ABOUT_TEXT].ar).find(L"zstd") != std::wstring::npos);
     wchar_t buf[64]; swprintf(buf, 64, L"%d failure(s)", fails); put(buf);
     if (lf != INVALID_HANDLE_VALUE) CloseHandle(lf);

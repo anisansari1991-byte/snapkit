@@ -246,8 +246,13 @@ rem --- 9. office console agent (sec fix 13): OFF until "Allow an office console
 "%ProgramFiles%\SnapKit\%EXE%" agent refresh >nul || echo WARNING: office console agent state not checked.
 rem --- 10. self-repair (2026-12-24): sealed clean copies of the program files (hidden SnapKit partition + %ProgramData%),
 rem      then the program folder is locked: owner SYSTEM, Administrators + Users read + run only
-"%ProgramFiles%\SnapKit\%EXE%" progfiles seal || echo WARNING: the sealed copies of the program files were not made - SnapKit cannot repair itself.
-"%ProgramFiles%\SnapKit\%EXE%" progfiles lock >nul || echo WARNING: the SnapKit program folder could not be locked.
+rem      New 4 real PC fix: a virus changed installed files right after they were copied, so sealing the INSTALLED files
+rem      refused them. Now sealed from SnapKitSetup's own checked copy (SK_SEAL_SRC, files named ^<name^>.sealed) and the
+rem      files next to this script first, by the engine next to this script; the installed files are only the last place.
+set SEALFROM=
+if defined SK_SEAL_SRC set SEALFROM=--from "%SK_SEAL_SRC%"
+"%HERE%%EXE%" progfiles seal --dir "%ProgramFiles%\SnapKit" %SEALFROM% --from "%HERE%." || echo WARNING: not all sealed copies of the program files were made - SnapKit makes the missing ones at its next check.
+"%HERE%%EXE%" progfiles lock --dir "%ProgramFiles%\SnapKit" || echo WARNING: the SnapKit program folder could not be locked ^(see the reason above^) - SnapKit locks it again at its next check.
 echo.
 echo Installed. Boot menu now shows "SnapKit Restore" for 5 seconds at every start.
 if defined FIRSTFAIL exit /b 5
