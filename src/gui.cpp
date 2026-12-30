@@ -610,6 +610,8 @@ static const StrRow STRINGS[] = {
     {S_PF_ALL_OK, L"All SnapKit program files are the original files from setup.", L"كل ملفات برنامج SnapKit هي الملفات الأصلية من برنامج التثبيت."},
     {S_PF_FAILED, L"SnapKit could not repair: %ls.\nA SnapKit program file was changed by another program (often a virus). Run SnapKitSetup.exe /update (it puts back the original program files), then scan this PC for viruses.",
                   L"لم يتمكن SnapKit من إصلاح: %ls.\nغيّر برنامج آخر (غالباً فيروس) أحد ملفات برنامج SnapKit. شغّل SnapKitSetup.exe /update (يعيد ملفات البرنامج الأصلية)، ثم افحص هذا الجهاز بحثاً عن الفيروسات."},
+    {S_PF_FILES, L"Repaired: %ls", L"تم إصلاح: %ls"},
+    {S_PF_RESTART, L"The SnapKit window app itself was repaired - it starts again now.", L"تم إصلاح نافذة SnapKit نفسها - ستبدأ من جديد الآن."},
     {S_PF_ROW_OK, L"OK", L"سليم"},
     {S_PF_ROW_REPAIRED, L"repaired", L"تم إصلاحه"},
     {S_PF_ROW_PENDING, L"repaired - finished at the next restart of the PC", L"تم إصلاحه - يكتمل عند إعادة تشغيل الجهاز"},
@@ -624,8 +626,6 @@ static const StrRow STRINGS[] = {
     {S_PF_LOCK_NO, L"Program folder locked: NO - %ls", L"مجلد البرنامج مقفل: لا - %ls"},
     {S_PF_AV, skpf::AV_EN, skpf::AV_AR},   // the same words as the engine (src/sk_progfiles.h)
     {S_PF_RESEALED, L"Clean copies saved again: %ls", L"حُفظت نسخ سليمة من جديد: %ls"},
-    {S_PF_FILES, L"Repaired: %ls", L"تم إصلاح: %ls"},
-    {S_PF_RESTART, L"The SnapKit window app itself was repaired - it starts again now.", L"تم إصلاح نافذة SnapKit نفسها - ستبدأ من جديد الآن."},
 };
 static int g_lang = 0;                       // 0 English, 1 Arabic
 static const wchar_t* T(Str id) {
